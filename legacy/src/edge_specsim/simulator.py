@@ -255,6 +255,10 @@ class EdgeSpecSimulator:
         )
         self.controller.capacity_dpp_z_relative = bool(dpp_cfg.get("z_relative", False))
         self.controller.capacity_dpp_exploration = bool(dpp_cfg.get("exploration", False))
+        self.controller.capacity_dpp_objective_weight = str(dpp_cfg.get("objective_weight", "deficit")).lower()
+        if self.controller.capacity_dpp_objective_weight not in {"deficit", "uniform", "beta_fair"}:
+            raise ValueError("controller.capacity_dpp.objective_weight must be deficit, uniform or beta_fair")
+        self.controller.capacity_dpp_beta = float(dpp_cfg.get("beta", 0.5))
         self.controller.turbospec_exploration = bool(
             controller_cfg.get("turbospec_exploration", False)
         )
@@ -379,6 +383,10 @@ class EdgeSpecSimulator:
         client = self._clients_by_id[int(request.client_id)]
         ctrl = self.controller
         v_s = ctrl.V if self.service_weight_v is None else self.service_weight_v
+        mode = getattr(ctrl, "capacity_dpp_objective_weight", "deficit")
+        if mode != "deficit":
+            # objective_weight uniform / beta_fair: no deficit and no aging term
+            return client.diagnostic_priority_multiplier * v_s * ctrl.capacity_dpp_objective_multiplier(client)
         z = ctrl.capacity_dpp_weighted_z(client)
         if ctrl.use_virtual_queues:
             wait_s = max(0.0, float(now_ms) - float(request.arrival_time)) / 1000.0
