@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import asyncio
 
 from .models import DraftResult, VerificationResult
@@ -13,6 +15,10 @@ from .verification_queue import (
 
 
 SERVICE_TIME_MODELS = {"batch_wall", "per_request_average"}
+
+# Queue marker that only wakes the batcher (a client left, so the causal
+# lower bound on future arrivals may have moved).
+_WAKE = object()
 
 
 def batch_service_time_ms(per_request_latencies_ms: list[float], service_time_model: str) -> float:
@@ -67,7 +73,91 @@ class VerificationBatcher:
         self.server_queue = VerificationQueue(random_seed=scheduler_seed)
         self.task: asyncio.Task[None] | None = None
         self.batch_counter = 0
+        # Optional (request, now_ms) -> weight. When set, every waiting
+        # request's weight is recomputed before each pop, so a request that
+        # waits keeps accruing deficit (its Z grows while it is unserved)
+        # instead of keeping the weight it had at submission.
+        self.weight_refresh = None
         self.server_available_at_ms = 0.0
+        # Causal batching: a callable giving a lower bound on the virtual
+        # server-arrival time of every request not yet submitted (inf when
+        # no client can submit again). When set, a batch whose cutoff
+        # (first arrival + batch_wait_ms) is not yet behind that bound waits
+        # for the missing submissions. Without it, batches hold only what
+        # reached the asyncio queue in WALL time, so clients still running
+        # their (real) draft step are left out even when their virtual
+        # arrival is earlier than the cutoff.
+        self.arrival_lower_bound = None
+        # causal_release_bound (2026-11-04): between a batch resolving a
+        # client's future and that client's coroutine resuming, the
+        # simulator still counts the client as "awaiting verify", so
+        # arrival_lower_bound() ignores it and a virtually LATER request can
+        # be served first; the fast client then queues behind it (lock-step,
+        # e.g. RTT-18 ms client waiting ~80 ms behind an RTT-99 ms one). When
+        # on, a released client's next arrival is bounded below by its
+        # batch's verify_finish_ms until it submits again or exits.
+        self.causal_release_bound = False
+        self._released_bound: dict[int, float] = {}
+        # early_close (2026-11-01): when all_clients_waiting() is true the
+        # batch window closes at the last member's arrival instead of
+        # first arrival + batch_wait_ms. Off by default.
+        self.early_close = False
+        # dispatch_mode (2026-11-01): "window" (default) or "continuous".
+        self.dispatch_mode = "window"
+        self.all_clients_waiting = None
+        # theta_f handed to the controller when there is no roofline model.
+        # "none" (default, all runs before 2026-11-01): 0.0, so the
+        # Q_s * theta_f price term is always zero. "measured": EMA of the
+        # per-batch service time / verifier tokens. "fixed": theta_f_fixed.
+        self.theta_f_signal = "none"
+        self.theta_f_fixed_ms = 0.0
+        self.theta_f_ema_weight = 0.1
+        self._theta_f_ema: float | None = None
+
+    def notify(self) -> None:
+        self.queue.put_nowait(_WAKE)
+
+    def client_exited(self, client_id: int) -> None:
+        """The client will never submit again (done / past measurement end)."""
+        self._released_bound.pop(int(client_id), None)
+        self.notify()
+
+    def _window_ms(self, first_arrival_ms: float | None = None) -> float:
+        """Batch window measured from the oldest waiting request. In
+        "continuous" dispatch there is no fixed window: the batch takes
+        every request that arrived by the time the verifier is free."""
+        if self.dispatch_mode != "continuous":
+            return self.batch_wait_ms
+        if first_arrival_ms is None:
+            if not self.server_queue.waiting:
+                return 0.0
+            first_arrival_ms = self.server_queue.waiting[0].arrival_time
+        return max(0.0, self.server_available_at_ms - first_arrival_ms)
+
+    def _causally_blocked(self) -> bool:
+        if self.arrival_lower_bound is None or not self.server_queue:
+            return False
+        if len(self.server_queue.eligible_requests(self._window_ms())) >= self.max_batch_size:
+            return False
+        cutoff_ms = self.server_queue.waiting[0].arrival_time + self._window_ms()
+        bound = self.arrival_lower_bound()
+        if self.causal_release_bound and self._released_bound:
+            bound = min(bound, min(self._released_bound.values()))
+        # inf means no client can submit again (all waiting or done)
+        return not math.isinf(bound) and bound <= cutoff_ms
+
+    async def _await_causal_arrivals(self) -> bool:
+        """Block until no unsubmitted request can land inside the current
+        batch window. Returns False when close() was requested."""
+        while self._causally_blocked():
+            item = await self.queue.get()
+            if item is None:
+                await self.queue.put(None)
+                return False
+            if item is not _WAKE:
+                self.server_queue.push(item)
+            await self._drain_queue()
+        return True
 
     async def start(self) -> None:
         if self.task is None:
@@ -93,6 +183,7 @@ class VerificationBatcher:
         server_queue_price: float = 0.0,
         theta_f_ms_per_token: float = 0.0,
     ) -> tuple[VerificationBatchMetadata, VerificationResult]:
+        self._released_bound.pop(int(client_id), None)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[tuple[VerificationBatchMetadata, VerificationResult]] = (
             loop.create_future()
@@ -140,8 +231,14 @@ class VerificationBatcher:
         incoming_requests: int = 1,
     ) -> tuple[int, str, float]:
         if self.roofline_budget_model is None:
-            return self.verify_token_budget, "memory_bound", 0.0
-        eligible = self.server_queue.eligible_requests(self.batch_wait_ms)
+            if self.theta_f_signal == "fixed":
+                theta = self.theta_f_fixed_ms
+            elif self.theta_f_signal == "measured":
+                theta = self._theta_f_ema or 0.0
+            else:
+                theta = 0.0
+            return self.verify_token_budget, "memory_bound", float(theta)
+        eligible = self.server_queue.eligible_requests(self._window_ms())
         profiled_batch_size = min(
             self.max_batch_size,
             max(1, len(eligible) + max(0, int(incoming_requests))),
@@ -173,28 +270,31 @@ class VerificationBatcher:
                 while self.server_queue:
                     effective_budget = self._effective_verify_token_budget()
                     await self._process(
-                        self.server_queue.pop_batch(
+                        self._pop_batch(
                             scheduler_name=self.scheduler_name,
                             max_batch_size=self.max_batch_size,
-                            batch_wait_ms=self.batch_wait_ms,
+                            batch_wait_ms=self._window_ms(),
                             verify_token_budget=effective_budget,
                             utility_lambda=self.utility_lambda,
                         ),
                         effective_budget,
                     )
                 return
-            self.server_queue.push(item)
+            if item is not _WAKE:
+                self.server_queue.push(item)
             await self._drain_queue()
             while self.server_queue:
+                if not await self._await_causal_arrivals():
+                    break
                 effective_budget = self._effective_verify_token_budget()
-                batch = self.server_queue.pop_batch(
+                batch = self._pop_batch(
                     scheduler_name=self.scheduler_name,
                     max_batch_size=self.max_batch_size,
-                    batch_wait_ms=self.batch_wait_ms,
+                    batch_wait_ms=self._window_ms(),
                     verify_token_budget=effective_budget,
                     utility_lambda=self.utility_lambda,
                 )
-                cutoff_ms = batch[0].arrival_time + self.batch_wait_ms
+                cutoff_ms = batch[0].arrival_time + self._window_ms(batch[0].arrival_time)
                 if len(batch) < self.max_batch_size and not self.server_queue.has_request_past_cutoff(
                     cutoff_ms
                 ):
@@ -202,14 +302,21 @@ class VerificationBatcher:
                     await asyncio.sleep(0)
                     await self._drain_queue()
                     effective_budget = self._effective_verify_token_budget()
-                    batch = self.server_queue.pop_batch(
+                    batch = self._pop_batch(
                         scheduler_name=self.scheduler_name,
                         max_batch_size=self.max_batch_size,
-                        batch_wait_ms=self.batch_wait_ms,
+                        batch_wait_ms=self._window_ms(),
                         verify_token_budget=effective_budget,
                         utility_lambda=self.utility_lambda,
                     )
                 await self._process(batch, effective_budget)
+
+    def _pop_batch(self, **kwargs):
+        if self.weight_refresh is not None:
+            now_ms = float(self.server_available_at_ms)
+            for request in self.server_queue.waiting:
+                request.weight = float(self.weight_refresh(request, now_ms))
+        return self.server_queue.pop_batch(**kwargs)
 
     async def _drain_queue(self) -> None:
         while True:
@@ -220,12 +327,14 @@ class VerificationBatcher:
             if item is None:
                 await self.queue.put(None)
                 return
+            if item is _WAKE:
+                continue
             self.server_queue.push(item)
 
     def _effective_verify_token_budget(self) -> int:
         if self.roofline_budget_model is None:
             return self.verify_token_budget
-        eligible = self.server_queue.eligible_requests(self.batch_wait_ms)
+        eligible = self.server_queue.eligible_requests(self._window_ms())
         if not eligible:
             return self.verify_token_budget
         profiled_batch_size = min(self.max_batch_size, len(eligible))
@@ -251,6 +360,19 @@ class VerificationBatcher:
         effective_budget: int,
     ) -> None:
         batch_ready_ms = batch[0].arrival_time + self.batch_wait_ms
+        if self.dispatch_mode == "continuous":
+            # every member has arrived; start = max(ready, verifier free)
+            batch_ready_ms = max(request.arrival_time for request in batch)
+        elif math.isinf(self.batch_wait_ms):
+            # barrier_sync (GoodSpeed-style synchronous rounds): the causal
+            # gate held the batch until every active client submitted.
+            batch_ready_ms = max(request.arrival_time for request in batch)
+        elif self.early_close and self.all_clients_waiting is not None and self.all_clients_waiting():
+            # Every active client has already submitted, so no request can
+            # join this window: close it at the last member's arrival.
+            batch_ready_ms = min(
+                batch_ready_ms, max(request.arrival_time for request in batch)
+            )
         batch_token_cost = sum(request.verifier_token_cost for request in batch)
         # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6.3: this
         # reads the flag set by the pop_batch() call that produced `batch`
@@ -258,6 +380,12 @@ class VerificationBatcher:
         # interleaving pop_batch between them -- see _loop()'s call sites).
         forced_service = self.server_queue.last_batch_forced_service
         sum_capacity_value = sum(request.capacity_dpp_value for request in batch)
+        batch_start_ms = max(batch_ready_ms, self.server_available_at_ms)
+        backlog_token_cost = sum(
+            request.verifier_token_cost
+            for request in self.server_queue.waiting
+            if request.arrival_time <= batch_start_ms
+        )
         batch_metadata = VerificationBatchMetadata(
             batch_id=self.batch_counter,
             batch_size=len(batch),
@@ -273,6 +401,7 @@ class VerificationBatcher:
             verify_finish_ms=0.0,
             forced_service=forced_service,
             sum_capacity_value=sum_capacity_value,
+            backlog_token_cost=backlog_token_cost,
         )
         self.batch_counter += 1
         payload = [
@@ -302,6 +431,12 @@ class VerificationBatcher:
                 if batch_token_cost > 0
                 else 0.0
             )
+            if batch_token_cost > 0:
+                w = self.theta_f_ema_weight
+                self._theta_f_ema = (
+                    theta_f_ms_per_token if self._theta_f_ema is None
+                    else (1.0 - w) * self._theta_f_ema + w * theta_f_ms_per_token
+                )
         else:
             profiled_context_length = max(
                 1,
@@ -333,7 +468,10 @@ class VerificationBatcher:
             verify_finish_ms=batch_metadata.batch_start_ms + modeled_batch_service_ms,
             forced_service=batch_metadata.forced_service,
             sum_capacity_value=batch_metadata.sum_capacity_value,
+            backlog_token_cost=batch_metadata.backlog_token_cost,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
         for request, result in zip(batch, results):
+            if self.causal_release_bound:
+                self._released_bound[int(request.client_id)] = batch_metadata.verify_finish_ms
             request.future.set_result((batch_metadata, result))

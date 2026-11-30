@@ -109,6 +109,32 @@ class OnlineController:
         self.slot_ms = float(slot_ms)
         self.min_exploration_rounds = max(0, int(min_exploration_rounds))
         self.exploration_epsilon = min(1.0, max(0.0, float(exploration_epsilon)))
+        # turbospec_exploration: apply the same warm-up (min_exploration_rounds)
+        # and epsilon exploration used by the adaptive_* policies to TurboSpec,
+        # whose point-estimate argmax otherwise can freeze at gamma=0 (no
+        # acceptance feedback at gamma=0). False = original TurboSpec.
+        self.turbospec_exploration = False
+        # capacity_dpp_exploration: apply the same warm-up/epsilon exploration to
+        # capacity_dpp (diagnostic for point-estimate acceptance). False = original.
+        self.capacity_dpp_exploration = False
+        # capacity_dpp.objective_weight: the per-client weight that multiplies the
+        # expected useful tokens, in BOTH the depth score and the batch value.
+        #   "deficit"   (default): V + Z_i (relative/damped as configured) and the
+        #               aged batch weight V_s + w_z (Z_i + x*wait) -- original.
+        #   "uniform":  constant V (depth) / V_s (batch): goodput-maximizing.
+        #   "beta_fair": V * w_i (depth) / V_s * w_i (batch) with
+        #               w_i = r_i^-beta / mean_j r_j^-beta, r_i = cumulative useful
+        #               tokens / elapsed virtual time (floored at 0.1 tok/s).
+        self.capacity_dpp_objective_weight = "deficit"
+        self.capacity_dpp_beta = 0.5
+        self._obj_tokens: dict[int, float] = {}
+        self._obj_time_ms: dict[int, float] = {}
+        # fixed_slo_mode: "round_time" (original: largest gamma whose round-time
+        # estimate <= fixed_slo_ms) or "rate_floor" (largest gamma whose
+        # predicted rate E[tokens](gamma)/round_time(gamma) >= min_tps = x,
+        # else the max-predicted-rate gamma). Uses TurboSpec's estimator
+        # (point alpha_hat, no verifier queueing in the round time).
+        self.fixed_slo_mode = "round_time"
         self.use_virtual_queues = bool(use_virtual_queues)
         self.proposal_distribution_payload = str(proposal_distribution_payload)
         self.proposal_vocab_size = (
@@ -126,6 +152,67 @@ class OnlineController:
         self._slot_state: dict[int, tuple[int, float, int]] = {}
         self._server_slot_state: tuple[int, float, float] | None = None
         self._device_slot_state: dict[int, tuple[int, float, float]] = {}
+        self.last_decision_terms: dict[str, float] = {}
+        # goodspeed_orig state and parameters (set by the simulator)
+        self.goodspeed_budget_tokens = 24
+        self.goodspeed_beta = 0.5
+        self.goodspeed_eta = 0.1
+        self.goodspeed_alpha0 = 0.5
+        # "per_second": x_i(t) = useful tokens / round wall time (GoodSpeed's
+        # goodput is tokens per unit time; its rounds are synchronous, ours
+        # are not). "per_round": useful tokens per round.
+        self.goodspeed_goodput_unit = "per_second"
+        self.goodspeed_population: list[int] = []
+        self._gs_alpha: dict[int, float] = {}
+        self._gs_goodput: dict[int, float] = {}
+        # "lumped" | "spread", see observe_device_service
+        self.device_service_accounting = "lumped"
+        # capacity_dpp pricing variants (defaults = original behaviour).
+        # acceptance_estimate: "ucb" (original) | "point" (alpha_hat).
+        # With the UCB near 1, phi(gamma) is ~linear in gamma, so the
+        # linear verifier price makes the argmax bang-bang (0 or gamma_max).
+        self.capacity_dpp_acceptance_estimate = "ucb"
+        # quadratic_drift_weight w: keep the drift bound's second-order
+        # term, S_i -= 0.5 * w * N * (theta_f (gamma+1))^2. With w=1 this is
+        # the Cauchy-Schwarz split (sum_i A_i)^2 <= N sum_i A_i^2 of the
+        # Q_s arrival term; it makes S_i strictly concave in gamma and
+        # shrinks gamma as N grows. 0 = original (term dropped).
+        self.capacity_dpp_quadratic_drift_weight = 0.0
+        # z_weight w_z: weight of the interactivity queue Z_i in the
+        # Lyapunov function L = 1/2 (sum_i w_z Z_i^2 + Q_s^2 + sum_i Q_i^2).
+        # Z_i is in tokens (deficit min_tps*slot - useful) and grows by
+        # ~0.03 tokens per 100 ms slot for a client 0.3 tok/s short of x,
+        # so against V=3000 it never moves gamma. 1.0 = original.
+        self.capacity_dpp_z_weight = 1.0
+        # z_relative: in the gamma score only, use w_z*(Z_i - mean_j Z_j)
+        # instead of w_z*Z_i, so Z redistributes gamma between clients
+        # without raising the total verifier load when every client lags.
+        # The batch weight keeps the absolute Z. False = original.
+        self.capacity_dpp_z_relative = False
+        self.capacity_dpp_clients = None  # set by the simulator
+        # benefit_floor kappa: gamma benefit weight max(kappa*V, V + z_i)
+        # instead of max(0, V + z_i). With z_relative and x above capacity,
+        # V + z_i < 0 for every fast client, which then gets gamma=0 and
+        # wastes goodput; kappa>0 keeps some speculation for them.
+        # 0.0 = original hard clip.
+        self.capacity_dpp_benefit_floor = 0.0
+        # load_price: scale the quadratic drift term's N by a measured load
+        # factor s = clip(fill_ema / load_price_ref, load_price_min,
+        # load_price_max), fill = verifier tokens of a batch / budget. An
+        # unsaturated verifier then prices gamma lower. False = original.
+        self.capacity_dpp_load_price = False
+        self.capacity_dpp_load_price_ref = 1.0
+        self.capacity_dpp_load_price_min = 0.25
+        self.capacity_dpp_load_price_max = 1.0
+        self.capacity_dpp_load_ema = 0.05
+        # z_load_damping lambda: scale the relative z term in the gamma
+        # price by max(0, 1 - lambda*fill_ema). When the budget binds,
+        # verifier tokens are zero-sum and the aged batch order already
+        # protects laggards, so redistributing depth costs efficiency.
+        # 0.0 = original.
+        self.capacity_dpp_z_load_damping = 0.0
+        self.capacity_dpp_fill_ema = None
+        self._seen_fill_batches: set[int] = set()
         self._seen_server_batches: set[int] = set()
         self.fixed_slo_ms = float(fixed_slo_ms)
         self.gelato_v = float(V) if gelato_v is None else float(gelato_v)
@@ -156,6 +243,12 @@ class OnlineController:
             "adaptive_ucb",
             "adaptive_index",
             "goodspeed",
+            # GoodSpeed as published (arXiv 2512.09963, Alg. 1): per round,
+            # max sum_i S_i-weighted log-utility gradient
+            #   sum_i x_hat_i(S_i) / X_i^beta  s.t. sum_i S_i <= C,
+            # x_hat_i(S) = (1 - a_i^(S+1)) / (1 - a_i), EMA a_i (eta) and EMA
+            # per-round goodput X_i (beta). No virtual queues.
+            "goodspeed_orig",
             "turbospec",
             "fixed_slo",
             "gelato",
@@ -176,7 +269,7 @@ class OnlineController:
                 "controller.policy must be one of: "
                 "target_only, fixed_gamma, load_only, random_gamma, oracle_gamma, "
                 "adaptive_queue, adaptive_ucb, adaptive_index, "
-                "goodspeed, turbospec, fixed_slo, gelato, capacity_dpp, "
+                "goodspeed, goodspeed_orig, turbospec, fixed_slo, gelato, capacity_dpp, "
                 "capacity_dpp_known_alpha"
             )
         if self.policy == "capacity_dpp_known_alpha" and self.known_alpha_profile is None:
@@ -446,6 +539,67 @@ class OnlineController:
         )
         return float(tau_d_ms + kappa_over_r_ms)
 
+    def capacity_dpp_weighted_z(self, client: ClientProfile) -> float:
+        if not self.use_virtual_queues:
+            return 0.0
+        return self.capacity_dpp_z_weight * client.z_queue
+
+    def observe_batch_fill(self, batch_id: int, token_cost: float, budget: float) -> None:
+        """EMA of the verifier-budget fill fraction, the load signal used
+        by load_price and z_load_damping. One update per batch."""
+        if batch_id in self._seen_fill_batches:
+            return
+        self._seen_fill_batches.add(batch_id)
+        fill = min(1.0, max(0.0, float(token_cost) / max(1.0, float(budget))))
+        if self.capacity_dpp_fill_ema is None:
+            self.capacity_dpp_fill_ema = fill
+        else:
+            b = min(1.0, max(0.0, self.capacity_dpp_load_ema))
+            self.capacity_dpp_fill_ema = (1.0 - b) * self.capacity_dpp_fill_ema + b * fill
+
+    def _capacity_dpp_fill(self) -> float:
+        return 1.0 if self.capacity_dpp_fill_ema is None else float(self.capacity_dpp_fill_ema)
+
+    def capacity_dpp_load_scale(self) -> float:
+        """Multiplier on N in the quadratic drift term (1.0 when off)."""
+        if not self.capacity_dpp_load_price:
+            return 1.0
+        ref = max(1e-6, float(self.capacity_dpp_load_price_ref))
+        s = self._capacity_dpp_fill() / ref
+        return min(self.capacity_dpp_load_price_max, max(self.capacity_dpp_load_price_min, s))
+
+    def capacity_dpp_gamma_z(self, client: ClientProfile) -> float:
+        """Z term used to price gamma (absolute, or relative to the mean)."""
+        z_i = self.capacity_dpp_weighted_z(client)
+        if not self.capacity_dpp_z_relative or not self.capacity_dpp_clients:
+            return z_i
+        clients = self.capacity_dpp_clients
+        mean_z = sum(self.capacity_dpp_weighted_z(c) for c in clients) / len(clients)
+        rel = z_i - mean_z
+        if self.capacity_dpp_z_load_damping > 0.0:
+            rel *= max(0.0, 1.0 - self.capacity_dpp_z_load_damping * self._capacity_dpp_fill())
+        return rel
+
+    def capacity_dpp_rate(self, client: ClientProfile) -> float:
+        """Running rate estimate for beta_fair: cumulative useful tokens over
+        elapsed virtual time (s, at least 1), floored at 0.1 tok/s."""
+        tok = self._obj_tokens.get(client.client_id, 0.0)
+        t_s = max(1.0, self._obj_time_ms.get(client.client_id, 0.0) / 1000.0)
+        return max(0.1, tok / t_s)
+
+    def capacity_dpp_objective_multiplier(self, client: ClientProfile) -> float:
+        """w_i for objective_weight in {uniform, beta_fair}; 1.0 for uniform."""
+        if self.capacity_dpp_objective_weight != "beta_fair":
+            return 1.0
+        clients = self.capacity_dpp_clients or [client]
+        b = float(self.capacity_dpp_beta)
+        mean_w = sum(self.capacity_dpp_rate(c) ** (-b) for c in clients) / len(clients)
+        return self.capacity_dpp_rate(client) ** (-b) / max(1e-12, mean_w)
+
+    def capacity_dpp_benefit_weight(self, z_i: float) -> float:
+        floor = max(0.0, float(self.capacity_dpp_benefit_floor)) * self.V
+        return max(floor, self.V + z_i)
+
     def capacity_dpp_score(
         self,
         client: ClientProfile,
@@ -463,14 +617,42 @@ class OnlineController:
         use_virtual_queues is False, degenerating to argmax phi (i.e.
         largest gamma), which the tests check.
         """
-        z_i = client.z_queue if self.use_virtual_queues else 0.0
+        z_i = self.capacity_dpp_gamma_z(client)
         q_s = self.server_queue if self.use_virtual_queues else 0.0
         q_i = client.device_queue if self.use_virtual_queues else 0.0
         phi_hat = expected_useful_tokens_from_profile(acceptance_profile) if gamma > 0 else 1.0
-        benefit = (self.V + z_i) * phi_hat
+        if self.capacity_dpp_objective_weight == "deficit":
+            benefit = self.capacity_dpp_benefit_weight(z_i) * phi_hat
+        else:
+            benefit = self.V * self.capacity_dpp_objective_multiplier(client) * phi_hat
         verifier_cost = q_s * self.current_verifier_theta_f_ms_per_token * (gamma + 1)
         device_cost = q_i * gamma * self._capacity_dpp_device_cost_per_token_ms(client)
-        return float(benefit - verifier_cost - device_cost)
+        drift_cost = 0.0
+        if self.use_virtual_queues and self.capacity_dpp_quadratic_drift_weight > 0.0:
+            arrival_ms = self.current_verifier_theta_f_ms_per_token * (gamma + 1)
+            drift_cost = (
+                0.5
+                * self.capacity_dpp_quadratic_drift_weight
+                * max(1, self.current_active_clients)
+                * self.capacity_dpp_load_scale()
+                * arrival_ms
+                * arrival_ms
+            )
+        if gamma == max(self.gamma_choices):
+            # diagnostic only: the three terms of S_i(gamma_max) at decision time
+            self.last_decision_terms = {
+                "dec_benefit_gmax": float(benefit),
+                "dec_verifier_cost_gmax": float(verifier_cost),
+                "dec_device_cost_gmax": float(device_cost),
+                "dec_q_s": float(q_s), "dec_q_i": float(q_i), "dec_z_i": float(z_i),
+                "dec_theta_f": float(self.current_verifier_theta_f_ms_per_token),
+                "dec_device_cost_per_token_ms": float(self._capacity_dpp_device_cost_per_token_ms(client)),
+                "dec_drift_cost_gmax": float(drift_cost),
+                "dec_phi_gmax": float(phi_hat),
+                "dec_fill_ema": float(self._capacity_dpp_fill()),
+                "dec_load_scale": float(self.capacity_dpp_load_scale()),
+            }
+        return float(benefit - verifier_cost - device_cost - drift_cost)
 
     @staticmethod
     def _normalize_known_alpha_profile(
@@ -544,11 +726,11 @@ class OnlineController:
             (V + Z_i) * alpha^(gamma+1)  >=  Q_s*theta_f + Q_i*(tau_d + kappa/r).
         Tested to agree with the discrete argmax under the scalar model.
         """
-        z_i = client.z_queue if self.use_virtual_queues else 0.0
+        z_i = self.capacity_dpp_gamma_z(client)
         q_s = self.server_queue if self.use_virtual_queues else 0.0
         q_i = client.device_queue if self.use_virtual_queues else 0.0
         a = min(1.0 - 1e-12, max(1e-12, float(alpha)))
-        marginal_benefit = (self.V + z_i) * (a ** (gamma + 1))
+        marginal_benefit = self.capacity_dpp_benefit_weight(z_i) * (a ** (gamma + 1))
         marginal_cost = (
             q_s * self.current_verifier_theta_f_ms_per_token
             + q_i * self._capacity_dpp_device_cost_per_token_ms(client)
@@ -586,9 +768,65 @@ class OnlineController:
             return 0
         alpha = self._scalar_acceptance(client, use_ucb=False)
         c_value = self._goodspeed_cost_ratio(client)
+        self.last_decision_terms = {
+            "dec_c_value": float(c_value), "dec_alpha": float(alpha),
+            "dec_q_s": float(self.server_queue), "dec_q_i": float(client.device_queue),
+            "dec_theta_f": float(self.current_verifier_theta_f_ms_per_token),
+        }
         gamma = paper_index_gamma(alpha_hat=alpha, c_value=c_value, gamma_max=max(self.gamma_choices))
         feasible = [choice for choice in self.gamma_choices if choice <= gamma]
         return feasible[-1] if feasible else 0
+
+    def _goodspeed_orig_allocation(self, client_ids: list[int]) -> dict[int, int]:
+        """GOODSPEED-SCHED: integer S maximizing sum_i x_hat_i(S_i)/X_i under
+        sum_i S_i <= C, S_i <= gamma_max. x_hat_i is concave in S_i with
+        increments a_i^(S+1), so greedy marginal allocation is optimal."""
+        import heapq
+
+        gamma_max = max(self.gamma_choices)
+        alloc = {cid: 0 for cid in client_ids}
+        heap = []
+        for cid in client_ids:
+            a = min(1.0 - 1e-9, max(1e-9, self._gs_alpha.get(cid, self.goodspeed_alpha0)))
+            w = 1.0 / max(1e-9, self._gs_goodput.get(cid, 1.0))
+            if gamma_max > 0:
+                heap.append((-w * a, cid, a, w))
+        heapq.heapify(heap)
+        budget = int(self.goodspeed_budget_tokens)
+        while budget > 0 and heap:
+            _, cid, a, w = heapq.heappop(heap)
+            alloc[cid] += 1
+            budget -= 1
+            if alloc[cid] < gamma_max:
+                heapq.heappush(heap, (-w * a ** (alloc[cid] + 1), cid, a, w))
+        return alloc
+
+    def _goodspeed_orig_gamma(self, client: ClientProfile) -> int:
+        population = list(dict.fromkeys(self.goodspeed_population or [client.client_id]))
+        if client.client_id not in population:
+            population.append(client.client_id)
+        s_i = self._goodspeed_orig_allocation(population)[client.client_id]
+        feasible = [g for g in self.gamma_choices if g <= s_i]
+        self.last_decision_terms = {
+            "dec_gs_alpha": float(self._gs_alpha.get(client.client_id, self.goodspeed_alpha0)),
+            "dec_gs_goodput": float(self._gs_goodput.get(client.client_id, 1.0)),
+            "dec_gs_population": float(len(population)),
+        }
+        return feasible[-1] if feasible else 0
+
+    def observe_goodspeed_orig(
+        self, client: ClientProfile, gamma: int, useful_tokens: int, round_seconds: float | None = None
+    ) -> None:
+        cid = client.client_id
+        beta, eta = self.goodspeed_beta, self.goodspeed_eta
+        x = float(useful_tokens)  # accepted + correction/bonus token
+        if self.goodspeed_goodput_unit == "per_second" and round_seconds:
+            x /= max(1e-6, float(round_seconds))
+        self._gs_goodput[cid] = (1.0 - beta) * self._gs_goodput.get(cid, x) + beta * x
+        if gamma > 0:
+            accepted = min(int(gamma), max(0, int(useful_tokens) - 1))
+            a_prev = self._gs_alpha.get(cid, self.goodspeed_alpha0)
+            self._gs_alpha[cid] = (1.0 - eta) * a_prev + eta * accepted / float(gamma)
 
     def _round_time_estimate_ms(self, client: ClientProfile, gamma: int) -> float:
         """Round-trip estimate used by turbospec/fixed_slo/gelato: draft +
@@ -629,6 +867,13 @@ class OnlineController:
         self.fixed_slo_ms (uniform across clients here -- a simplification
         TASKS.md T3.4 explicitly allows; per-client SLOs would just need a
         dict keyed by client_id instead of one scalar)."""
+        if self.fixed_slo_mode == "rate_floor":
+            rates = {g: 1000.0 * self._turbospec_goodput(client, g) for g in self.gamma_choices}
+            meeting = [g for g, r in rates.items() if r >= self.min_tps]
+            if meeting:
+                return max(meeting)
+            best = max(rates.values())
+            return min(g for g, r in rates.items() if r == best)
         best_gamma = 0
         for candidate in self.gamma_choices:
             if self._round_time_estimate_ms(client, candidate) <= self.fixed_slo_ms:
@@ -681,7 +926,14 @@ class OnlineController:
     def _apply_exploration(self, client: ClientProfile, gamma: int) -> int:
         client.last_forced_exploration = False
         client.last_exploration_reason = "policy"
-        if self.policy not in {"adaptive_queue", "adaptive_ucb", "adaptive_index"}:
+        explored = {"adaptive_queue", "adaptive_ucb", "adaptive_index"}
+        if self.turbospec_exploration:
+            # also covers the SLO-aware baseline, which shares TurboSpec's
+            # point estimator and can freeze at gamma=0 the same way
+            explored = explored | {"turbospec", "fixed_slo"}
+        if self.capacity_dpp_exploration:
+            explored = explored | {"capacity_dpp"}
+        if self.policy not in explored:
             return gamma
         if not self._positive_gamma_choices:
             return gamma
@@ -719,6 +971,10 @@ class OnlineController:
             gamma = self._index_policy_gamma(client, use_ucb=True)
         elif self.policy == "goodspeed":
             gamma = self._goodspeed_gamma(client)
+        elif self.policy == "goodspeed_orig":
+            gamma = self._goodspeed_orig_gamma(client)
+            client.last_selected_gamma = gamma
+            return gamma  # the published algorithm has no forced exploration
         elif self.policy == "turbospec":
             gamma = self._turbospec_gamma(client)
         elif self.policy == "fixed_slo":
@@ -726,7 +982,9 @@ class OnlineController:
         elif self.policy == "gelato":
             gamma = self._gelato_gamma(client)
         elif self.policy == "capacity_dpp":
-            gamma = self._capacity_dpp_gamma(client, use_ucb=True)
+            gamma = self._capacity_dpp_gamma(
+                client, use_ucb=self.capacity_dpp_acceptance_estimate == "ucb"
+            )
         elif self.policy == "capacity_dpp_known_alpha":
             gamma = self._capacity_dpp_gamma(client, use_ucb=False)
         else:
@@ -744,6 +1002,10 @@ class OnlineController:
         client_receive_ms: float,
         useful_tokens: int,
     ) -> SlotObservation:
+        self._obj_tokens[client.client_id] = self._obj_tokens.get(client.client_id, 0.0) + float(useful_tokens)
+        self._obj_time_ms[client.client_id] = max(
+            self._obj_time_ms.get(client.client_id, 0.0), float(client_receive_ms)
+        )
         if not self.use_virtual_queues:
             client.z_queue = 0.0
             slot_index = self.slot_index(client_receive_ms)
@@ -791,6 +1053,20 @@ class OnlineController:
             slot_index=slot_index,
             slot_useful_tokens=slot_totals[slot_index],
         )
+
+    def observe_server_backlog(self, batch_id: int, backlog_ms: float) -> float:
+        """server_queue_work="backlog": Q_s is the verifier work (ms) still
+        waiting when a batch starts, i.e. the real queue, not a fluid drift
+        against a 1/theta_f capacity that ignores the per-batch overhead."""
+        if not self.use_virtual_queues:
+            self.server_queue = 0.0
+            self.server_price = 0.0
+            return self.server_price
+        if batch_id in self._seen_server_batches:
+            return self.server_price
+        self._seen_server_batches.add(batch_id)
+        self.server_queue = max(0.0, float(backlog_ms))
+        return self._refresh_server_price()
 
     def observe_server_batch(
         self,
@@ -848,25 +1124,45 @@ class OnlineController:
         slot_index = self.slot_index(edge_finish_ms)
         slot_budget_ms = self.slot_ms
         state = self._device_slot_state.get(client_id)
+        device_round_service_ms = max(0, int(gamma)) * (
+            max(0.0, float(tau_d_ms)) + max(0.0, float(kappa_over_r_ms))
+        )
+        # "lumped" (default; every run before 2026-11-01) charges the whole
+        # round to the slot it finishes in, so one gamma=8 draft of ~240 ms
+        # "overflows" a 100 ms slot and Q_i spikes although the device is
+        # never more than 100% busy; the next round then picks gamma=0.
+        # "spread" charges each slot only the part of
+        # [edge_finish - service, edge_finish] it contains.
+        spread = self.device_service_accounting == "spread" and device_round_service_ms > 0.0
+        start_ms = float(edge_finish_ms) - device_round_service_ms
+        first_slot = min(self.slot_index(start_ms), slot_index) if spread else slot_index
         if state is None:
-            current_slot = slot_index
+            current_slot = first_slot
             slot_base_queue = 0.0
             slot_service_ms = 0.0
         else:
             current_slot, slot_base_queue, slot_service_ms = state
 
-        if slot_index != current_slot:
-            finalized_queue = max(0.0, slot_base_queue + slot_service_ms - slot_budget_ms)
-            for _ in range(current_slot + 1, slot_index):
-                finalized_queue = max(0.0, finalized_queue - slot_budget_ms)
-            current_slot = slot_index
-            slot_base_queue = finalized_queue
-            slot_service_ms = 0.0
+        def advance_to(j: int) -> None:
+            nonlocal current_slot, slot_base_queue, slot_service_ms
+            if j <= current_slot:
+                return
+            queue = max(0.0, slot_base_queue + slot_service_ms - slot_budget_ms)
+            for _ in range(current_slot + 1, j):
+                queue = max(0.0, queue - slot_budget_ms)
+            current_slot, slot_base_queue, slot_service_ms = j, queue, 0.0
 
-        device_round_service_ms = max(0, int(gamma)) * (
-            max(0.0, float(tau_d_ms)) + max(0.0, float(kappa_over_r_ms))
-        )
-        slot_service_ms += device_round_service_ms
+        if spread:
+            for j in range(first_slot, slot_index + 1):
+                lo = max(start_ms, j * self.slot_ms)
+                hi = min(float(edge_finish_ms), (j + 1) * self.slot_ms)
+                advance_to(j)
+                # a part falling in an already-closed slot stays in the
+                # current one (cannot happen for one sequential device)
+                slot_service_ms += max(0.0, hi - lo)
+        else:
+            advance_to(slot_index)
+            slot_service_ms += device_round_service_ms
         device_queue = max(0.0, slot_base_queue + slot_service_ms - slot_budget_ms)
         self._device_slot_state[client_id] = (current_slot, slot_base_queue, slot_service_ms)
         return device_queue
@@ -890,4 +1186,7 @@ class OnlineController:
         )
         if not self.use_virtual_queues:
             client.device_queue = 0.0
+        if self.policy == "goodspeed_orig":
+            round_seconds = max(0.0, client_receive_ms - client.virtual_start_time_ms) / 1000.0
+            self.observe_goodspeed_orig(client, gamma, useful_tokens, round_seconds)
         return self.observe_completion(client, client_receive_ms, useful_tokens)

@@ -90,6 +90,9 @@ class VerificationBatchMetadata:
     verify_finish_ms: float
     forced_service: bool = False
     sum_capacity_value: float = 0.0
+    # verifier tokens still waiting (arrived by batch_start_ms) after this
+    # batch was taken; read by server_queue_work="backlog".
+    backlog_token_cost: int = 0
 
 
 @dataclass
@@ -98,18 +101,48 @@ class VerificationQueue:
     random_seed: int = 0
     _rng: random.Random = field(init=False, repr=False)
     last_batch_forced_service: bool = False
+    # capacity_knapsack variants (2026-11-01). Section 6.2 as written lets
+    # the DP pick an empty batch when every v_i <= 0; with a real theta_f
+    # this starves the verifier (Q_s spiral). "work_conserving" instead
+    # always serves a full batch ranked by v_i; "scheduler_theta_f=False"
+    # drops the Q_s*theta_f term from v_i (theta_f then only prices gamma).
+    capacity_work_conserving: bool = False
+    capacity_scheduler_theta_f: bool = True
+    # scheduler="vtc": Virtual Token Counter (Sheng et al., OSDI'24) at
+    # verifier-token granularity. counter[c] grows by gamma+1 per served
+    # request. A client seen for the first time starts at the minimum
+    # counter of the backlogged clients (or, with an empty backlog, at the
+    # counter of the last served client) so late joiners earn no credit.
+    # VTC's lift on every re-entry to the backlog is NOT applied: here each
+    # active client has one outstanding round at a time and leaves the
+    # queue between rounds (draft + network), so that lift would erase the
+    # deficit VTC is meant to repay. Unused for every other scheduler.
+    vtc_counter: dict = field(default_factory=dict)
+    _vtc_last_served: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.random_seed)
 
+    def _vtc_lift(self, request: VerificationRequest) -> None:
+        cid = request.client_id
+        if cid in self.vtc_counter:
+            return
+        backlogged = {r.client_id for r in self.waiting}
+        floor = (min(self.vtc_counter.get(c, 0.0) for c in backlogged)
+                 if backlogged else self._vtc_last_served)
+        self.vtc_counter[cid] = floor
+
     def push(self, request: VerificationRequest) -> None:
+        self._vtc_lift(request)
         self.waiting.append(request)
         self.waiting.sort(key=lambda item: item.arrival_time)
 
     def extend(self, requests: list[VerificationRequest]) -> None:
         if not requests:
             return
-        self.waiting.extend(requests)
+        for request in requests:
+            self._vtc_lift(request)
+            self.waiting.append(request)
         self.waiting.sort(key=lambda item: item.arrival_time)
 
     def pop_batch(
@@ -128,6 +161,8 @@ class VerificationQueue:
             return []
         if scheduler_name == "fcfs":
             selected = self._select_fcfs(eligible, max_batch_size, verify_token_budget)
+        elif scheduler_name == "vtc":
+            selected = self._select_vtc(eligible, max_batch_size, verify_token_budget)
         elif scheduler_name == "random":
             selected = self._select_random(eligible, max_batch_size, verify_token_budget)
         elif scheduler_name == "equal_tokens":
@@ -199,18 +234,29 @@ class VerificationQueue:
             # the empty selection (value 0.0) over any negative-value pick,
             # so "allow an empty batch when every value is non-positive"
             # falls out of the existing DP structure with no extra code.
-            selected = self._select_knapsack(
-                eligible,
-                max_batch_size,
-                verify_token_budget,
-                value_fn=lambda request: request.capacity_dpp_value,
-            )
+            if self.capacity_scheduler_theta_f:
+                value_fn = lambda request: request.capacity_dpp_value
+            else:
+                value_fn = lambda request: (
+                    request.service_weight * request.expected_useful_tokens
+                )
+            if self.capacity_work_conserving:
+                selected = self._select_ranked_by_value(
+                    eligible, max_batch_size, verify_token_budget, value_fn
+                )
+            else:
+                selected = self._select_knapsack(
+                    eligible,
+                    max_batch_size,
+                    verify_token_budget,
+                    value_fn=value_fn,
+                )
         else:
             raise ValueError(
                 "verification_batching.scheduler must be one of: "
                 "fcfs, random, equal_tokens, max_expected_accepted_tokens, "
                 "max_throughput, max_expected_accepted_per_cost, weighted_utility, "
-                "knapsack, capacity_knapsack"
+                "knapsack, capacity_knapsack, vtc"
             )
 
         self.last_batch_forced_service = not selected
@@ -257,6 +303,33 @@ class VerificationQueue:
     ) -> float:
         del utility_lambda
         return cls._weighted_utility_value(request, 0.0) / request.verifier_token_cost
+
+    def _select_vtc(
+        self,
+        eligible: list[VerificationRequest],
+        max_batch_size: int,
+        verify_token_budget: int,
+    ) -> list[VerificationRequest]:
+        """Lowest counter first (ties: earliest arrival), fill up to the
+        token budget and batch size like FCFS; charge gamma+1 per pick."""
+        order = sorted(
+            eligible,
+            key=lambda r: (self.vtc_counter.get(r.client_id, 0.0), r.arrival_time),
+        )
+        selected: list[VerificationRequest] = []
+        total_cost = 0
+        for request in order:
+            if len(selected) >= max_batch_size:
+                break
+            cost = request.verifier_token_cost
+            if total_cost + cost <= verify_token_budget or not selected:
+                selected.append(request)
+                total_cost += cost
+        for request in selected:
+            cid = request.client_id
+            self.vtc_counter[cid] = self.vtc_counter.get(cid, 0.0) + request.verifier_token_cost
+            self._vtc_last_served = self.vtc_counter[cid]
+        return selected
 
     @staticmethod
     def _select_fcfs(
@@ -317,6 +390,32 @@ class VerificationQueue:
             if total_cost + request_cost <= verify_token_budget:
                 selected.append(request)
                 total_cost += request_cost
+        return selected
+
+    @staticmethod
+    def _select_ranked_by_value(
+        eligible: list[VerificationRequest],
+        max_batch_size: int,
+        verify_token_budget: int,
+        value_fn,
+    ) -> list[VerificationRequest]:
+        """Work-conserving: fill the batch in descending v_i (ties: FCFS)
+        while it fits the token budget; never returns empty."""
+        order = sorted(
+            range(len(eligible)),
+            key=lambda i: (-value_fn(eligible[i]), eligible[i].arrival_time, i),
+        )
+        budget = max(1, verify_token_budget)
+        selected: list[VerificationRequest] = []
+        used = 0
+        for i in order:
+            if len(selected) >= max(1, max_batch_size):
+                break
+            cost = eligible[i].verifier_token_cost
+            if used + cost > budget and selected:
+                continue
+            selected.append(eligible[i])
+            used += cost
         return selected
 
     @classmethod

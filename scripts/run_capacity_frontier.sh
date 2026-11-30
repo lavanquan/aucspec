@@ -1,7 +1,7 @@
 #!/bin/bash
 set -x
 cd /software/projects/pawsey1257/quanla/aucspec
-module load pytorch/2.7.1-rocm6.3.3
+module load pawseyenv/2025.08 pytorch/2.7.1-rocm6.3.3  # 2026.11 stack is default since 2026-11
 
 PROJECT=/software/projects/pawsey1257/quanla/aucspec
 export PYTHONUSERBASE="$PROJECT/.pythonuserbase-rocm-vllm"
@@ -28,4 +28,6 @@ mkdir -p "$TRITON_CACHE_DIR" "$XDG_CACHE_HOME" "$HF_HOME" "$HF_DATASETS_CACHE" "
 python3 -m pip install --break-system-packages --quiet pandas pyyaml matplotlib 2>&1 | tail -5
 
 python3 scripts/run_capacity_frontier.py "$@"
-echo "=== CAPACITY_FRONTIER_DONE exit=$? ==="
+status=$?
+echo "=== CAPACITY_FRONTIER_DONE exit=$status ==="
+exit $status

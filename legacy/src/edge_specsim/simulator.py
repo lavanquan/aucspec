@@ -163,6 +163,54 @@ class EdgeSpecSimulator:
             target_replication_factor=target_replication_factor,
             service_time_model=str(batching.get("service_time_model", "per_request_average")),
         )
+        self.verifier.theta_f_signal = str(batching.get("theta_f_signal", "none")).lower()
+        if self.verifier.theta_f_signal not in {"none", "measured", "fixed"}:
+            raise ValueError("verification_batching.theta_f_signal must be none, measured or fixed")
+        self.verifier.theta_f_fixed_ms = float(batching.get("theta_f_fixed_ms", 0.0))
+        # Work charged to the server virtual queue Q_s per batch.
+        # "wall" (default, every run before 2026-11-03): batch_token_cost x
+        # the batch's own theta_f, which without a roofline model is the
+        # whole batch wall time / tokens (a_mem included). Under continuous
+        # dispatch the verifier is ~100% busy, so Q_s then random-walks up
+        # regardless of gamma. "theta_f": batch_token_cost x the SAME
+        # theta_f the controller prices with (theta_f_signal), i.e. only
+        # the marginal per-token work that gamma controls.
+        self.verifier.causal_release_bound = bool(batching.get("causal_release_bound", False))
+        self._age_weights = bool(batching.get("age_weights", False))
+        # verification_batching.value_acceptance: acceptance estimate used for the
+        # batch value v_i = w_i * E[useful](phi_i). "point" (default, all results
+        # so far) uses alpha_hat; "ucb" uses the optimistic profile, which avoids
+        # the starvation trap where a client with alpha_hat~0 is never batched
+        # and so never updates alpha_hat.
+        self.value_acceptance = self._parse_value_acceptance(batching)
+        self.server_queue_work = str(batching.get("server_queue_work", "wall")).lower()
+        if self.server_queue_work not in {"wall", "theta_f", "backlog"}:
+            raise ValueError(
+                "verification_batching.server_queue_work must be wall, theta_f or backlog"
+            )
+        self.verifier.server_queue.capacity_work_conserving = bool(
+            batching.get("capacity_work_conserving", False)
+        )
+        self.verifier.server_queue.capacity_scheduler_theta_f = bool(
+            batching.get("capacity_scheduler_theta_f", True)
+        )
+        self._awaiting_verify: set[int] = set()
+        self._done_clients: set[int] = set()
+        self.causal_batching = bool(batching.get("causal_batching", False))
+        if self.causal_batching:
+            self.verifier.arrival_lower_bound = self._next_arrival_lower_bound
+        self.verifier.early_close = bool(batching.get("early_close_when_all_waiting", False))
+        self.verifier.dispatch_mode = str(batching.get("dispatch_mode", "window")).lower()
+        if self.verifier.dispatch_mode not in {"window", "continuous"}:
+            raise ValueError("verification_batching.dispatch_mode must be window or continuous")
+        self.barrier_sync = bool(batching.get("barrier_sync", False))
+        if self.barrier_sync:
+            if not self.causal_batching:
+                raise ValueError("verification_batching.barrier_sync requires causal_batching: true")
+            # no time window: the causal gate waits until every active
+            # client has submitted, then one batch verifies all of them.
+            self.verifier.batch_wait_ms = float("inf")
+        self.verifier.all_clients_waiting = self._all_clients_waiting
         proposal_distribution_payload = (
             "delta_proposal" if self.sampling_temperature <= 0.0 else "full_vocab_logprobs"
         )
@@ -188,6 +236,61 @@ class EdgeSpecSimulator:
             proposal_vocab_size=self.target.vocab_size,
             known_alpha_profile=load_known_alpha_profile(controller_cfg),
         )
+        self.controller.device_service_accounting = str(
+            controller_cfg.get("device_service_accounting", "lumped")
+        ).lower()
+        if self.controller.device_service_accounting not in {"lumped", "spread"}:
+            raise ValueError("controller.device_service_accounting must be lumped or spread")
+        dpp_cfg = controller_cfg.get("capacity_dpp", {}) or {}
+        self.controller.capacity_dpp_acceptance_estimate = str(
+            dpp_cfg.get("acceptance_estimate", "ucb")
+        ).lower()
+        if self.controller.capacity_dpp_acceptance_estimate not in {"ucb", "point"}:
+            raise ValueError("controller.capacity_dpp.acceptance_estimate must be ucb or point")
+        self.controller.capacity_dpp_quadratic_drift_weight = max(
+            0.0, float(dpp_cfg.get("quadratic_drift_weight", 0.0))
+        )
+        self.controller.capacity_dpp_z_weight = max(
+            0.0, float(dpp_cfg.get("z_weight", 1.0))
+        )
+        self.controller.capacity_dpp_z_relative = bool(dpp_cfg.get("z_relative", False))
+        self.controller.capacity_dpp_exploration = bool(dpp_cfg.get("exploration", False))
+        self.controller.capacity_dpp_objective_weight = str(dpp_cfg.get("objective_weight", "deficit")).lower()
+        if self.controller.capacity_dpp_objective_weight not in {"deficit", "uniform", "beta_fair"}:
+            raise ValueError("controller.capacity_dpp.objective_weight must be deficit, uniform or beta_fair")
+        self.controller.capacity_dpp_beta = float(dpp_cfg.get("beta", 0.5))
+        self.controller.turbospec_exploration = bool(
+            controller_cfg.get("turbospec_exploration", False)
+        )
+        self.controller.fixed_slo_mode = str(controller_cfg.get("fixed_slo_mode", "round_time")).lower()
+        if self.controller.fixed_slo_mode not in {"round_time", "rate_floor"}:
+            raise ValueError("controller.fixed_slo_mode must be round_time or rate_floor")
+        self.controller.capacity_dpp_benefit_floor = max(
+            0.0, float(dpp_cfg.get("benefit_floor", 0.0))
+        )
+        self.controller.capacity_dpp_load_price = bool(dpp_cfg.get("load_price", False))
+        self.controller.capacity_dpp_load_price_ref = float(dpp_cfg.get("load_price_ref", 1.0))
+        self.controller.capacity_dpp_load_price_min = float(dpp_cfg.get("load_price_min", 0.25))
+        self.controller.capacity_dpp_load_price_max = float(dpp_cfg.get("load_price_max", 1.0))
+        self.controller.capacity_dpp_load_ema = float(dpp_cfg.get("load_ema", 0.05))
+        self.controller.capacity_dpp_z_load_damping = max(
+            0.0, float(dpp_cfg.get("z_load_damping", 0.0))
+        )
+        # verification_batching.service_weight_v: the V used in the batch
+        # weight w_i = V_s + w_z Z_i, decoupled from the controller V that
+        # prices gamma. None (default) = controller V (old behaviour). When
+        # verify_token_budget binds, a large V makes the knapsack rank by
+        # alpha only and lagging low-alpha clients wait longest.
+        sw_v = (self.cfg.get("verification_batching", {}) or {}).get("service_weight_v")
+        self.service_weight_v = None if sw_v is None else float(sw_v)
+        if getattr(self, "_age_weights", False):
+            self.verifier.weight_refresh = self._aged_service_weight
+        gs_cfg = controller_cfg.get("goodspeed_orig", {}) or {}
+        self.controller.goodspeed_budget_tokens = int(gs_cfg.get("budget_tokens", 24))
+        self.controller.goodspeed_beta = float(gs_cfg.get("beta", 0.5))
+        self.controller.goodspeed_eta = float(gs_cfg.get("eta", 0.1))
+        self.controller.goodspeed_alpha0 = float(gs_cfg.get("alpha0", 0.5))
+        self.controller.goodspeed_goodput_unit = str(gs_cfg.get("goodput_unit", "per_second"))
         self.records: list[dict[str, object]] = []
         self.detailed_log = detailed_log
         self.total_rounds = 0
@@ -217,6 +320,15 @@ class EdgeSpecSimulator:
         # in client-index order. We therefore load population_n_max * Q
         # prompts regardless of the requested num_clients.
         self._nested_population = bool(sim.get("nested_population", False))
+        # Stop each client once its virtual clock passes the measurement
+        # window: any round it would start afterwards receives after
+        # measurement_end_ms, so it can never be counted, and under
+        # batch_wall it cannot join a batch that serves an in-window round
+        # (those batches start before measurement_end_ms). Without this the
+        # run continues until every client finishes questions_per_client.
+        self.stop_at_measurement_end = bool(
+            experiment_cfg.get("stop_at_measurement_end", False)
+        )
         self._nested_qpc = int(sim.get("questions_per_client", 5))
         self._nested_n_max = int(sim.get("population_n_max", sim["num_clients"]))
         self.population_fingerprint = ""
@@ -226,6 +338,8 @@ class EdgeSpecSimulator:
         samples = load_samples(self.cfg["dataset"])
         self.samples = list(samples)
         self.clients = self._make_clients(self.samples, num_clients=num_clients)
+        self._clients_by_id = {int(c.client_id): c for c in self.clients}
+        self.controller.capacity_dpp_clients = list(self.clients)
 
     @staticmethod
     def _prefix_hash(token_ids: list[int]) -> int:
@@ -248,6 +362,36 @@ class EdgeSpecSimulator:
         normalized = [probability / total_probability for probability in probabilities]
         selected_name = random.choices(names, weights=normalized, k=1)[0]
         return selected_name, class_cfgs[selected_name]
+
+    @staticmethod
+    def _parse_value_acceptance(batching: dict) -> str:
+        value = str(batching.get("value_acceptance", "point")).lower()
+        if value not in {"point", "ucb"}:
+            raise ValueError("verification_batching.value_acceptance must be point or ucb")
+        return value
+
+    def _value_acceptance_profile(self, client, gamma: int) -> list[float]:
+        """Acceptance profile behind the batch value E[useful] (see value_acceptance)."""
+        return self.controller.decision_acceptance_profile(
+            client, gamma, use_ucb=getattr(self, "value_acceptance", "point") == "ucb"
+        )
+
+    def _aged_service_weight(self, request, now_ms: float) -> float:
+        """verification_batching.age_weights: w_i = m_i (V_s + w_z Z_i(t)),
+        with Z_i(t) = Z_i + min_tps * wait, the deficit the client accrues
+        while its request sits unserved (Z only updates on completions)."""
+        client = self._clients_by_id[int(request.client_id)]
+        ctrl = self.controller
+        v_s = ctrl.V if self.service_weight_v is None else self.service_weight_v
+        mode = getattr(ctrl, "capacity_dpp_objective_weight", "deficit")
+        if mode != "deficit":
+            # objective_weight uniform / beta_fair: no deficit and no aging term
+            return client.diagnostic_priority_multiplier * v_s * ctrl.capacity_dpp_objective_multiplier(client)
+        z = ctrl.capacity_dpp_weighted_z(client)
+        if ctrl.use_virtual_queues:
+            wait_s = max(0.0, float(now_ms) - float(request.arrival_time)) / 1000.0
+            z += ctrl.capacity_dpp_z_weight * ctrl.min_tps * wait_s
+        return client.diagnostic_priority_multiplier * (v_s + z)
 
     @staticmethod
     def _transfer_time_ms(payload_bytes: float, rate_mbps: float, packet_loss: float) -> float:
@@ -448,6 +592,34 @@ class EdgeSpecSimulator:
             qpc = self._nested_qpc
             for i in range(num_clients):
                 shards[i] = _deque(samples[i * qpc : (i + 1) * qpc])
+            # simulation.nested_class_datasets: honour client_classes.<name>.dataset
+            # in nested mode (default False = old behaviour: every client draws
+            # from the global dataset). Client i of class k gets block
+            # rank_k(i) of class k's own pool, where rank_k(i) counts earlier
+            # clients of the same class, so the assignment of client i does not
+            # depend on clients after it.
+            if bool(self.cfg["simulation"].get("nested_class_datasets", False)):
+                class_pools: dict[str, list] = {}
+                class_rank: dict[str, int] = {}
+                for i in range(num_clients):
+                    override = assigned_cfgs[i].get("dataset")
+                    if not override:
+                        continue
+                    name = assigned_names[i]
+                    if name not in class_pools:
+                        class_dataset_cfg = dict(self.cfg["dataset"])
+                        class_dataset_cfg.update(override)
+                        class_dataset_cfg["num_questions"] = self._nested_n_max * qpc
+                        class_pools[name] = list(load_samples(class_dataset_cfg))
+                        self.samples.extend(class_pools[name])
+                    rank = class_rank.get(name, 0)
+                    class_rank[name] = rank + 1
+                    block = class_pools[name][rank * qpc : (rank + 1) * qpc]
+                    if len(block) < qpc:
+                        raise ValueError(
+                            f"class {name}: pool too small for nested block {rank} (qpc={qpc})"
+                        )
+                    shards[i] = _deque(block)
             fp_payload = _json.dumps(
                 {
                     "seed": int(self.cfg["simulation"]["seed"]),
@@ -597,14 +769,54 @@ class EdgeSpecSimulator:
             await self.verifier.close()
         self._write_results()
 
+    def _past_measurement_end(self, client: ClientProfile) -> bool:
+        return (
+            self.stop_at_measurement_end
+            and self.measurement_end_ms is not None
+            and client.virtual_time_ms >= self.measurement_end_ms
+        )
+
+    def _all_clients_waiting(self) -> bool:
+        return all(
+            client.client_id in self._done_clients or client.client_id in self._awaiting_verify
+            for client in self.clients
+        )
+
+    def _next_arrival_lower_bound(self) -> float:
+        """A client that is not waiting on the verifier will next arrive at
+        the server no earlier than its current virtual time."""
+        bound = float("inf")
+        for client in self.clients:
+            if client.client_id in self._done_clients or client.client_id in self._awaiting_verify:
+                continue
+            bound = min(bound, client.virtual_time_ms)
+        return bound
+
     async def _run_client(self, client: ClientProfile) -> None:
-        while client.start_next_sample():
+        try:
+            await self._run_client_rounds(client)
+        finally:
+            self._done_clients.add(client.client_id)
+            exited = getattr(self.verifier, "client_exited", None)
+            if exited is not None:
+                exited(client.client_id)
+            else:
+                self.verifier.notify()
+
+    async def _run_client_rounds(self, client: ClientProfile) -> None:
+        while not self._past_measurement_end(client) and client.start_next_sample():
             assert client.current_sample is not None
             worker = self.workers[client.client_id % len(self.workers)]
             await worker.reset_client(client.client_id)
             self.target.set_confirmed_prefix(client.client_id, [])
             sample_round = 0
             while client.remaining_tokens > 0:
+                if self._past_measurement_end(client):
+                    print(
+                        f"client={client.client_id:02d} stopped at measurement end "
+                        f"virtual_ms={client.virtual_time_ms:.1f}"
+                    )
+                    return
                 reached_eos = await self._run_round(client, sample_round)
                 sample_round += 1
                 if reached_eos:
@@ -640,7 +852,10 @@ class EdgeSpecSimulator:
         gamma_rate_signal_mbps = self.controller.estimated_uplink_rate_mbps(client)
         gamma_rate_signal_age_rounds = self.controller.uplink_rate_signal_age_rounds(client)
         server_queue_before = self.controller.server_queue
+        self.controller.last_decision_terms = {}
+        self.controller.goodspeed_population = [c.client_id for c in self._active_clients()]
         selected_gamma = self.controller.choose_gamma(client, self.total_rounds)
+        decision_terms = dict(self.controller.last_decision_terms)
         gamma = min(selected_gamma, max(0, remaining - 1))
         client.gamma = gamma
         worker = self.workers[client.client_id % len(self.workers)]
@@ -692,6 +907,8 @@ class EdgeSpecSimulator:
             measured_wall_latency_ms=draft_wall_latency_ms,
             fixed_latency_ms=client.draft_fixed_latency_ms,
             speed_multiplier=client.draft_speed_multiplier,
+            draft_tokens=gamma,
+            draft_tokens_per_second=client.draft_tokens_per_second,
         )
         draft_wait_ms = draft_queue_wait_ms(
             measured_gpu_latency_ms=draft.latency_ms,
@@ -723,6 +940,9 @@ class EdgeSpecSimulator:
         draft_start_ms = client.virtual_time_ms
         draft_finish_ms = draft_start_ms + draft_edge_latency_ms
         server_arrival_ms = draft_finish_ms + client.rtt_ms / 2.0 + upload_ms
+        # no await between this add and the queue put inside submit(), so
+        # the batcher never sees the client as neither drafting nor queued
+        self._awaiting_verify.add(client.client_id)
         batch_metadata, verification = await self.verifier.submit(
             client_id=client.client_id,
             context_token_ids=context_token_ids,
@@ -734,20 +954,20 @@ class EdgeSpecSimulator:
             # defaults to 1.0 (no-op) unless clients.diagnostic_priority_multiplier
             # is set in config, so this does not change any prior experiment.
             weight=client.diagnostic_priority_multiplier
-            * (self.controller.V + (client.z_queue if self.controller.use_virtual_queues else 0.0)),
+            * (
+                (self.controller.V if self.service_weight_v is None else self.service_weight_v)
+                + self.controller.capacity_dpp_weighted_z(client)
+            ),
             deadline=None,
             expected_acceptance_rate=client.alpha_hat,
-            expected_acceptance_profile=self.controller.decision_acceptance_profile(
-                client,
-                gamma,
-                use_ucb=False,
-            ),
+            expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
             # only used by the capacity_knapsack value_fn (0.0 default is a
             # no-op for every legacy scheduler, see verification_queue.py).
             server_queue_price=self.controller.server_queue,
             theta_f_ms_per_token=self.controller.current_verifier_theta_f_ms_per_token,
         )
+        self._awaiting_verify.discard(client.client_id)
         batch_id = batch_metadata.batch_id
         verification_batch_size = batch_metadata.batch_size
 
@@ -807,12 +1027,28 @@ class EdgeSpecSimulator:
             batch_start_ms=batch_metadata.batch_start_ms,
             verify_finish_ms=batch_metadata.verify_finish_ms,
         )
-        lambda_price = self.controller.observe_server_batch(
+        self.controller.observe_batch_fill(
             batch_id=batch_id,
-            verify_finish_ms=batch_metadata.verify_finish_ms,
-            theta_f_ms_per_token=batch_metadata.theta_f_ms_per_token,
-            verifier_token_cost=batch_metadata.batch_token_cost,
+            token_cost=batch_metadata.batch_token_cost,
+            budget=batch_metadata.batch_token_budget,
         )
+        if self.server_queue_work == "backlog":
+            lambda_price = self.controller.observe_server_backlog(
+                batch_id=batch_id,
+                backlog_ms=self.controller.current_verifier_theta_f_ms_per_token
+                * batch_metadata.backlog_token_cost,
+            )
+        else:
+            lambda_price = self.controller.observe_server_batch(
+                batch_id=batch_id,
+                verify_finish_ms=batch_metadata.verify_finish_ms,
+                theta_f_ms_per_token=(
+                    self.controller.current_verifier_theta_f_ms_per_token
+                    if self.server_queue_work == "theta_f"
+                    else batch_metadata.theta_f_ms_per_token
+                ),
+                verifier_token_cost=batch_metadata.batch_token_cost,
+            )
         round_latency_ms = virtual_timing["virtual_round_latency_ms"]
         edge_finish_ms = virtual_timing["uplink_start_ms"] + upload_ms
         tau_d_ms = self.controller._draft_time_ms_per_token(client)
@@ -897,6 +1133,7 @@ class EdgeSpecSimulator:
             "alpha_failure_events": client.alpha_failure_events,
             "z_queue": client.z_queue,
             "device_queue": client.device_queue,
+            **decision_terms,
             "server_queue": self.controller.server_queue,
             "lambda_price": lambda_price,
             "rtt_ms": client.rtt_ms,
@@ -1005,7 +1242,9 @@ class EdgeSpecSimulator:
         artifacts_dir = output.parent / f"{output_stem}_artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
         with output.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(self.records[0].keys()))
+            # union of keys: decision-term diagnostics are absent on some rows
+            fieldnames = list(dict.fromkeys(k for record in self.records for k in record))
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(self.records)
         df = pd.DataFrame(self.records)
@@ -1089,6 +1328,8 @@ class EdgeSpecSimulator:
             },
             "verifier_service_time_model": self.verifier.service_time_model,
             "target_verify_mode": getattr(getattr(self, "target", None), "verify_mode", None),
+            "causal_batching": getattr(self, "causal_batching", False),
+            "stop_at_measurement_end": getattr(self, "stop_at_measurement_end", False),
             "target_enable_prefix_caching": getattr(
                 getattr(self, "target", None), "enable_prefix_caching", None
             ),
