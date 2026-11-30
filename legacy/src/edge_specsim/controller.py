@@ -114,6 +114,21 @@ class OnlineController:
         # whose point-estimate argmax otherwise can freeze at gamma=0 (no
         # acceptance feedback at gamma=0). False = original TurboSpec.
         self.turbospec_exploration = False
+        # capacity_dpp_exploration: apply the same warm-up/epsilon exploration to
+        # capacity_dpp (diagnostic for point-estimate acceptance). False = original.
+        self.capacity_dpp_exploration = False
+        # capacity_dpp.objective_weight: the per-client weight that multiplies the
+        # expected useful tokens, in BOTH the depth score and the batch value.
+        #   "deficit"   (default): V + Z_i (relative/damped as configured) and the
+        #               aged batch weight V_s + w_z (Z_i + x*wait) -- original.
+        #   "uniform":  constant V (depth) / V_s (batch): goodput-maximizing.
+        #   "beta_fair": V * w_i (depth) / V_s * w_i (batch) with
+        #               w_i = r_i^-beta / mean_j r_j^-beta, r_i = cumulative useful
+        #               tokens / elapsed virtual time (floored at 0.1 tok/s).
+        self.capacity_dpp_objective_weight = "deficit"
+        self.capacity_dpp_beta = 0.5
+        self._obj_tokens: dict[int, float] = {}
+        self._obj_time_ms: dict[int, float] = {}
         # fixed_slo_mode: "round_time" (original: largest gamma whose round-time
         # estimate <= fixed_slo_ms) or "rate_floor" (largest gamma whose
         # predicted rate E[tokens](gamma)/round_time(gamma) >= min_tps = x,
@@ -565,6 +580,22 @@ class OnlineController:
             rel *= max(0.0, 1.0 - self.capacity_dpp_z_load_damping * self._capacity_dpp_fill())
         return rel
 
+    def capacity_dpp_rate(self, client: ClientProfile) -> float:
+        """Running rate estimate for beta_fair: cumulative useful tokens over
+        elapsed virtual time (s, at least 1), floored at 0.1 tok/s."""
+        tok = self._obj_tokens.get(client.client_id, 0.0)
+        t_s = max(1.0, self._obj_time_ms.get(client.client_id, 0.0) / 1000.0)
+        return max(0.1, tok / t_s)
+
+    def capacity_dpp_objective_multiplier(self, client: ClientProfile) -> float:
+        """w_i for objective_weight in {uniform, beta_fair}; 1.0 for uniform."""
+        if self.capacity_dpp_objective_weight != "beta_fair":
+            return 1.0
+        clients = self.capacity_dpp_clients or [client]
+        b = float(self.capacity_dpp_beta)
+        mean_w = sum(self.capacity_dpp_rate(c) ** (-b) for c in clients) / len(clients)
+        return self.capacity_dpp_rate(client) ** (-b) / max(1e-12, mean_w)
+
     def capacity_dpp_benefit_weight(self, z_i: float) -> float:
         floor = max(0.0, float(self.capacity_dpp_benefit_floor)) * self.V
         return max(floor, self.V + z_i)
@@ -590,7 +621,10 @@ class OnlineController:
         q_s = self.server_queue if self.use_virtual_queues else 0.0
         q_i = client.device_queue if self.use_virtual_queues else 0.0
         phi_hat = expected_useful_tokens_from_profile(acceptance_profile) if gamma > 0 else 1.0
-        benefit = self.capacity_dpp_benefit_weight(z_i) * phi_hat
+        if self.capacity_dpp_objective_weight == "deficit":
+            benefit = self.capacity_dpp_benefit_weight(z_i) * phi_hat
+        else:
+            benefit = self.V * self.capacity_dpp_objective_multiplier(client) * phi_hat
         verifier_cost = q_s * self.current_verifier_theta_f_ms_per_token * (gamma + 1)
         device_cost = q_i * gamma * self._capacity_dpp_device_cost_per_token_ms(client)
         drift_cost = 0.0
@@ -897,6 +931,8 @@ class OnlineController:
             # also covers the SLO-aware baseline, which shares TurboSpec's
             # point estimator and can freeze at gamma=0 the same way
             explored = explored | {"turbospec", "fixed_slo"}
+        if self.capacity_dpp_exploration:
+            explored = explored | {"capacity_dpp"}
         if self.policy not in explored:
             return gamma
         if not self._positive_gamma_choices:
@@ -966,6 +1002,10 @@ class OnlineController:
         client_receive_ms: float,
         useful_tokens: int,
     ) -> SlotObservation:
+        self._obj_tokens[client.client_id] = self._obj_tokens.get(client.client_id, 0.0) + float(useful_tokens)
+        self._obj_time_ms[client.client_id] = max(
+            self._obj_time_ms.get(client.client_id, 0.0), float(client_receive_ms)
+        )
         if not self.use_virtual_queues:
             client.z_queue = 0.0
             slot_index = self.slot_index(client_receive_ms)
