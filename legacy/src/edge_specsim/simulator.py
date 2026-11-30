@@ -177,6 +177,12 @@ class EdgeSpecSimulator:
         # the marginal per-token work that gamma controls.
         self.verifier.causal_release_bound = bool(batching.get("causal_release_bound", False))
         self._age_weights = bool(batching.get("age_weights", False))
+        # verification_batching.value_acceptance: acceptance estimate used for the
+        # batch value v_i = w_i * E[useful](phi_i). "point" (default, all results
+        # so far) uses alpha_hat; "ucb" uses the optimistic profile, which avoids
+        # the starvation trap where a client with alpha_hat~0 is never batched
+        # and so never updates alpha_hat.
+        self.value_acceptance = self._parse_value_acceptance(batching)
         self.server_queue_work = str(batching.get("server_queue_work", "wall")).lower()
         if self.server_queue_work not in {"wall", "theta_f", "backlog"}:
             raise ValueError(
@@ -352,6 +358,19 @@ class EdgeSpecSimulator:
         normalized = [probability / total_probability for probability in probabilities]
         selected_name = random.choices(names, weights=normalized, k=1)[0]
         return selected_name, class_cfgs[selected_name]
+
+    @staticmethod
+    def _parse_value_acceptance(batching: dict) -> str:
+        value = str(batching.get("value_acceptance", "point")).lower()
+        if value not in {"point", "ucb"}:
+            raise ValueError("verification_batching.value_acceptance must be point or ucb")
+        return value
+
+    def _value_acceptance_profile(self, client, gamma: int) -> list[float]:
+        """Acceptance profile behind the batch value E[useful] (see value_acceptance)."""
+        return self.controller.decision_acceptance_profile(
+            client, gamma, use_ucb=getattr(self, "value_acceptance", "point") == "ucb"
+        )
 
     def _aged_service_weight(self, request, now_ms: float) -> float:
         """verification_batching.age_weights: w_i = m_i (V_s + w_z Z_i(t)),
@@ -933,11 +952,7 @@ class EdgeSpecSimulator:
             ),
             deadline=None,
             expected_acceptance_rate=client.alpha_hat,
-            expected_acceptance_profile=self.controller.decision_acceptance_profile(
-                client,
-                gamma,
-                use_ucb=False,
-            ),
+            expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
             # only used by the capacity_knapsack value_fn (0.0 default is a
             # no-op for every legacy scheduler, see verification_queue.py).
