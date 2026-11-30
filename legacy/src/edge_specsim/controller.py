@@ -114,6 +114,9 @@ class OnlineController:
         # whose point-estimate argmax otherwise can freeze at gamma=0 (no
         # acceptance feedback at gamma=0). False = original TurboSpec.
         self.turbospec_exploration = False
+        # capacity_dpp_exploration: apply the same warm-up/epsilon exploration to
+        # capacity_dpp (diagnostic for point-estimate acceptance). False = original.
+        self.capacity_dpp_exploration = False
         # fixed_slo_mode: "round_time" (original: largest gamma whose round-time
         # estimate <= fixed_slo_ms) or "rate_floor" (largest gamma whose
         # predicted rate E[tokens](gamma)/round_time(gamma) >= min_tps = x,
@@ -897,6 +900,8 @@ class OnlineController:
             # also covers the SLO-aware baseline, which shares TurboSpec's
             # point estimator and can freeze at gamma=0 the same way
             explored = explored | {"turbospec", "fixed_slo"}
+        if self.capacity_dpp_exploration:
+            explored = explored | {"capacity_dpp"}
         if self.policy not in explored:
             return gamma
         if not self._positive_gamma_choices:
