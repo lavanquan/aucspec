@@ -198,6 +198,8 @@ class VerificationQueue:
                     -request.arrival_time,
                 ),
             )
+        elif scheduler_name == "wisp":
+            selected = self._select_wisp(eligible, max_batch_size, verify_token_budget)
         elif scheduler_name == "max_expected_accepted_per_cost":
             selected = self._select_ranked(
                 eligible,
@@ -303,6 +305,32 @@ class VerificationQueue:
     ) -> float:
         del utility_lambda
         return cls._weighted_utility_value(request, 0.0) / request.verifier_token_cost
+
+    def _select_wisp(self, eligible, max_batch_size, verify_token_budget):
+        """WISP-S batch: EDF over requests past their latest start time, then greedy fill by
+        expected accepted tokens per verifier position (ties: more tokens, earlier arrival)."""
+        now = float(getattr(self, "now_ms", max(r.arrival_time for r in eligible)))
+        svc = float(getattr(self, "wisp_service_ms", 0.0))
+        urgent = sorted((r for r in eligible if r.deadline is not None and r.deadline - svc <= now),
+                        key=lambda r: (r.deadline, r.arrival_time))
+        rest = sorted((r for r in eligible if not (r.deadline is not None and r.deadline - svc <= now)),
+                      key=lambda r: (-(r.expected_accepted_tokens / r.verifier_token_cost), -r.expected_accepted_tokens, r.arrival_time))
+        import os as _os
+        _dbg = _os.environ.get("WISP_DEBUG_CSV")
+        if _dbg:
+            _dl = [r.deadline for r in eligible if r.deadline is not None]
+            with open(_dbg, "a") as _fh:
+                _fh.write("%.1f,%.1f,%d,%d,%d,%.1f\n" % (now, svc, len(eligible), len(urgent),
+                          sum(r.deadline is None for r in eligible), min(_dl) if _dl else -1.0))
+        selected, used = [], 0
+        for r in urgent + rest:
+            if len(selected) >= max_batch_size:
+                break
+            if used + r.verifier_token_cost <= verify_token_budget:
+                selected.append(r); used += r.verifier_token_cost
+        if not selected and eligible:  # never stall: serve the oldest request
+            selected = [min(eligible, key=lambda r: r.arrival_time)]
+        return selected
 
     def _select_vtc(
         self,

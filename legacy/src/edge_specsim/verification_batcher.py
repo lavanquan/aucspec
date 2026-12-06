@@ -114,6 +114,16 @@ class VerificationBatcher:
         self.theta_f_ema_weight = 0.1
         self._theta_f_ema: float | None = None
 
+    def _set_wisp_clock(self) -> None:
+        """For scheduler="wisp": decision time = when the verifier is next free, and the
+        estimated service of a full batch (theta_0 + theta_f * budget)."""
+        q = self.server_queue
+        q.now_ms = max(self.server_available_at_ms, max((r.arrival_time for r in q.waiting), default=0.0)) \
+            if self.dispatch_mode == "continuous" else self.server_available_at_ms
+        import os as _os
+        _env = _os.environ.get("WISP_SERVICE_MS")
+        q.wisp_service_ms = float(_env) if _env else (float(getattr(self, "wisp_theta0_ms", 42.0)) + float(self.theta_f_fixed_ms or 2.15) * float(self.verify_token_budget))
+
     def notify(self) -> None:
         self.queue.put_nowait(_WAKE)
 
@@ -270,7 +280,7 @@ class VerificationBatcher:
                 while self.server_queue:
                     effective_budget = self._effective_verify_token_budget()
                     await self._process(
-                        self._pop_batch(
+                        self._set_wisp_clock() or self._pop_batch(
                             scheduler_name=self.scheduler_name,
                             max_batch_size=self.max_batch_size,
                             batch_wait_ms=self._window_ms(),
@@ -287,6 +297,7 @@ class VerificationBatcher:
                 if not await self._await_causal_arrivals():
                     break
                 effective_budget = self._effective_verify_token_budget()
+                self._set_wisp_clock()
                 batch = self._pop_batch(
                     scheduler_name=self.scheduler_name,
                     max_batch_size=self.max_batch_size,

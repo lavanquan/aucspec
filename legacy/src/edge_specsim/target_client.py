@@ -88,7 +88,60 @@ from .acceptance import (
 from .models import DraftProposal, VerificationResult
 
 
-VERIFY_MODES = ("prompt_logprobs", "prefix_fanout")
+VERIFY_MODES = ("prompt_logprobs", "prefix_fanout", "v1_native")
+
+# v1_native: one prompt per client (context + gamma candidates), scored in ONE forward
+# pass with prefix caching (true multi-token verification). vLLM V1 skips the prefix
+# cache for requests that ask for prompt logprobs; these patches (applied in-process,
+# VLLM_ENABLE_V1_MULTIPROCESSING=0) allow the cache hit but cap it so that at least
+# NATIVE_TAIL prompt tokens are recomputed (the logits at the last context position and
+# at every candidate position are then fresh), and only the last NATIVE_TAIL prompt
+# positions are pythonized (the cached part of the prompt has no logprobs anyway).
+NATIVE_TAIL = 8
+
+
+def _patch_vllm_v1_for_native_verify(tail: int = NATIVE_TAIL) -> None:
+    from vllm.v1.core import kv_cache_manager as _kvm
+    from vllm.v1.engine import logprobs as _lp
+
+    if getattr(_kvm.KVCacheManager.get_computed_blocks, "_native_patched", False):
+        return
+    orig_get = _kvm.KVCacheManager.get_computed_blocks
+
+    def get_computed_blocks(self, request):
+        sp = request.sampling_params
+        if sp is None or sp.prompt_logprobs is None:
+            return orig_get(self, request)
+        saved = sp.prompt_logprobs
+        try:
+            sp.prompt_logprobs = None
+            blocks, n = orig_get(self, request)
+        finally:
+            sp.prompt_logprobs = saved
+        cap = max(0, request.num_tokens - tail)
+        bs = self.block_size
+        keep = (min(n, cap) // bs)
+        if keep * bs < n:
+            blocks = type(blocks)(tuple(group[:keep] for group in blocks.blocks))
+            n = keep * bs
+        return blocks, n
+
+    get_computed_blocks._native_patched = True
+    _kvm.KVCacheManager.get_computed_blocks = get_computed_blocks
+
+    orig_upd = _lp.LogprobsProcessor._update_prompt_logprobs
+
+    def _update_prompt_logprobs(self, prompt_logprobs_tensors):
+        token_ids, logprobs, ranks = prompt_logprobs_tensors
+        n = logprobs.shape[0]
+        if n <= tail:
+            return orig_upd(self, prompt_logprobs_tensors)
+        self.prompt_logprobs.extend([None] * (n - tail))
+        sl = slice(n - tail, n)
+        return orig_upd(self, type(prompt_logprobs_tensors)(token_ids[sl], logprobs[sl], ranks[sl]))
+
+    _lp.LogprobsProcessor._update_prompt_logprobs = _update_prompt_logprobs
+
 
 
 class VLLMCandidateVerifier:
@@ -131,6 +184,13 @@ class VLLMCandidateVerifier:
     ) -> None:
         if verify_mode not in VERIFY_MODES:
             raise ValueError(f"verify_mode must be one of {VERIFY_MODES}, got {verify_mode!r}")
+        if verify_mode == "v1_native":
+            import os as _os
+            if _os.environ.get("VLLM_USE_V1") != "1" or _os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+                raise RuntimeError("verify_mode='v1_native' needs VLLM_USE_V1=1 and VLLM_ENABLE_V1_MULTIPROCESSING=0")
+            if not enable_prefix_caching:
+                raise ValueError("verify_mode='v1_native' needs enable_prefix_caching=True")
+            _patch_vllm_v1_for_native_verify()
         if verify_mode == "prompt_logprobs" and enable_prefix_caching:
             warnings.warn(
                 "vLLM V0 fails a sampler assertion when prompt_logprobs meets prefix caching; "
@@ -190,7 +250,7 @@ class VLLMCandidateVerifier:
             temperature=sampling_temperature,
             top_p=1.0,
             max_tokens=1,
-            prompt_logprobs=requested_max_logprobs if verify_mode == "prompt_logprobs" else None,
+            prompt_logprobs=requested_max_logprobs if verify_mode in ("prompt_logprobs", "v1_native") else None,
             logprobs=requested_max_logprobs,
             detokenize=False,
             skip_special_tokens=False,
