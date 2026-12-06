@@ -958,7 +958,11 @@ class EdgeSpecSimulator:
                 (self.controller.V if self.service_weight_v is None else self.service_weight_v)
                 + self.controller.capacity_dpp_weighted_z(client)
             ),
-            deadline=None,
+            deadline=(
+                client.virtual_start_time_ms
+                + (client.generated_for_sample + 1) * 1000.0 / max(1e-6, float(self.controller.min_tps))
+                - client.rtt_ms / 2.0
+            ) if getattr(self.verifier, "scheduler_name", "") == "wisp" else None,
             expected_acceptance_rate=client.alpha_hat,
             expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:

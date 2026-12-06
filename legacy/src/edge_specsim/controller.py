@@ -263,6 +263,8 @@ class OnlineController:
             # AUC_SPEC Section 4.1.2: KnownAlpha learning ablation of
             # capacity_dpp (fixed empirical acceptance profile, no UCB).
             "capacity_dpp_known_alpha",
+            # WISP-S: early stop at the first position with alpha_hat < wisp_stop_threshold.
+            "wisp",
         }
         if self.policy not in valid_policies:
             raise ValueError(
@@ -987,11 +989,28 @@ class OnlineController:
             )
         elif self.policy == "capacity_dpp_known_alpha":
             gamma = self._capacity_dpp_gamma(client, use_ucb=False)
+        elif self.policy == "wisp":
+            gamma = self._wisp_gamma(client)
         else:
             raise RuntimeError(f"Unsupported controller policy: {self.policy}")
         gamma = self._apply_exploration(client, gamma)
         client.last_selected_gamma = gamma
         return gamma
+
+    def _wisp_gamma(self, client: ClientProfile) -> int:
+        """WISP-S depth: draft until the first position predicted to be rejected
+        (point estimate alpha_hat_{i,k} < wisp_stop_threshold), at least 1 token."""
+        g_max = max(self.gamma_choices)
+        thr = float(getattr(self, "wisp_stop_threshold", 0.5))
+        gamma = 0
+        for k in range(1, g_max + 1):
+            # UCB (not the point estimate): a position that is never proposed is never observed, so a
+            # point estimate below the threshold would lock the client at a shallow depth (Prop. 5.4).
+            if client.positional_alpha(k, use_ucb=bool(getattr(self, "wisp_use_ucb", True))) < thr:
+                break
+            gamma = k
+        gamma = max(1, gamma)
+        return max(g for g in self.gamma_choices if g <= gamma) if any(g <= gamma for g in self.gamma_choices) else min(self.gamma_choices)
 
     def slot_index(self, time_ms: float) -> int:
         return max(0, int(time_ms // self.slot_ms))
