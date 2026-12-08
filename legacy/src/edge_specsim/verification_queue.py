@@ -316,7 +316,7 @@ class VerificationQueue:
         rest = sorted((r for r in eligible if not (r.deadline is not None and r.deadline - svc <= now)),
                       key=lambda r: (-(r.expected_accepted_tokens / r.verifier_token_cost), -r.expected_accepted_tokens, r.arrival_time))
         import os as _os
-        _dbg = _os.environ.get("WISP_DEBUG_CSV")
+        _dbg = getattr(self, "wisp_debug_csv", None) or _os.environ.get("WISP_DEBUG_CSV")
         if _dbg:
             _dl = [r.deadline for r in eligible if r.deadline is not None]
             with open(_dbg, "a") as _fh:

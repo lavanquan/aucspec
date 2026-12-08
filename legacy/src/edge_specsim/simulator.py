@@ -177,6 +177,9 @@ class EdgeSpecSimulator:
         # the marginal per-token work that gamma controls.
         self.verifier.causal_release_bound = bool(batching.get("causal_release_bound", False))
         self._age_weights = bool(batching.get("age_weights", False))
+        # WISP-S settings travel in the config (recorded in each run's YAML), not in the environment.
+        self.verifier.wisp_service_ms_cfg = batching.get("wisp_service_ms")
+        self.verifier.wisp_debug_csv_cfg = batching.get("wisp_debug_csv")
         self.server_queue_work = str(batching.get("server_queue_work", "wall")).lower()
         if self.server_queue_work not in {"wall", "theta_f", "backlog"}:
             raise ValueError(

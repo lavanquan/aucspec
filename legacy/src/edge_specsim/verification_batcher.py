@@ -121,8 +121,10 @@ class VerificationBatcher:
         q.now_ms = max(self.server_available_at_ms, max((r.arrival_time for r in q.waiting), default=0.0)) \
             if self.dispatch_mode == "continuous" else self.server_available_at_ms
         import os as _os
+        _cfg = getattr(self, "wisp_service_ms_cfg", None)
         _env = _os.environ.get("WISP_SERVICE_MS")
-        q.wisp_service_ms = float(_env) if _env else (float(getattr(self, "wisp_theta0_ms", 42.0)) + float(self.theta_f_fixed_ms or 2.15) * float(self.verify_token_budget))
+        q.wisp_debug_csv = getattr(self, "wisp_debug_csv_cfg", None) or _os.environ.get("WISP_DEBUG_CSV")
+        q.wisp_service_ms = float(_cfg) if _cfg is not None else float(_env) if _env else (float(getattr(self, "wisp_theta0_ms", 42.0)) + float(self.theta_f_fixed_ms or 2.15) * float(self.verify_token_budget))
 
     def notify(self) -> None:
         self.queue.put_nowait(_WAKE)
