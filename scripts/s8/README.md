@@ -59,7 +59,8 @@ bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py
 It must end with `PREFLIGHT OK (81 runs)`. For every line it builds the run YAML exactly as
 `v2_smoke.py` would (the launch is stubbed), builds the YAML of the matching 9 December line with
 the COMMON of that day, and diffs them: only the catalog, window, depth set, tail, N, x, seed and
-output paths may differ. It also checks the layout (train split, full catalog, 116 questions per
+output paths may differ. The launcher's exports are compared with those of that day too. It also
+checks the layout (train split, full catalog, 116 questions per
 client with `population_n_max` 64 up to N = 64, 58 with 128 above, the same x per load for every
 arm) and that the catalog fits in the split. `submit_s8.sh` runs it again for its stage and submits
 nothing if it fails.
@@ -99,15 +100,36 @@ The job output `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one lin
 `<tag> exit=<code>`, and `=== SEQ_SLOTS_S8_DONE ===`. Everything a run prints goes to
 `results/s8/<stage>/runs/<tag>.log`. Exit codes other than the run's own: 97 the run's output
 exists already (the run is skipped, nothing is overwritten), 98 the run left no
-`smoke_summary.json`, 99 a list line without a usable `--tag`. To rerun one failed run, move its
-`runs/<tag>` directory and `runs/<tag>.log` aside and submit the stage again: finished runs are
-skipped with 97.
+`smoke_summary.json`, 99 a list line without a usable `--tag`.
+
+### Rerunning a failed run
+
+The two slots of a job run side by side on purpose: some runs are compared with the run beside them,
+and every run was planned with a busy companion slot. A rerun therefore reruns its companion too.
+
+1. Find the companion: the run of the other list of the same job that ran beside it (the
+   `start_epoch` and `end_epoch` in `runs/<tag>.meta` overlap). The fixed pairs are:
+
+   | Stage | Run | Companion |
+   |---|---|---|
+   | `tailcheck` | the tail-8 run | the tail-16 run |
+   | `loadsweep` | `native_static_depth4_n16_tail8_s1_repeat` | `native_static_depth4_n56_tail8_s1` |
+   | `fanout_batchlog` | depth 0 at a given N | depth 4 at the same N |
+   | `depthpair` | depth 4, seed k | depth 8, seed k |
+
+2. Move both runs aside, out of `runs/`, keeping the files:
+   `mkdir -p results/s8/<stage>/set_aside && mv results/s8/<stage>/runs/<tag>* results/s8/<stage>/set_aside/`
+   (once for each of the two tags).
+3. Submit the stage again. Every finished run is skipped at once with 97, so the two moved runs start
+   together, one in each slot. Rerun one pair per submission.
+4. Mention every rerun, and the set-aside directory, when sending the tarballs.
 
 ## 5. What to send back, per stage
 
 * The tarballs of `results/s8/packages/` and their `.sha256` files, unopened. Each holds, per run,
   the reduced rounds file, `sanity.txt` (layout only: exit code, commit, clean tree, job, slot,
-  companion run, tail, split, prompt catalog hash, population fingerprint, run-out counts), the
+  companion run, tail, split, prompt catalog hash, population fingerprint, run-out counts; the
+  clean-tree field leaves out only the kit's own output under `results/s8/`), the
   run log, YAML, `run_config.json`, `summary.json` and `smoke_summary.json`.
 * The job output files `results/s8/<stage>/jobs/*.out` (exit codes only).
 
@@ -121,6 +143,10 @@ Files requested by message are sent the same way as the tarballs.
 ## Tests (CPU)
 
 ```bash
-uv run --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q scripts/s8/tests
-cd legacy && PYTHONPATH=src:. uv run --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q tests/test_native_tail_and_full_catalog.py
+uv run --no-project --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q scripts/s8/tests
+cd legacy && PYTHONPATH=src:. uv run --no-project --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q tests/test_native_tail_and_full_catalog.py
 ```
+
+`S8_NATIVE_LAUNCHER`, `S8_FANOUT_LAUNCHER` and `S8_SLOT_STAGGER` are test-only variables: the
+launcher refuses to start if one of them is set without `S8_TEST=1`. `S8_PARTITION` and `S8_ACCOUNT`
+change the `sbatch` partition and account of `submit_s8.sh` (default `gpu` and `pawsey1257-gpu`).
