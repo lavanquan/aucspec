@@ -174,7 +174,10 @@ def slot_meta(outdir: Path, job: str, slot: str) -> dict[str, str]:
     if path.is_file():
         text = path.read_text(encoding="utf-8")
         status = text.split("status_short_begin\n", 1)[-1].split("status_short_end", 1)[0].strip()
-        meta["tree_clean"] = "yes" if not status else "no"
+        if meta.get("status_rc") != "0":
+            meta["tree_clean"] = "unknown"  # git failed or did not report: never read as clean
+        else:
+            meta["tree_clean"] = "yes" if not status else "no"
     return meta
 
 

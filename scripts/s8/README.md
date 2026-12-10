@@ -117,20 +117,23 @@ and every run was planned with a busy companion slot. A rerun therefore reruns i
    | `fanout_batchlog` | depth 0 at a given N | depth 4 at the same N |
    | `depthpair` | depth 4, seed k | depth 8, seed k |
 
-2. Move both runs aside, out of `runs/`, keeping the files:
-   `mkdir -p results/s8/<stage>/set_aside && mv results/s8/<stage>/runs/<tag>* results/s8/<stage>/set_aside/`
+2. Move both runs aside, out of `runs/`, keeping the files, into a new folder named after the job of
+   the failed attempt (the `job=` line of `runs/<tag>.meta`; the two runs of a pair share it). Each
+   attempt then has its own folder, so a second rerun of the same pair never meets the first one:
+   `D=results/s8/<stage>/set_aside/<jobid> && mkdir -p "$D" && mv results/s8/<stage>/runs/<tag>* "$D"/`
    (once for each of the two tags).
 3. Submit the stage again. Every finished run is skipped at once with 97, so the two moved runs start
    together, one in each slot. Rerun one pair per submission.
-4. Mention every rerun, and the set-aside directory, when sending the tarballs.
+4. Mention every rerun, and its `set_aside/<jobid>` folder, when sending the tarballs.
 
 ## 5. What to send back, per stage
 
 * The tarballs of `results/s8/packages/` and their `.sha256` files, unopened. Each holds, per run,
   the reduced rounds file, `sanity.txt` (layout only: exit code, commit, clean tree, job, slot,
   companion run, tail, split, prompt catalog hash, population fingerprint, run-out counts; the
-  clean-tree field leaves out only the kit's own output under `results/s8/`), the
-  run log, YAML, `run_config.json`, `summary.json` and `smoke_summary.json`.
+  clean-tree field leaves out only the kit's own output under `results/s8/`, and reads `unknown`
+  if git could not report), the run log, YAML, `run_config.json`, `summary.json` and
+  `smoke_summary.json`.
 * The job output files `results/s8/<stage>/jobs/*.out` (exit codes only).
 
 Please keep the raw rounds CSVs (`results/s8/<stage>/runs/`). Please do not quote numbers from any

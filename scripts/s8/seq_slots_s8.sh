@@ -83,13 +83,16 @@ mkdir -p "$O/runs" "$O/logs"
 tags_of(){ sed -nE 's/(^|.* )--tag ([^ ]+).*/\2/p' "$1" | tr '\n' ' '; }
 
 write_slot_meta(){ # slot list other_list
+  local st
   {
     echo "commit=$(git rev-parse HEAD 2>&1)"
     echo "job=$JOB"; echo "slot=$1"; echo "node=$NODE"; echo "mode=$MODE"
     echo "list=$2"; echo "tags=$(tags_of "$2")"
     if [ -n "$3" ]; then echo "other_list=$3"; echo "other_tags=$(tags_of "$3")"; else echo "other_list=-"; fi
-    # the kit's own output (results/s8, untracked) is left out; the pathspec equals s8_common.STATUS_PATHSPEC
-    echo "status_short_begin"; git status --short -- . ':(exclude)results/s8' 2>&1; echo "status_short_end"
+    # the kit's own output (results/s8, untracked) is left out; the pathspec equals s8_common.STATUS_PATHSPEC.
+    # status_rc is git's exit code: package_runs.py reads tree_clean=unknown unless it is 0, as git_tree_clean does
+    if st=$(git status --short -- . ':(exclude)results/s8' 2>&1); then echo "status_rc=0"; else echo "status_rc=$?"; fi
+    echo "status_short_begin"; [ -z "$st" ] || printf '%s\n' "$st"; echo "status_short_end"
   } > "$O/logs/run_meta_${JOB}_$1.txt"
 }
 

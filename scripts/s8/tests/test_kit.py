@@ -276,7 +276,7 @@ def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | 
     outdir = tmp_path / "out"
     (outdir / "logs").mkdir(parents=True)
     (outdir / "logs/run_meta_7_A.txt").write_text(
-        "commit=abc\njob=7\nslot=A\nstatus_short_begin\nstatus_short_end\n", encoding="utf-8")
+        "commit=abc\njob=7\nslot=A\nstatus_rc=0\nstatus_short_begin\nstatus_short_end\n", encoding="utf-8")
     for i, tag in enumerate(tags):
         _write_raw(outdir / "runs" / tag, tag, df)
         (outdir / "runs" / tag / "smoke_summary.json").write_text('[{"exit": 0}]', encoding="utf-8")
@@ -552,6 +552,33 @@ def test_tree_clean_reaches_sanity_from_a_real_launch(tmp_path, stray):
     sanity = _sanity(_members(dest / "s8_tailcheck_all.tar.gz"), tag, "tailcheck")
     assert sanity["tree_clean"] == ("no" if stray else "yes")
     assert len(sanity["commit"]) == 40
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("status_rc=0\nstatus_short_begin\nstatus_short_end\n", "yes"),
+    ("status_rc=0\nstatus_short_begin\n?? stray.py\nstatus_short_end\n", "no"),
+    ("status_rc=128\nstatus_short_begin\nfatal: not a git repository\nstatus_short_end\n", "unknown"),
+    ("status_short_begin\nstatus_short_end\n", "unknown"),  # no exit code recorded
+])
+def test_slot_meta_tree_clean(tmp_path, text, expected):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/run_meta_7_A.txt").write_text("job=7\nslot=A\n" + text, encoding="utf-8")
+    assert pr.slot_meta(tmp_path, "7", "A")["tree_clean"] == expected
+
+
+def test_launcher_records_unknown_when_git_fails(tmp_path):
+    """Outside a git repository the shell side must give what git_tree_clean gives: unknown."""
+    repo = _fake_repo(tmp_path)
+    env = {**os.environ, "AUCSPEC_REPO": str(repo), "SLURM_JOB_ID": "4242", "S8_TEST": "1",
+           "S8_SLOT_STAGGER": "0", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+    r = subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", "out", "a.txt"],
+                       capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0, r.stderr
+    meta = pr.slot_meta(repo / "out", "4242", "A")
+    assert meta["status_rc"] != "0"
+    assert meta["tree_clean"] == "unknown" == kc.git_tree_clean(repo)
 
 
 def test_test_hooks_need_s8_test(tmp_path):
