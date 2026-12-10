@@ -1,0 +1,153 @@
+"""Shared definitions of the s8 run kit: stage table, list files, run tags,
+the run layout and the hash of an ordered prompt catalog.
+
+Used by preflight.py, package_runs.py and agreement_by_position.py. Plain
+Python plus PyYAML only, so that it imports on a login node.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+KIT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = KIT_DIR.parents[1]
+STAGES_FILE = KIT_DIR / "stages.txt"
+LISTS_DIR = KIT_DIR / "lists"
+REFERENCE_FILE = KIT_DIR / "reference" / "arm_lines_2026-12-09.txt"
+RESULTS_DIR = "results/s8"
+
+MODES = ("native", "fanout", "agreement")
+
+# Per-client requirement x by number of clients N, the same for every arm.
+X_BY_N = {8: 12.0, 16: 12.0, 32: 11.0, 48: 10.0, 56: 9.5, 64: 9.0, 96: 7.0, 128: 5.0}
+
+# Prompt catalog: GSM8K train, nested blocks of questions_per_client prompts.
+# Both layouts use the same first 7424 prompts.
+SPLIT = "train"
+LAYOUT_SMALL = {"questions_per_client": 116, "population_n_max": 64}   # N <= 64
+LAYOUT_LARGE = {"questions_per_client": 58, "population_n_max": 128}   # 64 < N <= 128
+MAX_NEW_TOKENS = 96
+WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 120.0}
+SMOKE_WINDOW = {"warmup_seconds": 15.0, "measurement_seconds": 60.0}
+DEPTHS_DEFAULT = list(range(5))
+DEPTHS_WIDE = list(range(13))
+TAILS = (8, 16)
+
+# agreement_by_position.py runs: split -> number of prompts, and the response length
+AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
+AGREEMENT_MAX_TOKENS = 192
+
+TAG_RE = re.compile(
+    r"^(?P<mode>native|fanout)_(?:static_depth(?P<depth>\d+)|(?P<lift>lift))"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+)
+AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
+
+
+@dataclass(frozen=True)
+class Job:
+    stage: str
+    job: str
+    mode: str
+    time: str
+    gate: str
+    list_a: str
+    list_b: str | None
+
+
+def layout_for_n(n: int) -> dict[str, int]:
+    if n <= LAYOUT_SMALL["population_n_max"]:
+        return dict(LAYOUT_SMALL)
+    if n <= LAYOUT_LARGE["population_n_max"]:
+        return dict(LAYOUT_LARGE)
+    raise ValueError(f"no layout for N = {n}")
+
+
+def read_stages(path: Path = STAGES_FILE) -> list[Job]:
+    jobs = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 7:
+            raise ValueError(f"{path}:{number}: expected 7 fields, got {len(parts)}")
+        stage, job, mode, time, gate, list_a, list_b = parts
+        if mode not in MODES:
+            raise ValueError(f"{path}:{number}: unknown mode {mode!r}")
+        if gate not in ("open", "go"):
+            raise ValueError(f"{path}:{number}: gate must be open or go, got {gate!r}")
+        if not re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", time):
+            raise ValueError(f"{path}:{number}: bad time {time!r}")
+        jobs.append(Job(stage, job, mode, time, gate, list_a, None if list_b == "-" else list_b))
+    keys = [(j.stage, j.job) for j in jobs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"{path}: a (stage, job) pair appears twice")
+    return jobs
+
+
+def read_list(path: Path) -> list[str]:
+    """Argument lines of a list file, as seq_slots_s8.sh reads them."""
+    lines = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        lines.append(raw.strip())
+    return lines
+
+
+def split_words(line: str) -> list[str]:
+    """Word splitting of an unquoted $line in bash with globbing off."""
+    if any(ch in line for ch in "'\"\\$`;|&<>*?"):
+        raise ValueError(f"list lines may not contain quotes, $, ` or shell operators: {line!r}")
+    return line.split()
+
+
+def option_values(words: list[str], name: str) -> list[str]:
+    return [words[i + 1] for i, w in enumerate(words[:-1]) if w == name]
+
+
+def tag_of(words: list[str]) -> str:
+    tags = option_values(words, "--tag")
+    if len(tags) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]+", tags[0]):
+        raise ValueError("every list line needs exactly one --tag made of letters, digits, _ . -")
+    return tags[0]
+
+
+def strip_out_dir(common: str) -> str:
+    """The COMMON strings end in '--out-dir $O'; the kit sets its own out-dir per run."""
+    text = common.replace("--out-dir $O", " ").strip()
+    if "$" in text or "--out-dir" in text:
+        raise ValueError(f"unexpected out-dir or variable left in COMMON: {text!r}")
+    return " ".join(text.split())
+
+
+def read_reference(path: Path = REFERENCE_FILE) -> dict[str, list[str]]:
+    entries: dict[str, list[str]] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        key, sep, value = raw.partition("\t")
+        if not sep:
+            raise ValueError(f"{path}: line without a tab: {raw[:60]!r}")
+        entries.setdefault(key, []).append(value)
+    return entries
+
+
+def prompt_catalog_sha256(prompts: list[str]) -> str:
+    """sha256 of the ordered prompt texts: the UTF-8 JSON array of the texts,
+    with ensure_ascii=False and no spaces."""
+    blob = json.dumps(list(prompts), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def catalog_index(sample_id: str) -> int:
+    """Position of a GSM8K prompt in the shuffled split ('gsm8k-<split>-<index>')."""
+    head, _, tail = str(sample_id).rpartition("-")
+    if not head or not tail.isdigit():
+        raise ValueError(f"unexpected sample_id {sample_id!r}")
+    return int(tail)

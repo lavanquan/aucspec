@@ -1,0 +1,2 @@
+--config configs/capacity_frontier_v2_screen.yaml --split train --num-prompts 7424 --max-tokens 192 --draft-device cuda:1 --tag agreement_train
+--config configs/capacity_frontier_v2_screen.yaml --split test --num-prompts 1280 --max-tokens 192 --draft-device cuda:1 --tag agreement_test

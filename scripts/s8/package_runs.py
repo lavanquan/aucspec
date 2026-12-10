@@ -1,0 +1,396 @@
+"""Package the runs of one s8 stage into sealed tarballs.
+
+For every run of the stage (scripts/s8/stages.txt and its lists) found in
+results/s8/<stage>/runs/:
+
+* v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
+  TOKEN_COLUMNS for the native stages in TOKEN_STAGES) and gzipped; sanity.txt
+  records the layout of the run (LAYOUT ONLY: exit code, commit, clean tree,
+  job, slot, companion runs, tail, split, prompt catalog hash, population
+  fingerprint, client parameters, run-out counts, static depth check). It holds
+  no rate, goodput, batch size, wait, accepted length or question count.
+* agreement runs: the output CSV and meta.json as written, plus sanity.txt.
+
+The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
+into the tarball unread. Nothing about the content is printed: the output is
+one line per run (packaged or missing, with its exit code) and one per tarball
+(path and sha256 of the tarball). The raw rounds CSVs stay where they are.
+
+  bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py STAGE [--population FILE]
+
+Tarballs: results/s8/packages/s8_<stage>_<group>.tar.gz, one group per stage
+except loadsweep, whose *_repeat run is packed alone in its own tarball.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import shutil
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import s8_common as kc  # noqa: E402
+
+REDUCED_COLUMNS = [
+    # identity
+    "N", "seed", "client_id", "sample_id", "round_id", "population_fingerprint",
+    # batch
+    "verification_batch_id", "verification_batch_size", "verification_batch_token_cost",
+    "verification_batch_service_ms", "verification_batch_measured_service_ms",
+    # round
+    "selected_gamma", "gamma", "accepted_length", "acceptance_right_censored", "useful_tokens",
+    "generated_for_sample", "max_new_tokens", "reached_eos",
+    # times
+    "draft_latency_ms", "upload_ms", "download_ms", "server_arrival_ms", "batch_ready_ms",
+    "batch_start_ms", "verify_finish_ms", "client_receive_ms", "wall_clock_time_ms",
+    # client
+    "rtt_ms", "draft_tokens_per_second", "draft_fixed_latency_ms",
+    # window
+    "experiment_warmup_end_ms", "experiment_measurement_end_ms", "in_measurement_window",
+]
+TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
+TOKEN_STAGES = {"smoke", "tailcheck", "depthpair", "depthgrid"}
+RUN_OUT_GAP_MS = 5000.0
+PARAM_TOLERANCE = 0.001  # the population file has three decimals
+UNREAD_FILES = ("summary.json", "run_config.json")
+
+
+def group_of(stage: str, tag: str) -> str:
+    if stage == "loadsweep":
+        return "repeat" if tag.endswith("_repeat") else "main"
+    return "all"
+
+
+# --- reduction ---------------------------------------------------------------
+
+def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool) -> tuple[pd.DataFrame, list[str]]:
+    """Fixed column list. N and seed come from the run YAML when the rounds
+    file lacks them. Returns the reduced frame and the missing columns."""
+    df = df.copy()
+    if run_cfg is not None:
+        sim = run_cfg["simulation"]
+        if "N" not in df.columns:
+            df["N"] = int(sim["num_clients"])
+        if "seed" not in df.columns:
+            df["seed"] = int(sim["seed"])
+    wanted = REDUCED_COLUMNS + (TOKEN_COLUMNS if with_tokens else [])
+    missing = [c for c in wanted if c not in df.columns]
+    return df[[c for c in wanted if c in df.columns]], missing
+
+
+# --- layout checks for sanity.txt -----------------------------------------------
+
+def _bool(series: pd.Series) -> pd.Series:
+    if series.dtype == bool:
+        return series
+    return series.astype(str).str.lower().isin(["true", "1"])
+
+
+def run_out_counts(df: pd.DataFrame, n: int, qpc: int) -> tuple[int, int]:
+    """(clients whose catalog block ran out, clients whose last in-window
+    receive is more than 5 s before the window end or who have none)."""
+    ran_out = 0
+    for _, g in df.groupby("client_id"):
+        g = g.sort_values("round_id")
+        last = g.iloc[-1]
+        finished = str(last["reached_eos"]).lower() in ("true", "1") or \
+            int(last["generated_for_sample"]) >= int(last["max_new_tokens"])
+        if g["sample_id"].nunique() >= qpc and finished:
+            ran_out += 1
+    win = df[_bool(df["in_measurement_window"])]
+    end = float(df["experiment_measurement_end_ms"].iloc[0])
+    last_receive = win.groupby("client_id")["client_receive_ms"].max()
+    early = int((end - last_receive > RUN_OUT_GAP_MS).sum()) + (n - int(last_receive.size))
+    return ran_out, early
+
+
+def static_depth_violations(df: pd.DataFrame, depth: int) -> int:
+    """Rounds of a static arm whose depth is neither the fixed depth nor the
+    simulator's cut of the last round, min(depth, remaining - 1)."""
+    before = df["generated_for_sample"].astype(int) - df["useful_tokens"].astype(int)
+    expected = (df["max_new_tokens"].astype(int) - before - 1).clip(upper=depth, lower=0)
+    bad = (df["gamma"].astype(int) != expected) | (df["selected_gamma"].astype(int) != depth)
+    return int(bad.sum())
+
+
+def population_check(df: pd.DataFrame, population: pd.DataFrame) -> dict[str, int]:
+    """Client parameters of the run against a population file with columns
+    client_id, rtt, dfix, tau_d (ms): rtt_ms, draft_fixed_latency_ms and
+    1000 / draft_tokens_per_second, per client."""
+    pop = population.set_index("client_id")
+    per = df.groupby("client_id").agg(rtt=("rtt_ms", "first"), dfix=("draft_fixed_latency_ms", "first"),
+                                      tps=("draft_tokens_per_second", "first"))
+    per["tau_d"] = 1000.0 / per["tps"]
+    common = per.index.intersection(pop.index)
+    mismatch = 0
+    for cid in common:
+        if any(abs(float(per.at[cid, c]) - float(pop.at[cid, c])) > PARAM_TOLERANCE for c in ("rtt", "dfix", "tau_d")):
+            mismatch += 1
+    return {"clients_checked": int(len(common)), "clients_param_mismatch": mismatch,
+            "clients_not_in_population_file": int(len(per.index.difference(pop.index)))}
+
+
+def prompt_mismatch_rows(df: pd.DataFrame, catalog: list[str]) -> int | str:
+    if "prompt" not in df.columns:
+        return "prompt column missing"
+    pairs = df[["sample_id", "prompt"]].drop_duplicates()
+    bad = 0
+    for sample_id, prompt in pairs.itertuples(index=False):
+        index = kc.catalog_index(sample_id)
+        if index >= len(catalog) or catalog[index] != prompt:
+            bad += 1
+    return bad
+
+
+def load_catalog(dataset_cfg: dict, count: int) -> list[str]:
+    sys.path.insert(0, str(kc.REPO_ROOT / "legacy" / "src"))
+    from edge_specsim.dataset import load_samples
+
+    return [s.prompt for s in load_samples(dict(dataset_cfg, num_questions=count))]
+
+
+def read_keyvalues(path: Path) -> dict[str, str]:
+    out = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                out.setdefault(key, value)
+    return out
+
+
+def slot_meta(outdir: Path, job: str, slot: str) -> dict[str, str]:
+    path = outdir / "logs" / f"run_meta_{job}_{slot}.txt"
+    meta = read_keyvalues(path)
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+        status = text.split("status_short_begin\n", 1)[-1].split("status_short_end", 1)[0].strip()
+        meta["tree_clean"] = "yes" if not status else "no"
+    return meta
+
+
+def companions(outdir: Path, meta: dict[str, str]) -> list[str]:
+    """Runs of the other slot of the same job whose time overlaps this run."""
+    try:
+        start, end = int(meta["start_epoch"]), int(meta["end_epoch"])
+    except (KeyError, ValueError):
+        return []
+    found = []
+    for path in sorted((outdir / "runs").glob("*.meta")):
+        other = read_keyvalues(path)
+        if other.get("job") != meta.get("job") or other.get("slot") == meta.get("slot"):
+            continue
+        try:
+            o_start, o_end = int(other["start_epoch"]), int(other["end_epoch"])
+        except (KeyError, ValueError):
+            continue
+        if o_start < end and start < o_end:
+            found.append(other.get("tag", path.stem))
+    return found
+
+
+def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.DataFrame | None) -> dict:
+    sim, ds, models, ctl = cfg["simulation"], cfg["dataset"], cfg.get("models", {}), cfg["controller"]
+    n, qpc, n_max = int(sim["num_clients"]), int(sim["questions_per_client"]), int(sim["population_n_max"])
+    out: dict[str, object] = {
+        "verify_mode": models.get("target_verify_mode"),
+        "tail": models.get("target_native_tail", "not set"),
+        "split": ds.get("split"),
+        "require_full_catalog": sim.get("require_full_catalog", False),
+        "num_clients": n,
+        "questions_per_client": qpc,
+        "population_n_max": n_max,
+        "seed": sim.get("seed"),
+    }
+    try:
+        catalog = catalog_fn(ds, n_max * qpc)
+        out["catalog_prompts"] = len(catalog)
+        out["prompt_catalog_sha256"] = kc.prompt_catalog_sha256(catalog)
+        out["rows_prompt_not_in_catalog"] = prompt_mismatch_rows(df, catalog)
+    except Exception as exc:  # noqa: BLE001 - recorded, not fatal: the tarball must still be made
+        out["prompt_catalog_sha256"] = f"unavailable ({type(exc).__name__}: {exc})"
+    prints = sorted(df["population_fingerprint"].dropna().astype(str).unique()) \
+        if "population_fingerprint" in df.columns else []
+    out["population_fingerprint"] = ",".join(prints) if prints else "missing"
+    if population is not None:
+        out.update(population_check(df, population))
+    ran_out, early = run_out_counts(df, n, qpc)
+    out["clients_catalog_ran_out"] = ran_out
+    out["clients_last_receive_over_5s_before_window_end"] = early
+    m = kc.TAG_RE.match(tag)
+    if m and m["depth"] is not None and ctl.get("policy") == "fixed_gamma":
+        out["static_depth"] = int(m["depth"])
+        out["static_rounds_not_fixed_depth_or_last_round_cut"] = static_depth_violations(df, int(m["depth"]))
+    else:
+        out["static_depth"] = "n/a"
+    return out
+
+
+# --- packaging ---------------------------------------------------------------
+
+def _write_sanity(path: Path, fields: dict) -> None:
+    path.write_text("".join(f"{k}={v}\n" for k, v in fields.items()), encoding="utf-8")
+
+
+def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, catalog_fn,
+                population: pd.DataFrame | None) -> tuple[dict, list[str]]:
+    """Copy and reduce one run into staging/<tag>/; returns its sanity fields
+    and the problems found (missing files or columns)."""
+    run_dir, dest = outdir / "runs" / tag, staging / tag
+    dest.mkdir(parents=True)
+    meta = read_keyvalues(outdir / "runs" / f"{tag}.meta")
+    slot = slot_meta(outdir, meta.get("job", ""), meta.get("slot", ""))
+    fields: dict[str, object] = {
+        "tag": tag, "stage": stage, "mode": mode,
+        "exit": meta.get("exit", "missing"),
+        "commit": slot.get("commit", "missing"),
+        "tree_clean": slot.get("tree_clean", "unknown"),
+        "job": meta.get("job", "missing"), "slot": meta.get("slot", "missing"),
+        "node": meta.get("node", "missing"),
+        "companion_runs": ",".join(companions(outdir, meta)) or "none",
+    }
+    problems = []
+    for name in (f"{tag}.log", f"{tag}.meta"):
+        src = outdir / "runs" / name
+        if src.is_file():
+            shutil.copy2(src, dest / name.replace(tag, "run"))
+        else:
+            problems.append(f"{name} missing")
+    if mode == "agreement":
+        meta_json = run_dir / "meta.json"
+        a0 = sorted(run_dir.glob("gsm8k_*_agreement_by_position.csv.gz"))
+        for src in a0 + ([meta_json] if meta_json.is_file() else []):
+            shutil.copy2(src, dest / src.name)
+        if len(a0) != 1 or not meta_json.is_file():
+            problems.append("agreement output or meta.json missing")
+        else:
+            info = json.loads(meta_json.read_text(encoding="utf-8"))
+            for key in ("split", "num_prompts", "prompt_catalog_sha256", "max_tokens", "tree_clean"):
+                fields[key] = info.get(key)
+    else:
+        csvs = sorted(p for p in (run_dir / "raw").glob("*.csv"))
+        if len(csvs) != 1:
+            problems.append(f"{len(csvs)} rounds CSV files in {run_dir / 'raw'}")
+        else:
+            csv_path = csvs[0]
+            cfg_path = csv_path.with_suffix(".yaml")
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else None
+            if cfg is None:
+                problems.append("run YAML missing")
+            else:
+                shutil.copy2(cfg_path, dest / "run.yaml")
+            df = pd.read_csv(csv_path, low_memory=False)
+            reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES))
+            if missing:
+                problems.append(f"columns missing: {','.join(missing)}")
+            fields["missing_columns"] = ",".join(missing) or "none"
+            with gzip.open(dest / "rounds_reduced.csv.gz", "wt", newline="", encoding="utf-8") as handle:
+                reduced.to_csv(handle, index=False)
+            if cfg is not None:
+                fields.update(v2_sanity(df, cfg, tag, catalog_fn, population))
+            artifacts = csv_path.parent / f"{csv_path.stem}_artifacts"
+            for name in UNREAD_FILES:
+                if (artifacts / name).is_file():
+                    shutil.copy2(artifacts / name, dest / name)
+        if (run_dir / "smoke_summary.json").is_file():
+            shutil.copy2(run_dir / "smoke_summary.json", dest / "smoke_summary.json")
+    fields["problems"] = "; ".join(problems) or "none"
+    _write_sanity(dest / "sanity.txt", fields)
+    return fields, problems
+
+
+def stage_runs(stage: str, stages_file: Path, lists_dir: Path) -> tuple[str, list[str]]:
+    jobs = [j for j in kc.read_stages(stages_file) if j.stage == stage]
+    if not jobs:
+        raise SystemExit(f"unknown stage {stage!r}")
+    tags = []
+    for job in jobs:
+        for name in (job.list_a, job.list_b):
+            if name:
+                tags += [kc.tag_of(kc.split_words(line)) for line in kc.read_list(lists_dir / name)]
+    return jobs[0].mode, tags
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | None = None,
+                  stages_file: Path = kc.STAGES_FILE, lists_dir: Path = kc.LISTS_DIR,
+                  catalog_fn=None) -> int:
+    mode, tags = stage_runs(stage, stages_file, lists_dir)
+    pop = pd.read_csv(population) if population else None
+    if pop is not None and not {"client_id", "rtt", "dfix", "tau_d"} <= set(pop.columns):
+        raise SystemExit(f"{population}: needs columns client_id, rtt, dfix, tau_d")
+    catalog_cache: dict[tuple, list[str]] = {}
+
+    def cached_catalog(ds: dict, count: int) -> list[str]:
+        key = (json.dumps(ds, sort_keys=True), count)
+        if key not in catalog_cache:
+            catalog_cache[key] = (catalog_fn or load_catalog)(ds, count)
+        return catalog_cache[key]
+
+    groups: dict[str, list[str]] = {}
+    for tag in tags:
+        groups.setdefault(group_of(stage, tag), []).append(tag)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    targets = {g: dest_dir / f"s8_{stage}_{g}.tar.gz" for g in groups}
+    existing = [str(p) for p in targets.values() if p.exists()]
+    if existing:
+        raise SystemExit(f"tarball exists, not overwritten: {', '.join(existing)}")
+    status = 0
+    for group, group_tags in groups.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / f"s8_{stage}_{group}"
+            root.mkdir()
+            for tag in group_tags:
+                if not (outdir / "runs" / f"{tag}.meta").is_file() and not (outdir / "runs" / tag).is_dir():
+                    print(f"{tag} missing")
+                    status = 3
+                    continue
+                fields, problems = package_run(stage, mode, tag, outdir, root, cached_catalog, pop)
+                print(f"{tag} packaged exit={fields['exit']}" + (" problems" if problems else ""))
+                if problems:
+                    status = max(status, 1)
+            for sub in ("logs", "jobs"):
+                if (outdir / sub).is_dir():
+                    shutil.copytree(outdir / sub, root / sub)
+            partial = targets[group].with_name(targets[group].name + ".partial")
+            with tarfile.open(partial, "w:gz") as tar:
+                tar.add(root, arcname=root.name)
+            partial.replace(targets[group])
+        digest = _sha256(targets[group])
+        targets[group].with_name(targets[group].name + ".sha256").write_text(
+            f"{digest}  {targets[group].name}\n", encoding="utf-8")
+        print(f"wrote {targets[group]} sha256={digest}")
+    return status
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stage")
+    ap.add_argument("--outdir", type=Path, help="stage output (default results/s8/<stage>)")
+    ap.add_argument("--dest", type=Path, default=kc.REPO_ROOT / kc.RESULTS_DIR / "packages")
+    ap.add_argument("--population", type=Path, help="CSV with client_id, rtt, dfix, tau_d, if available")
+    args = ap.parse_args(argv)
+    outdir = args.outdir or kc.REPO_ROOT / kc.RESULTS_DIR / args.stage
+    if not (outdir / "runs").is_dir():
+        raise SystemExit(f"no runs directory in {outdir}")
+    return package_stage(args.stage, outdir, args.dest, args.population)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

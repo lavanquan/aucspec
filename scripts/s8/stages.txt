@@ -1,0 +1,13 @@
+# Jobs of each stage, read by submit_s8.sh, preflight.py and package_runs.py.
+# One sbatch job per row: 8 GCDs, list A on GCDs 0-3, list B on GCDs 4-7.
+# gate: open = submit_s8.sh STAGE; go = submit_s8.sh STAGE go (only after a go message).
+# stage           job  mode       time      gate  listA                   listB
+smoke             1    native     01:30:00  open  smoke_1A.txt            -
+agreement         1    agreement  03:00:00  open  agreement_1A.txt        -
+tailcheck         1    native     03:00:00  open  tailcheck_1A.txt        tailcheck_1B.txt
+loadsweep         1    native     10:00:00  go    loadsweep_1A.txt        loadsweep_1B.txt
+fanout_batchlog   1    fanout     08:00:00  go    fanout_batchlog_1A.txt  fanout_batchlog_1B.txt
+depthpair         1    native     08:00:00  go    depthpair_1A.txt        depthpair_1B.txt
+depthgrid         1    native     10:00:00  go    depthgrid_1A.txt        depthgrid_1B.txt
+depthgrid         2    native     13:00:00  go    depthgrid_2A.txt        depthgrid_2B.txt
+depthgrid         3    native     18:00:00  go    depthgrid_3A.txt        depthgrid_3B.txt
