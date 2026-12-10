@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,10 @@ STAGES_FILE = KIT_DIR / "stages.txt"
 LISTS_DIR = KIT_DIR / "lists"
 REFERENCE_FILE = KIT_DIR / "reference" / "arm_lines_2026-12-09.txt"
 RESULTS_DIR = "results/s8"
+# The kit writes its own output (job files, logs, runs) under RESULTS_DIR inside the repository,
+# untracked. The clean-tree check leaves out that path and nothing else, so that a stray change or
+# an untracked module anywhere else still shows. seq_slots_s8.sh uses the same pathspec.
+STATUS_PATHSPEC = ("--", ".", f":(exclude){RESULTS_DIR}")
 
 MODES = ("native", "fanout", "agreement")
 
@@ -151,3 +156,12 @@ def catalog_index(sample_id: str) -> int:
     if not head or not tail.isdigit():
         raise ValueError(f"unexpected sample_id {sample_id!r}")
     return int(tail)
+
+
+def git_tree_clean(repo: Path) -> bool | str:
+    """True if `git status --short` outside RESULTS_DIR is empty; 'unknown' if git fails."""
+    r = subprocess.run(["git", "status", "--short", *STATUS_PATHSPEC], cwd=str(repo),
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        return "unknown"
+    return r.stdout.strip() == ""

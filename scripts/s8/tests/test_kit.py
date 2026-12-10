@@ -61,6 +61,10 @@ def test_shipped_lists_follow_the_stage_table():
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
+    for name in ("loadsweep_1A.txt", "loadsweep_1B.txt"):     # the long N = 96 runs start early in both
+        order = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name)]
+        assert all(i < 3 for i, t in enumerate(order) if "_n96_" in t), order
+        assert "_n8_" in order[-1], order                            # a short run ends each slot
     loads = sorted({int(kc.TAG_RE.match(t)["n"]) for t in tags["loadsweep"] if not t.endswith("_repeat")})
     assert loads == [8, 32, 48, 56, 96]
     assert sorted(int(kc.TAG_RE.match(t)["tail"]) for t in tags["tailcheck"]) == [8, 16]
@@ -74,7 +78,8 @@ def test_dropped_common_flag_fails(tmp_path):
     assert flag in src
     doctored = tmp_path / "launcher.sh"
     doctored.write_text(src.replace(flag, ""), encoding="utf-8")
-    r = run_preflight("--split-rows", "7473", "--stage", "tailcheck", env={"S8_NATIVE_LAUNCHER": str(doctored)})
+    r = run_preflight("--split-rows", "7473", "--stage", "tailcheck",
+                      env={"S8_TEST": "1", "S8_NATIVE_LAUNCHER": str(doctored)})
     assert r.returncode == 1
     assert "verification_batching.causal_release_bound" in r.stdout
 
@@ -173,7 +178,7 @@ def _fake_repo(tmp_path: Path) -> Path:
 
 
 def _launch(repo: Path, *lists: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "AUCSPEC_REPO": str(repo), "SLURM_JOB_ID": "4242", "S8_SLOT_STAGGER": "0"}
+    env = {**os.environ, "AUCSPEC_REPO": str(repo), "SLURM_JOB_ID": "4242", "S8_TEST": "1", "S8_SLOT_STAGGER": "0"}
     return subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", "out", *lists],
                           capture_output=True, text=True, env=env, check=False)
 
@@ -273,24 +278,29 @@ def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | 
     (outdir / "logs/run_meta_7_A.txt").write_text(
         "commit=abc\njob=7\nslot=A\nstatus_short_begin\nstatus_short_end\n", encoding="utf-8")
     for i, tag in enumerate(tags):
-        m = kc.TAG_RE.match(tag)
-        raw = outdir / "runs" / tag / "raw"
-        raw.mkdir(parents=True)
-        cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N,
-                              "require_full_catalog": True},
-               "dataset": {"name": "gsm8k", "split": "train"},
-               "models": {"target_verify_mode": "v1_native", "target_native_tail": 8},
-               "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"])}}
-        (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
-        (df if df is not None else _rounds()).to_csv(raw / "label.csv", index=False)
-        (raw / "label_artifacts").mkdir()
-        (raw / "label_artifacts/summary.json").write_text('{"goodput": 1}', encoding="utf-8")
+        _write_raw(outdir / "runs" / tag, tag, df)
         (outdir / "runs" / tag / "smoke_summary.json").write_text('[{"exit": 0}]', encoding="utf-8")
         (outdir / "runs" / f"{tag}.log").write_text("SMOKE goodput\n", encoding="utf-8")
         (outdir / "runs" / f"{tag}.meta").write_text(
             f"tag={tag}\njob=7\nslot=A\nnode=n1\nstart_epoch={100 * i}\nend_epoch={100 * i + 50}\nexit=0\n",
             encoding="utf-8")
     return stages, lists, outdir
+
+
+def _write_raw(run_dir: Path, tag: str, df: pd.DataFrame | None = None) -> None:
+    """The files a v2_smoke run leaves in its out-dir: rounds CSV, run YAML, summary."""
+    m = kc.TAG_RE.match(tag)
+    raw = run_dir / "raw"
+    raw.mkdir(parents=True)
+    cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N,
+                          "require_full_catalog": True},
+           "dataset": {"name": "gsm8k", "split": "train"},
+           "models": {"target_verify_mode": "v1_native", "target_native_tail": 8},
+           "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"]) if m else 4}}
+    (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    (df if df is not None else _rounds()).to_csv(raw / "label.csv", index=False)
+    (raw / "label_artifacts").mkdir()
+    (raw / "label_artifacts/summary.json").write_text('{"goodput": 1}', encoding="utf-8")
 
 
 def _package(tmp_path, stage, tags, df=None, population=None):
@@ -466,3 +476,108 @@ def test_package_agreement_stage(tmp_path, capsys):
     assert "s8_agreement_all/agreement_train/gsm8k_train_agreement_by_position.csv.gz" in members
     sanity = _sanity(members, "agreement_train", "agreement")
     assert sanity["num_prompts"] == "7424" and sanity["exit"] == "0" and sanity["problems"] == "none"
+
+
+# --- clean-tree field in a real git repository ---------------------------------
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false"]
+
+
+def _git_repo(path: Path) -> Path:
+    subprocess.run(GIT + ["init", "-q", str(path)], check=True)
+    subprocess.run(GIT + ["add", "-A"], cwd=path, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "base"], cwd=path, check=True)
+    return path
+
+
+def test_status_pathspec_is_the_same_in_bash_and_python():
+    assert kc.STATUS_PATHSPEC == ("--", ".", ":(exclude)results/s8")
+    text = (KIT / "seq_slots_s8.sh").read_text(encoding="utf-8")
+    assert "git status --short -- . ':(exclude)results/s8'" in text
+    assert "results/s8" == kc.RESULTS_DIR
+
+
+def test_tree_clean_ignores_only_the_kit_output(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "legacy/src").mkdir(parents=True)
+    (repo / "legacy/src/mod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "results").mkdir()
+    (repo / "results/old.txt").write_text("tracked result\n", encoding="utf-8")
+    _git_repo(repo)
+    assert kc.git_tree_clean(repo) is True
+    (repo / "results/s8/smoke/jobs").mkdir(parents=True)
+    (repo / "results/s8/smoke/jobs/smoke_1_123.out").write_text("smoke exit=0\n", encoding="utf-8")
+    assert kc.git_tree_clean(repo) is True                   # the kit's own output
+    (repo / "legacy/src/stray.py").write_text("y = 2\n", encoding="utf-8")
+    assert kc.git_tree_clean(repo) is False                  # an untracked module still shows
+    (repo / "legacy/src/stray.py").unlink()
+    (repo / "results/s8_other.txt").write_text("z\n", encoding="utf-8")
+    assert kc.git_tree_clean(repo) is False                  # only results/s8 itself is left out
+    (repo / "results/s8_other.txt").unlink()
+    (repo / "legacy/src/mod.py").write_text("x = 3\n", encoding="utf-8")
+    assert kc.git_tree_clean(repo) is False                  # a changed tracked file shows
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert kc.git_tree_clean(plain) == "unknown"            # not a repository: never reported clean
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_tree_clean_reaches_sanity_from_a_real_launch(tmp_path, stray):
+    """Slurm creates results/s8/<stage>/jobs/<job>.out before the launcher runs: the run must still
+    read tree_clean=yes in sanity.txt, and a stray file elsewhere must read no."""
+    repo = _git_repo(_fake_repo(tmp_path))
+    out = "results/s8/tailcheck"
+    (repo / out / "jobs").mkdir(parents=True)
+    (repo / out / "jobs/tailcheck_1_4242.out").write_text("", encoding="utf-8")
+    tag = "native_static_depth4_n64_tail8_s1"
+    (repo / "c.txt").write_text(f"--set x=1 --tag {tag}\n", encoding="utf-8")
+    subprocess.run(GIT + ["add", "c.txt"], cwd=repo, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "list"], cwd=repo, check=True)
+    if stray:
+        (repo / "legacy").mkdir()
+        (repo / "legacy/stray.py").write_text("y = 2\n", encoding="utf-8")
+    env = {**os.environ, "AUCSPEC_REPO": str(repo), "SLURM_JOB_ID": "4242", "S8_TEST": "1", "S8_SLOT_STAGGER": "0"}
+    r = subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", out, "c.txt"],
+                       capture_output=True, text=True, env=env, check=False)
+    assert r.stdout.splitlines()[0] == f"{tag} exit=0", r.stdout + r.stderr
+    _write_raw(repo / out / "runs" / tag, tag)
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    shutil.copy2(repo / "c.txt", lists / "c_1A.txt")
+    stages = tmp_path / "stages.txt"
+    stages.write_text("tailcheck 1 native 01:00:00 open c_1A.txt -\n", encoding="utf-8")
+    dest = tmp_path / "packages"
+    assert pr.package_stage("tailcheck", repo / out, dest, stages_file=stages, lists_dir=lists,
+                            catalog_fn=lambda ds, count: PROMPTS[:count]) == 0
+    sanity = _sanity(_members(dest / "s8_tailcheck_all.tar.gz"), tag, "tailcheck")
+    assert sanity["tree_clean"] == ("no" if stray else "yes")
+    assert len(sanity["commit"]) == 40
+
+
+def test_test_hooks_need_s8_test(tmp_path):
+    repo = _fake_repo(tmp_path)
+    for var in ("S8_NATIVE_LAUNCHER", "S8_FANOUT_LAUNCHER", "S8_SLOT_STAGGER"):
+        env = {k: v for k, v in os.environ.items() if k != "S8_TEST"}
+        env.update({"AUCSPEC_REPO": str(repo), var: "x"})
+        r = subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", "out", "a.txt"],
+                           capture_output=True, text=True, env=env, check=False)
+        assert r.returncode == 2 and "test-only" in r.stderr, var
+        assert not (repo / "out").exists()
+
+
+def test_launcher_exports_match_9_december():
+    r = run_preflight("--split-rows", "7473", "--stage", "tailcheck")
+    assert r.returncode == 0
+    import preflight as pf
+    assert pf.launcher_exports("native") == {"export VLLM_USE_V1=1", "export VLLM_ENABLE_V1_MULTIPROCESSING=0"}
+    assert pf.launcher_exports("fanout") == set()
+
+
+def test_dropped_export_fails(tmp_path):
+    src = (REPO / "scripts/s7/seq_slots_wt_native.sh").read_text(encoding="utf-8")
+    doctored = tmp_path / "launcher.sh"
+    doctored.write_text(src.replace("export VLLM_ENABLE_V1_MULTIPROCESSING=0\n", ""), encoding="utf-8")
+    r = run_preflight("--split-rows", "7473", "--stage", "tailcheck",
+                      env={"S8_TEST": "1", "S8_NATIVE_LAUNCHER": str(doctored)})
+    assert r.returncode == 1
+    assert "VLLM_ENABLE_V1_MULTIPROCESSING" in r.stdout

@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = {
         "commit": _git("rev-parse", "HEAD"),
-        "tree_clean": _git("status", "--short") == "",
+        "tree_clean": kc.git_tree_clean(kc.REPO_ROOT),
         "config": args.config,
         "split": args.split,
         "num_prompts": len(samples),

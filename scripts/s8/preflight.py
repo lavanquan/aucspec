@@ -129,6 +129,33 @@ def common_string(mode: str) -> str:
     return r.stdout.strip()
 
 
+# WISP_SERVICE_MS is read only by the wisp scheduler (verification_batcher._set_wisp_clock), which no
+# kit run uses (checked per run below); the public fan-out launcher exports it, the one of 9 December
+# did not. Every other export must equal the 9 December one.
+EXPORTS_IGNORED = ("WISP_SERVICE_MS",)
+
+
+def _export_set(lines: list[str]) -> set[str]:
+    out = set()
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        name = line.removeprefix("export ").split("=", 1)[0]
+        if name not in EXPORTS_IGNORED:
+            out.add(line)
+    return out
+
+
+def launcher_exports(mode: str) -> set[str]:
+    """The exports seq_slots_s8.sh evals for a mode, without the ignored ones."""
+    r = subprocess.run(["bash", str(kc.KIT_DIR / "seq_slots_s8.sh"), "--print-exports", mode],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"seq_slots_s8.sh --print-exports {mode} failed: {r.stderr.strip()}")
+    return _export_set(r.stdout.splitlines())
+
+
 def split_rows_from_cache(split: str, dataset_cfg: dict) -> int:
     sys.path.insert(0, str(kc.REPO_ROOT / "legacy" / "src"))
     from edge_specsim.dataset import load_samples
@@ -219,10 +246,20 @@ class Preflight:
                                 else:
                                     if job.mode not in commons:
                                         commons[job.mode] = common_string(job.mode).split()
+                                        self.check_exports(job.mode)
                                     self.check_v2_run(where, stage, job.mode, commons[job.mode],
                                                       words, tag, builder)
                             except Exception as exc:  # noqa: BLE001 - every failure is a problem to list
                                 self.problems.add(where, f"{type(exc).__name__}: {exc}")
+
+    # --- launcher environment ---------------------------------------------
+    def check_exports(self, mode: str) -> None:
+        live = launcher_exports(mode)
+        ref = _export_set(self.reference.get(f"export_{mode}", []))
+        for line in sorted(ref - live):
+            self.problems.add(f"exports {mode}", f"9 December exported {line!r}; the launcher does not")
+        for line in sorted(live - ref):
+            self.problems.add(f"exports {mode}", f"the launcher exports {line!r}; 9 December did not")
 
     # --- agreement ---------------------------------------------------------
     def check_agreement(self, where: str, words: list[str], tag: str) -> None:
@@ -295,6 +332,8 @@ class Preflight:
             p.add(where, f"dataset {ds.get('name')}/{ds.get('split')}, layout says gsm8k/{kc.SPLIT}")
         if ds.get("max_new_tokens") != kc.MAX_NEW_TOKENS:
             p.add(where, f"max_new_tokens {ds.get('max_new_tokens')}, layout says {kc.MAX_NEW_TOKENS}")
+        if cfg.get("verification_batching", {}).get("scheduler") == "wisp":
+            p.add(where, "scheduler wisp: the kit does not compare WISP_SERVICE_MS, so it runs no wisp arm")
         if sim.get("require_full_catalog") is not True:
             p.add(where, "simulation.require_full_catalog must be true")
         if sim.get("nested_population") is not True:

@@ -267,15 +267,17 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
             problems.append(f"{name} missing")
     if mode == "agreement":
         meta_json = run_dir / "meta.json"
-        a0 = sorted(run_dir.glob("gsm8k_*_agreement_by_position.csv.gz"))
-        for src in a0 + ([meta_json] if meta_json.is_file() else []):
+        outputs = sorted(run_dir.glob("gsm8k_*_agreement_by_position.csv.gz"))
+        for src in outputs + ([meta_json] if meta_json.is_file() else []):
             shutil.copy2(src, dest / src.name)
-        if len(a0) != 1 or not meta_json.is_file():
+        if len(outputs) != 1 or not meta_json.is_file():
             problems.append("agreement output or meta.json missing")
         else:
             info = json.loads(meta_json.read_text(encoding="utf-8"))
-            for key in ("split", "num_prompts", "prompt_catalog_sha256", "max_tokens", "tree_clean"):
+            for key in ("split", "num_prompts", "prompt_catalog_sha256", "max_tokens"):
                 fields[key] = info.get(key)
+            clean = info.get("tree_clean")
+            fields["tree_clean"] = {True: "yes", False: "no"}.get(clean, "unknown")
     else:
         csvs = sorted(p for p in (run_dir / "raw").glob("*.csv"))
         if len(csvs) != 1:

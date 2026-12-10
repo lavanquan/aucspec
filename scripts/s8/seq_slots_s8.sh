@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: seq_slots_s8.sh MODE OUTDIR listA [listB]
-#        seq_slots_s8.sh --print-common MODE
+#        seq_slots_s8.sh --print-common MODE | --print-exports MODE   (used by preflight.py)
 # Two slots of 4 GCDs per job, as scripts/s7/seq_slots_wt_native.sh: list A on GCDs 0-3, list B on
 # GCDs 4-7, each list run line by line. One line = one run.
 #   MODE native : v2_smoke.py runs after the COMMON string of scripts/s7/seq_slots_wt_native.sh
@@ -15,6 +15,16 @@
 set -f  # the argument words are never globbed (models.draft_devices=[cuda:1,...])
 
 KIT_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+
+# Test-only hooks, honoured only with S8_TEST=1 (scripts/s8/tests): S8_NATIVE_LAUNCHER and
+# S8_FANOUT_LAUNCHER replace the s7 launcher a COMMON string is read from, S8_SLOT_STAGGER the 20 s
+# between the two slots. Set without S8_TEST=1 they stop the launcher, so a stray export cannot
+# redirect a real run.
+if [ "${S8_TEST:-}" != 1 ]; then
+  for v in S8_NATIVE_LAUNCHER S8_FANOUT_LAUNCHER S8_SLOT_STAGGER; do
+    [ -n "${!v:-}" ] && { echo "!! $v is a test-only variable; unset it (or set S8_TEST=1 in tests)" >&2; exit 2; }
+  done
+fi
 
 launcher_for(){
   case "$1" in
@@ -46,6 +56,10 @@ exports_for(){
 if [ "$1" = "--print-common" ]; then
   common_for "$2"; exit $?
 fi
+if [ "$1" = "--print-exports" ]; then
+  launcher_for "$2" > /dev/null || { echo "!! no launcher for mode $2" >&2; exit 1; }
+  exports_for "$2"; exit 0
+fi
 
 MODE=$1; O=$2; LA=$3; LB=${4:-}
 case "$MODE" in native|fanout|agreement) ;; *) echo "usage: seq_slots_s8.sh native|fanout|agreement OUTDIR listA [listB]" >&2; exit 2 ;; esac
@@ -74,7 +88,8 @@ write_slot_meta(){ # slot list other_list
     echo "job=$JOB"; echo "slot=$1"; echo "node=$NODE"; echo "mode=$MODE"
     echo "list=$2"; echo "tags=$(tags_of "$2")"
     if [ -n "$3" ]; then echo "other_list=$3"; echo "other_tags=$(tags_of "$3")"; else echo "other_list=-"; fi
-    echo "status_short_begin"; git status --short 2>&1; echo "status_short_end"
+    # the kit's own output (results/s8, untracked) is left out; the pathspec equals s8_common.STATUS_PATHSPEC
+    echo "status_short_begin"; git status --short -- . ':(exclude)results/s8' 2>&1; echo "status_short_end"
   } > "$O/logs/run_meta_${JOB}_$1.txt"
 }
 
