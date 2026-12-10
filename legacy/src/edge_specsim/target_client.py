@@ -104,7 +104,19 @@ def _patch_vllm_v1_for_native_verify(tail: int = NATIVE_TAIL) -> None:
     from vllm.v1.core import kv_cache_manager as _kvm
     from vllm.v1.engine import logprobs as _lp
 
-    if getattr(_kvm.KVCacheManager.get_computed_blocks, "_native_patched", False):
+    if isinstance(tail, bool) or int(tail) != tail or tail < 1:
+        raise ValueError(f"native verify tail must be a positive integer, got {tail!r}")
+    tail = int(tail)
+    patched = _kvm.KVCacheManager.get_computed_blocks
+    if getattr(patched, "_native_patched", False):
+        # The patch is process-global and applied once; a second verifier
+        # asking for another tail would otherwise run with the first one.
+        applied = int(getattr(patched, "_native_tail", NATIVE_TAIL))
+        if applied != tail:
+            raise RuntimeError(
+                f"native verify patch already applied with tail={applied} in this process; "
+                f"a verifier with tail={tail} needs its own process"
+            )
         return
     orig_get = _kvm.KVCacheManager.get_computed_blocks
 
@@ -127,6 +139,7 @@ def _patch_vllm_v1_for_native_verify(tail: int = NATIVE_TAIL) -> None:
         return blocks, n
 
     get_computed_blocks._native_patched = True
+    get_computed_blocks._native_tail = tail
     _kvm.KVCacheManager.get_computed_blocks = get_computed_blocks
 
     orig_upd = _lp.LogprobsProcessor._update_prompt_logprobs
@@ -181,7 +194,10 @@ class VLLMCandidateVerifier:
         sampling_temperature: float = 0.0,
         seed: int = 0,
         verify_mode: str = "prompt_logprobs",
+        native_tail: int = NATIVE_TAIL,
     ) -> None:
+        # native_tail (v1_native only): prompt positions recomputed and
+        # pythonized per request; a depth g needs native_tail >= g + 1.
         if verify_mode not in VERIFY_MODES:
             raise ValueError(f"verify_mode must be one of {VERIFY_MODES}, got {verify_mode!r}")
         if verify_mode == "v1_native":
@@ -190,7 +206,8 @@ class VLLMCandidateVerifier:
                 raise RuntimeError("verify_mode='v1_native' needs VLLM_USE_V1=1 and VLLM_ENABLE_V1_MULTIPROCESSING=0")
             if not enable_prefix_caching:
                 raise ValueError("verify_mode='v1_native' needs enable_prefix_caching=True")
-            _patch_vllm_v1_for_native_verify()
+            _patch_vllm_v1_for_native_verify(native_tail)
+        self.native_tail = native_tail
         if verify_mode == "prompt_logprobs" and enable_prefix_caching:
             warnings.warn(
                 "vLLM V0 fails a sampler assertion when prompt_logprobs meets prefix caching; "

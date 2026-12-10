@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import time
+import warnings
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -37,6 +38,53 @@ from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
 from .verification_batcher import VerificationBatcher
+
+
+def resolve_native_tail(model_cfg: dict, verify_mode: str, gamma_choices: list[int]) -> int:
+    """Tail of the native verify patch for this run (models.target_native_tail).
+
+    Without the key the tail is NATIVE_TAIL, as before. Native verification
+    needs tail >= max(gamma_choices) + 1: with the key set a shorter tail is
+    an error at start-up, without it only a warning, so that existing
+    configs run as they always did.
+    """
+    explicit = model_cfg.get("target_native_tail")
+    if explicit is None:
+        # imported here: several tests stub target_client with VLLMCandidateVerifier only
+        from .target_client import NATIVE_TAIL
+
+        tail = NATIVE_TAIL
+    else:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 1:
+            raise ValueError(
+                f"models.target_native_tail must be a positive integer, got {explicit!r}"
+            )
+        tail = explicit
+    if verify_mode == "v1_native" and gamma_choices:
+        needed = max(int(g) for g in gamma_choices) + 1
+        if tail < needed:
+            message = (
+                f"v1_native with tail={tail} cannot verify depth {needed - 1}: "
+                f"set models.target_native_tail >= {needed}"
+            )
+            if explicit is not None:
+                raise ValueError(message)
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+    return tail
+
+
+def check_full_catalog(loaded: int, requested: int, nested: bool) -> None:
+    """simulation.require_full_catalog: refuse a run whose catalog is short.
+
+    load_samples stops silently at the end of the split, so without this a
+    short catalog shows up only as clients that run out of questions.
+    """
+    if loaded < requested:
+        what = "population_n_max x questions_per_client" if nested else "dataset.num_questions"
+        raise ValueError(
+            f"simulation.require_full_catalog: loaded {loaded} prompts, "
+            f"{what} asks for {requested}"
+        )
 
 
 class EdgeSpecSimulator:
@@ -111,6 +159,8 @@ class EdgeSpecSimulator:
         draft_devices = list(model_cfg.get("draft_devices", []))
         if not draft_devices:
             raise ValueError("models.draft_devices must contain at least one draft device")
+        verify_mode = str(model_cfg.get("target_verify_mode", "prompt_logprobs"))
+        native_tail = resolve_native_tail(model_cfg, verify_mode, gamma_choices)
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -119,7 +169,8 @@ class EdgeSpecSimulator:
             dtype=str(model_cfg.get("target_dtype", "auto")),
             enforce_eager=bool(model_cfg.get("target_enforce_eager", False)),
             enable_prefix_caching=bool(model_cfg.get("target_enable_prefix_caching", True)),
-            verify_mode=str(model_cfg.get("target_verify_mode", "prompt_logprobs")),
+            verify_mode=verify_mode,
+            native_tail=native_tail,
             sampling_temperature=self.sampling_temperature,
             seed=int(sim["seed"]),
         )
@@ -336,6 +387,10 @@ class EdgeSpecSimulator:
             self.cfg["dataset"] = dict(self.cfg["dataset"])
             self.cfg["dataset"]["num_questions"] = self._nested_n_max * self._nested_qpc
         samples = load_samples(self.cfg["dataset"])
+        if bool(sim.get("require_full_catalog", False)):
+            dataset_cfg = self.cfg["dataset"]
+            requested = int(dataset_cfg.get("num_questions", dataset_cfg.get("number_questions", 10)))
+            check_full_catalog(len(samples), requested, self._nested_population)
         self.samples = list(samples)
         self.clients = self._make_clients(self.samples, num_clients=num_clients)
         self._clients_by_id = {int(c.client_id): c for c in self.clients}
