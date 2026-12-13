@@ -40,7 +40,9 @@ WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 120.0}
 SMOKE_WINDOW = {"warmup_seconds": 15.0, "measurement_seconds": 60.0}
 DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
-TAILS = (8, 16)
+TAILS = (5, 8, 9, 16)
+# Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
+TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
 
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}

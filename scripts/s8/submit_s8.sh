@@ -6,8 +6,12 @@
 # Output: results/s8/<STAGE>/ (runs/, logs/, jobs/<stage>_<job>_<jobid>.out).
 STAGE=$1; GO=${2:-}
 [ -n "$STAGE" ] || { echo "usage: submit_s8.sh STAGE [go]" >&2; exit 2; }
-[ -n "$AUCSPEC_REPO" ] || { echo "!! set AUCSPEC_REPO to the kit worktree" >&2; exit 2; }
+# With two kit worktrees on disk, AUCSPEC_REPO must name the one this script belongs to: the jobs run
+# the code, the lists and the output folder of AUCSPEC_REPO.
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+[ -n "$AUCSPEC_REPO" ] || { echo "!! AUCSPEC_REPO is not set; run: export AUCSPEC_REPO=$HERE" >&2; exit 2; }
 cd "$AUCSPEC_REPO" || exit 2
+[ "$(pwd -P)" = "$HERE" ] || { echo "!! AUCSPEC_REPO is $AUCSPEC_REPO but this script is in $HERE; run: export AUCSPEC_REPO=$HERE" >&2; exit 2; }
 K=scripts/s8
 ROWS=$(awk -v s="$STAGE" '$1 !~ /^#/ && $1 == s' $K/stages.txt)
 [ -n "$ROWS" ] || { echo "!! unknown stage $STAGE; stages: $(awk '$1 !~ /^#/ {print $1}' $K/stages.txt | sort -u | tr '\n' ' ')" >&2; exit 2; }

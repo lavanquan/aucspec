@@ -1,12 +1,13 @@
 """CPU tests of the s8 run kit: preflight, launcher, packaging, agreement alignment.
 
-  uv run --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q scripts/s8/tests
+  uv run --no-project --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q scripts/s8/tests
 """
 
 from __future__ import annotations
 
 import gzip
 import hashlib
+import importlib.util
 import io
 import os
 import re
@@ -14,7 +15,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -25,6 +29,7 @@ REPO = KIT.parents[1]
 sys.path.insert(0, str(KIT))
 
 import package_runs as pr  # noqa: E402
+import preflight as pf  # noqa: E402
 import s8_common as kc  # noqa: E402
 
 PREFLIGHT = [sys.executable, str(KIT / "preflight.py")]
@@ -44,7 +49,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 def test_preflight_passes_on_every_shipped_list():
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (81 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (51 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -57,7 +62,7 @@ def test_shipped_lists_follow_the_stage_table():
                     kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name))
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
-        "depthpair": 6, "depthgrid": 48}
+        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12}
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -103,8 +108,8 @@ BROKEN = {
     "tag and tail disagree": ("tailcheck_1A.txt", lambda s: s.replace("target_native_tail=8", "target_native_tail=16")),
     "three seeds on one line": ("tailcheck_1A.txt", lambda s: s.replace("--seeds 1", "--seeds 1,2,3")),
     "window changed": ("tailcheck_1A.txt", lambda s: s + " --measurement-seconds 60"),
-    "tail too short for the depth": ("depthpair_1B.txt",
-                                     lambda s: s.replace("target_native_tail=16", "target_native_tail=8").replace("tail16", "tail8")),
+    "tail too short for the depth": ("depthpair_tight_1B.txt",
+                                     lambda s: s.replace("target_native_tail=9", "target_native_tail=8").replace("tail9", "tail8")),
     "depth outside the depth set": ("tailcheck_1A.txt",
                                     lambda s: s.replace("fixed_gamma=4", "fixed_gamma=8").replace("depth4", "depth8")),
     "scheduler changed": ("tailcheck_1A.txt", lambda s: s.replace("scheduler=capacity_knapsack", "scheduler=fcfs")),
@@ -122,6 +127,199 @@ def test_broken_line_fails(tmp_path, case):
     r = run_preflight("--split-rows", "7473", "--stage", stage, "--lists-dir", str(lists))
     assert r.returncode == 1, case + "\n" + r.stdout
     assert "PREFLIGHT FAILED" in r.stdout
+
+
+def _list_runs(name: str) -> list[dict]:
+    """(depth, N, tail, depth set, seed, repeat) of every run of a shipped list, in order."""
+    runs = []
+    for line in kc.read_list(kc.LISTS_DIR / name):
+        words = kc.split_words(line)
+        m = kc.TAG_RE.match(kc.tag_of(words))
+        runs.append({"depth": int(m["depth"]), "n": int(m["n"]), "tail": int(m["tail"]), "seed": int(m["seed"]),
+                     "repeat": bool(m["repeat"]),
+                     "set": [int(g) for g in kc.option_values(words, "--gamma-choices")[0].split(",")]})
+    return runs
+
+
+def test_tailscan_slot_table():
+    """Static depth 4 at N = 64, seed 1; every tail runs once in each slot."""
+    slot_a, slot_b = _list_runs("tailscan_1A.txt"), _list_runs("tailscan_1B.txt")
+    assert [(r["tail"], r["repeat"]) for r in slot_a] == [(5, False), (9, False), (8, True)]
+    assert [(r["tail"], r["repeat"]) for r in slot_b] == [(8, False), (5, True), (9, True)]
+    assert all((r["depth"], r["n"], r["seed"], r["set"]) == (4, 64, 1, [0, 1, 2, 3, 4]) for r in slot_a + slot_b)
+
+
+@pytest.mark.parametrize("prefix, n", [("depthpair_tight_1", 64), ("depthloads_tight_1", 16), ("depthloads_tight_2", 128)])
+def test_tight_pairs_alternate_the_slot(prefix, n):
+    """Depth 4 at tail 5 beside depth 8 at tail 9: depth 4 in slot A for seeds 1 and 3, in slot B for seed 2."""
+    slot_a, slot_b = _list_runs(f"{prefix}A.txt"), _list_runs(f"{prefix}B.txt")
+    assert [(r["seed"], r["depth"]) for r in slot_a] == [(1, 4), (2, 8), (3, 4)]
+    assert [(r["seed"], r["depth"]) for r in slot_b] == [(1, 8), (2, 4), (3, 8)]
+    for r in slot_a + slot_b:
+        assert r["n"] == n and not r["repeat"]
+        assert r["tail"] == r["depth"] + 1 and r["set"] == list(range(r["depth"] + 1))
+
+
+WIDE = "--gamma-choices " + ",".join(map(str, kc.DEPTHS_WIDE)) + " "
+
+
+@pytest.mark.parametrize("name, edit, message", [
+    ("depthpair_tight_1A.txt",  # tail 8 is valid at depth 4, but not the shortest one
+     lambda s: s.replace("target_native_tail=5", "target_native_tail=8").replace("tail5", "tail8"),
+     "stage depthpair_tight runs at max depth 4 + 1"),
+    ("depthloads_tight_2B.txt",
+     lambda s: s.replace("target_native_tail=9", "target_native_tail=16").replace("tail9", "tail16"),
+     "stage depthloads_tight runs at max depth 8 + 1"),
+    ("depthpair_tight_1A.txt", lambda s: s.replace("--gamma-choices 0,1,2,3,4 ", WIDE),
+     "a native static arm of depth 4 has 0 to 4"),
+    ("tailscan_1B.txt", lambda s: s.replace("--gamma-choices 0,1,2,3,4 ", WIDE),
+     "a native static arm of depth 4 has 0 to 4"),
+    ("tailscan_1A.txt", lambda s: s.replace("target_native_tail=5", "target_native_tail=7").replace("tail5", "tail7"),
+     "target_native_tail 7: (5, 8, 9, 16) only"),
+    ("smoke_1A.txt", lambda s: s.replace("target_native_tail=16", "target_native_tail=9").replace("tail16", "tail9"),
+     "target_native_tail 9 < max depth 12 + 1"),
+])
+def test_tail_and_depth_set_rules(tmp_path, name, edit, message):
+    lists = _lists_with(tmp_path, name, edit)
+    r = run_preflight("--split-rows", "7473", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
+
+
+def test_stage_names_in_the_code_exist():
+    stages = {j.stage for j in kc.read_stages()}
+    assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
+
+
+# --- the depth set of a static arm ----------------------------------------------
+
+def _load_legacy_test_module():
+    path = REPO / "legacy/tests/test_native_tail_and_full_catalog.py"
+    spec = importlib.util.spec_from_file_location("s8_simulator_stubs", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_legacy = _load_legacy_test_module()
+isolated_modules, _simulator = _legacy.isolated_modules, _legacy.sim  # fixtures: the GPU stack is stubbed
+
+
+@pytest.fixture
+def legacy_path(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "legacy/src"))
+    monkeypatch.setenv("PYTHONPATH", str(REPO / "legacy/src"))  # target_client edits it at import; undone after the test
+
+
+def _configs_of_two_sets(depth: int) -> tuple[dict, dict]:
+    """Run YAMLs of one shipped line (N = 16, seed 1) with the depth set 0 to g and with 0 to 12."""
+    name = "depthloads_tight_1A.txt" if depth == 4 else "depthloads_tight_1B.txt"
+    words = kc.split_words(kc.read_list(kc.LISTS_DIR / name)[0])
+    assert kc.TAG_RE.match(kc.tag_of(words))["depth"] == str(depth)
+    wide = list(words)
+    wide[wide.index("--gamma-choices") + 1] = ",".join(map(str, kc.DEPTHS_WIDE))
+    common = pf.common_string("native").split()
+    with tempfile.TemporaryDirectory(prefix=".s8-test-", dir=REPO / "results") as tmp:
+        builder = pf.YamlBuilder(Path(tmp))
+        return builder.build(common + words)[0], builder.build(common + wide)[0]
+
+
+class _FakeTarget:
+    """Verifier with a fixed cost per batch; the accepted length depends on the client and its context only."""
+    vocab_size, verify_mode, enable_prefix_caching = 1000, "v1_native", True
+    tokenizer = SimpleNamespace(decode=lambda ids, **_: "")
+
+    def __init__(self, **_):
+        self.prefix = {}
+
+    def build_context_token_ids(self, prompt, history):
+        return [1] * 20 + list(history)
+
+    def set_confirmed_prefix(self, client_id, ids):
+        self.prefix[client_id] = hash(tuple(ids))
+
+    def confirmed_prefix_hash(self, client_id):
+        return self.prefix[client_id]
+
+    def verify_batch_sync(self, payload):
+        from edge_specsim.models import VerificationResult
+
+        proposed = sum(len(draft.token_ids) for _, draft, _ in payload)
+        wall_ms = 20.0 + 5.0 * len(payload) + 0.03 * proposed
+        results = []
+        for context, draft, remaining in payload:
+            gamma = len(draft.token_ids)
+            accepted = min(gamma, zlib.crc32(f"{draft.client_id} {len(context)}".encode()) % 11)
+            results.append(VerificationResult(
+                accepted_length=accepted, committed_token_ids=[7] * min(accepted + 1, remaining), committed_text="",
+                target_latency_ms=wall_ms / len(payload),
+                acceptance_probabilities=[1.0] * accepted + [0.0] * (accepted < gamma)))
+        return results
+
+
+class _FakeDraft:
+    device = "cpu"
+
+    def __init__(self, *_, **__):
+        pass
+
+    async def reset_client(self, client_id):
+        pass
+
+    async def confirmed_length(self, client_id):
+        return None
+
+    async def commit(self, client_id, ids):
+        pass
+
+    async def generate(self, request):
+        from edge_specsim.models import DraftResult
+
+        return DraftResult(request.client_id, [7] * request.gamma, [], "", 1.0, 0,
+                           distribution_payload="delta_proposal")
+
+
+WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_measured_wall_latency_ms",
+                      "draft_queue_wait_ms", "verification_batch_measured_service_ms"]
+
+
+def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str) -> pd.DataFrame:
+    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier."""
+    import asyncio
+
+    async def inline(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(asyncio, "to_thread", inline)
+    monkeypatch.setattr(sim, "VLLMCandidateVerifier", _FakeTarget)
+    monkeypatch.setattr(sim, "DraftWorker", _FakeDraft)
+    from edge_specsim.models import PromptSample
+
+    monkeypatch.setattr(sim, "load_samples", lambda ds: [
+        PromptSample(f"gsm8k-train-{i}", "gsm8k", f"p{i}", ds["max_new_tokens"]) for i in range(ds["num_questions"])])
+    cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
+    cfg["experiment"].update(warmup_seconds=2.0, measurement_seconds=20.0)
+    path = tmp_path / f"{label}.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    run = sim.EdgeSpecSimulator(str(path))
+    run._write_results = lambda: None
+    asyncio.run(run.run())
+    return pd.DataFrame(run.records).drop(columns=WALL_CLOCK_COLUMNS)
+
+
+@pytest.mark.usefixtures("legacy_path")
+@pytest.mark.parametrize("depth", [4, 8])
+def test_depth_set_changes_nothing_else_for_a_static_arm(legacy_path, _simulator, monkeypatch, tmp_path, depth):
+    """The tail must reach the largest depth of the set, so a static arm at a short tail needs the set 0 to g.
+    The set 0 to g and the set 0 to 12 give the same rounds, batches and queues, value by value."""
+    own, wide = _configs_of_two_sets(depth)
+    assert pf.diff_keys(own, wide) == ["controller.gamma_choices", "simulation.gamma_max", "simulation.output_csv"]
+    a = _simulate(_simulator, monkeypatch, tmp_path, own, "own")
+    b = _simulate(_simulator, monkeypatch, tmp_path, wide, "wide")
+    pd.testing.assert_frame_equal(a, b, check_exact=True)
+    assert set(a["selected_gamma"]) == {depth}
+    # the comparison is not empty: many rounds, batches of several sizes, accepted lengths from 0 to g
+    assert len(a) > 500 and a["verification_batch_size"].nunique() > 3
+    assert set(a["accepted_length"]) == set(range(depth + 1))
 
 
 def test_short_split_fails():
@@ -159,6 +357,7 @@ out=""; tag=""; prev=""
 for a in "$@"; do [ "$prev" = --out-dir ] && out=$a; [ "$prev" = --tag ] && tag=$a; prev=$a; done
 echo "ARGS $*"
 echo "ENV VLLM_USE_V1=$VLLM_USE_V1 ROCR=$ROCR_VISIBLE_DEVICES"
+echo "REPO $(printenv AUCSPEC_REPO)"
 echo 'SMOKE {"min_rate_tps": 11.9, "goodput_tps": 760.0, "mean_batch": 21.0}'
 code=0; case "$tag" in *fail*) code=3 ;; esac
 mkdir -p "$out"; printf '[\n {\n  "exit": %s,\n  "goodput_tps": 760.0\n }\n]' "$code" > "$out/smoke_summary.json"
@@ -219,6 +418,94 @@ def test_launcher_rejects_an_absolute_outdir(tmp_path):
     r = subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", str(tmp_path / "out"), "a.txt"],
                        capture_output=True, text=True, env=env, check=False)
     assert r.returncode == 2
+
+
+def test_launcher_without_aucspec_repo_uses_the_submit_folder(tmp_path):
+    """A job that lost AUCSPEC_REPO runs the worktree it was submitted from, and so does every run it starts."""
+    repo = _fake_repo(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k not in ("AUCSPEC_REPO", "SLURM_SUBMIT_DIR")}
+    env.update({"SLURM_JOB_ID": "4242", "S8_TEST": "1", "S8_SLOT_STAGGER": "0"})
+    command = ["bash", str(KIT / "seq_slots_s8.sh"), "native", "out", "a.txt"]
+    r = subprocess.run(command, capture_output=True, text=True, env=env, cwd=str(tmp_path), check=False)
+    assert r.returncode == 2 and "set AUCSPEC_REPO" in r.stderr
+    r = subprocess.run(command, capture_output=True, text=True, env={**env, "SLURM_SUBMIT_DIR": str(repo)},
+                       cwd=str(tmp_path), check=False)
+    assert r.returncode == 0, r.stderr
+    assert "run_ok_s1 exit=0" in r.stdout
+    assert f"REPO {repo}\n" in (repo / "out/runs/run_ok_s1.log").read_text(encoding="utf-8")
+
+
+def _submit_repo(tmp_path: Path) -> tuple[Path, dict]:
+    """Copy of the kit and of what preflight reads, with a stand-in for sbatch that records its arguments."""
+    repo = tmp_path / "repo"
+    for name in ("scripts", "configs", "legacy/src"):
+        shutil.copytree(REPO / name, repo / name, ignore=shutil.ignore_patterns("__pycache__"))
+    (repo / "results").mkdir()
+    (repo / "scripts/s8/python_env_s8.sh").write_text(
+        f'#!/bin/bash\nexec "{sys.executable}" "$@" --split-rows 7473\n', encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sbatch").write_text('#!/bin/bash\necho "$PWD $*" >> "$SBATCH_LOG"; echo 1\n', encoding="utf-8")
+    (bin_dir / "sbatch").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("AUCSPEC_REPO", "S8_PARTITION", "S8_ACCOUNT")}
+    env.update({"PATH": f"{bin_dir}:{env['PATH']}", "SBATCH_LOG": str(tmp_path / "sbatch.log")})
+    return repo, env
+
+
+def _submit(repo: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(repo / "scripts/s8/submit_s8.sh"), *args], capture_output=True, text=True,
+                          env=env, cwd=str(repo), check=False)
+
+
+def test_submit_new_stages(tmp_path):
+    repo, env = _submit_repo(tmp_path)
+    log = tmp_path / "sbatch.log"
+    env["AUCSPEC_REPO"] = str(repo)
+    expected = {"tailscan": [("1", "05:00:00")], "depthpair_tight": [("1", "08:00:00")],
+                "depthloads_tight": [("1", "04:00:00"), ("2", "09:00:00")]}
+    for stage, jobs in expected.items():
+        r = _submit(repo, env, stage)
+        assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
+        r = _submit(repo, env, stage, "go")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert log.read_text(encoding="utf-8").splitlines() == [
+            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --time={time} "
+            f"--job-name=s8_{stage}_{job} --output=results/s8/{stage}/jobs/{stage}_{job}_%j.out "
+            f"scripts/s8/seq_slots_s8.sh native results/s8/{stage} "
+            f"scripts/s8/lists/{stage}_{job}A.txt scripts/s8/lists/{stage}_{job}B.txt" for job, time in jobs]
+        log.unlink()
+    for stage in ("depthpair", "depthgrid"):  # replaced by the tight stages
+        r = _submit(repo, env, stage, "go")
+        assert r.returncode == 2 and f"unknown stage {stage}" in r.stderr and not log.exists()
+
+
+def test_submit_needs_its_own_worktree(tmp_path):
+    repo, env = _submit_repo(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    for value, message in ((None, "AUCSPEC_REPO is not set"), (str(other), f"AUCSPEC_REPO is {other} but")):
+        r = _submit(repo, {**env, **({"AUCSPEC_REPO": value} if value else {})}, "tailscan", "go")
+        assert r.returncode == 2 and message in r.stderr
+        assert f"run: export AUCSPEC_REPO={repo.resolve()}" in r.stderr
+        assert not (tmp_path / "sbatch.log").exists()
+
+
+def test_readme_rerun_command_leaves_the_repeat_run(tmp_path):
+    """The rerun command of the README moves the run <tag>, not the run <tag>_repeat beside it."""
+    commands = [line.strip() for line in (KIT / "README.md").read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("D=results/s8/<stage>/set_aside/<jobid>")]
+    assert len(commands) == 1
+    tag = "native_static_depth4_n64_tail5_s1"
+    runs = tmp_path / "results/s8/tailscan/runs"
+    for name in (tag, f"{tag}_repeat"):
+        (runs / name).mkdir(parents=True)
+        (runs / f"{name}.log").write_text(name, encoding="utf-8")
+        (runs / f"{name}.meta").write_text(name, encoding="utf-8")
+    command = commands[0].replace("<stage>", "tailscan").replace("<jobid>", "4242").replace("<tag>", tag)
+    subprocess.run(["bash", "-c", command], cwd=str(tmp_path), check=True)
+    assert sorted(p.name for p in runs.iterdir()) == [f"{tag}_repeat", f"{tag}_repeat.log", f"{tag}_repeat.meta"]
+    aside = tmp_path / "results/s8/tailscan/set_aside/4242"
+    assert sorted(p.name for p in aside.iterdir()) == [tag, f"{tag}.log", f"{tag}.meta"]
 
 
 def test_submit_refuses_a_go_stage_without_go(tmp_path):
@@ -295,7 +582,8 @@ def _write_raw(run_dir: Path, tag: str, df: pd.DataFrame | None = None) -> None:
     cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N,
                           "require_full_catalog": True},
            "dataset": {"name": "gsm8k", "split": "train"},
-           "models": {"target_verify_mode": "v1_native", "target_native_tail": 8},
+           "models": {"target_verify_mode": "v1_native",
+                      "target_native_tail": int(m["tail"]) if m and m["tail"] else 8},
            "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"]) if m else 4}}
     (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     (df if df is not None else _rounds()).to_csv(raw / "label.csv", index=False)
@@ -397,6 +685,19 @@ def test_loadsweep_repeat_run_is_packed_alone(tmp_path):
     reduced = pd.read_csv(gzip.open(io.BytesIO(
         main[f"s8_loadsweep_main/{tags[1]}/rounds_reduced.csv.gz"])))
     assert "committed_token_ids" not in reduced.columns  # token ids only for the deeper-depth stages
+
+
+def test_tailscan_package_keeps_tokens_and_both_runs_of_a_setting(tmp_path):
+    tags = ["native_static_depth4_n64_tail5_s1", "native_static_depth4_n64_tail5_s1_repeat"]
+    status, dest = _package(tmp_path, "tailscan", tags)
+    assert status == 0 and [p.name for p in sorted(dest.iterdir())] == [
+        "s8_tailscan_all.tar.gz", "s8_tailscan_all.tar.gz.sha256"]
+    members = _members(dest / "s8_tailscan_all.tar.gz")
+    for tag in tags:
+        reduced = pd.read_csv(gzip.open(io.BytesIO(members[f"s8_tailscan_all/{tag}/rounds_reduced.csv.gz"])))
+        assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
+        sanity = _sanity(members, tag, "tailscan")
+        assert sanity["tag"] == tag and sanity["tail"] == "5" and sanity["static_depth"] == "4"
 
 
 def test_missing_run_and_existing_tarball(tmp_path, capsys):
@@ -595,7 +896,6 @@ def test_test_hooks_need_s8_test(tmp_path):
 def test_launcher_exports_match_9_december():
     r = run_preflight("--split-rows", "7473", "--stage", "tailcheck")
     assert r.returncode == 0
-    import preflight as pf
     assert pf.launcher_exports("native") == {"export VLLM_USE_V1=1", "export VLLM_ENABLE_V1_MULTIPROCESSING=0"}
     assert pf.launcher_exports("fanout") == set()
 

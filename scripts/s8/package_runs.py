@@ -58,7 +58,7 @@ REDUCED_COLUMNS = [
     "experiment_warmup_end_ms", "experiment_measurement_end_ms", "in_measurement_window",
 ]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
-TOKEN_STAGES = {"smoke", "tailcheck", "depthpair", "depthgrid"}
+TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight"}
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
 UNREAD_FILES = ("summary.json", "run_config.json")

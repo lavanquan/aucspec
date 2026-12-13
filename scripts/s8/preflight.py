@@ -356,7 +356,12 @@ class Preflight:
             p.add(where, f"window {exp.get('warmup_seconds')} s + {exp.get('measurement_seconds')} s, "
                          f"layout says {window['warmup_seconds']} s + {window['measurement_seconds']} s")
         choices = list(ctl.get("gamma_choices", []))
-        if choices not in (kc.DEPTHS_DEFAULT, kc.DEPTHS_WIDE):
+        if mode == "native" and not m["lift"]:
+            # the tail is bounded below by the largest depth of the set, not by the fixed depth
+            if choices != list(range(int(m["depth"]) + 1)):
+                p.add(where, f"gamma_choices {choices}: a native static arm of depth {m['depth']} "
+                             f"has 0 to {m['depth']}")
+        elif choices not in (kc.DEPTHS_DEFAULT, kc.DEPTHS_WIDE):
             p.add(where, f"gamma_choices {choices}: 0..4 or 0..12 only")
         if sim.get("gamma_max") != (max(choices) if choices else None):
             p.add(where, f"gamma_max {sim.get('gamma_max')} differs from max(gamma_choices)")
@@ -380,6 +385,8 @@ class Preflight:
                 p.add(where, f"target_native_tail {tail}: {kc.TAILS} only")
             elif choices and tail < max(choices) + 1:
                 p.add(where, f"target_native_tail {tail} < max depth {max(choices)} + 1")
+            elif choices and stage in kc.TIGHT_STAGES and tail != max(choices) + 1:
+                p.add(where, f"target_native_tail {tail}: stage {stage} runs at max depth {max(choices)} + 1")
         else:
             if verify == "v1_native":
                 p.add(where, "fanout run with verify mode v1_native")

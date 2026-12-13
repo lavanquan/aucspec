@@ -65,10 +65,13 @@ MODE=$1; O=$2; LA=$3; LB=${4:-}
 case "$MODE" in native|fanout|agreement) ;; *) echo "usage: seq_slots_s8.sh native|fanout|agreement OUTDIR listA [listB]" >&2; exit 2 ;; esac
 [ -n "$O" ] && [ -n "$LA" ] || { echo "usage: seq_slots_s8.sh MODE OUTDIR listA [listB]" >&2; exit 2; }
 case "$O" in /*|*..*) echo "!! OUTDIR must be a path inside the repository, relative to it: $O" >&2; exit 2 ;; esac
+# A job whose environment lost AUCSPEC_REPO uses the folder it was submitted from: submit_s8.sh submits
+# from the kit worktree. The export matters: without it scripts/run_v2_smoke.sh runs the main repository.
+export AUCSPEC_REPO="${AUCSPEC_REPO:-$SLURM_SUBMIT_DIR}"
 [ -n "$AUCSPEC_REPO" ] || { echo "!! set AUCSPEC_REPO to the kit worktree" >&2; exit 2; }
 cd "$AUCSPEC_REPO" || exit 2
 KIT_REPO=$PWD   # sbatch runs a spooled copy of this script, so its own location is not the repository
-for L in "$LA" $LB; do [ -f "$L" ] || { echo "!! list not found: $L" >&2; exit 2; }; done
+for L in "$LA" $LB; do [ -f "$L" ] || { echo "!! list not found: $L in $PWD (AUCSPEC_REPO)" >&2; exit 2; }; done
 if [ "$MODE" != agreement ]; then
   COMMON=$(common_for "$MODE") || exit 2
   eval "$(exports_for "$MODE")"
