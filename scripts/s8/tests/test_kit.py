@@ -435,6 +435,19 @@ def test_launcher_without_aucspec_repo_uses_the_submit_folder(tmp_path):
     assert f"REPO {repo}\n" in (repo / "out/runs/run_ok_s1.log").read_text(encoding="utf-8")
 
 
+def test_job_uses_the_submit_folder_when_the_environment_names_another_worktree(tmp_path):
+    """A login file on the cluster may set AUCSPEC_REPO to the other worktree; the job must not follow it."""
+    repo, other = _fake_repo(tmp_path), tmp_path / "other"
+    other.mkdir()
+    env = {**os.environ, "AUCSPEC_REPO": str(other), "SLURM_SUBMIT_DIR": str(repo), "SLURM_JOB_ID": "4242",
+           "S8_TEST": "1", "S8_SLOT_STAGGER": "0"}
+    r = subprocess.run(["bash", str(KIT / "seq_slots_s8.sh"), "native", "out", "a.txt"], capture_output=True,
+                       text=True, env=env, cwd=str(tmp_path), check=False)
+    assert r.returncode == 0, r.stderr
+    assert f"REPO {repo}\n" in (repo / "out/runs/run_ok_s1.log").read_text(encoding="utf-8")
+    assert not any(other.iterdir())
+
+
 def _submit_repo(tmp_path: Path) -> tuple[Path, dict]:
     """Copy of the kit and of what preflight reads, with a stand-in for sbatch that records its arguments."""
     repo = tmp_path / "repo"

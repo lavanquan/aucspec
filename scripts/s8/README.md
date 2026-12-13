@@ -28,8 +28,7 @@ cd "$AUCSPEC_REPO"
 
 The first jobs of the earlier stages stopped with `set AUCSPEC_REPO to the kit worktree`, because the
 variable did not reach them. Now `submit_s8.sh` stops if `AUCSPEC_REPO` is missing or names another
-worktree, and prints the line to run. A job that does not receive the variable uses the worktree it was
-submitted from.
+worktree, and prints the line to run. A job always uses the worktree it was submitted from.
 
 ## 2. Run `tailscan`
 
@@ -102,7 +101,8 @@ runs to repeat. Then:
    ```
 
    If the job was stopped before the run ended, there is no `.meta` file. `mv` says so and moves the rest.
-2. Submit the stage again. Every run that is still in `runs/` is skipped at once (exit 97).
+2. When all jobs of the stage have ended, submit the stage again. Every run that is still in `runs/` is
+   skipped at once (exit 97). A new job beside a running one would take runs that have not started yet.
 3. Mention the `set_aside/<jobid>` folder when sending the tarball.
 
 Exit codes other than the run's own: 97 the output exists already, 98 the run left no
