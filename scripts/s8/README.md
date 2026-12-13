@@ -103,7 +103,14 @@ runs to repeat. Then:
    If the job was stopped before the run ended, there is no `.meta` file. `mv` says so and moves the rest.
 2. When all jobs of the stage have ended, submit the stage again. Every run that is still in `runs/` is
    skipped at once (exit 97). A new job beside a running one would take runs that have not started yet.
-3. Mention the `set_aside/<jobid>` folder when sending the tarball.
+3. Package the stage into a new folder, because the first tarball is not overwritten. Keep the first one.
+
+   ```bash
+   bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py <stage> --population <population file> --dest results/s8/packages_repeat
+   ```
+
+   Send `results/s8/packages_repeat/s8_<stage>_all.tar.gz`, its `.sha256` file and the new job output files,
+   and mention the `set_aside/<jobid>` folder.
 
 Exit codes other than the run's own: 97 the output exists already, 98 the run left no
 `smoke_summary.json`, 99 a list line without a usable tag.
