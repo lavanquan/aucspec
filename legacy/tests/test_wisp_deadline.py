@@ -267,11 +267,12 @@ def _run(sim, monkeypatch, tmp_path, clients, accepted, batch_ms, keys=FANOUT, m
         client = run.clients[0]
         client.rtt_ms, client.draft_fixed_latency_ms, client.draft_tokens_per_second = 40.0, 10.0, 50.0
         run._transfer_time_ms = lambda *_: 1.0
-    submitted = []
+    submitted, run.submitted_rates = [], []
     submit = run.verifier.submit
 
     async def recorded(**kwargs):
         submitted.append(kwargs["deadline"])
+        run.submitted_rates.append(kwargs["expected_acceptance_rate"])
         return await submit(**kwargs)
 
     run.verifier.submit = recorded
@@ -287,14 +288,14 @@ def test_deadlines_of_the_rounds_of_a_question_by_hand(sim, monkeypatch, tmp_pat
     0 give 4 + 2 + 5 + 1 = 12 of 16 tokens. Round 5 has depth 3, since the verifier adds one token, and lasts 212 ms.
     It accepts 2, so one token is left, and round 6 has depth 0 and lasts 20 + 100 + 20 + 1 = 141 ms.
 
-    round  start  acceptance before the round   tokens     deadline = start + 200 x tokens - 20
+    round  start  accepted / drafted before     tokens     deadline = start + 200 x tokens - 20
       1        0  0.5 (no data yet)             2           380
       2      232  3 / 4                         3           812
-      3      464  4 / 6                         2.6667      977.3333
-      4      696  8 / 10                        3.2        1316
-      5      928  8 / 11, times depth 3         2.1818     1344.3636
+      3      464  4 / 8                         2           844
+      4      696  8 / 12                        2.6667     1209.3333
+      5      928  8 / 16, times depth 3         1.5        1208
       6     1140  depth 0                       1          1320
-      1 of the next question: 1281, 10 / 14     2.8571     1832.4286
+      1 of the next question: 1281, 10 / 19     2.1053     1682.0526
     """
     lengths = [3, 1, 4, 0, 2, 0]
     run, deadlines = _run(sim, monkeypatch, tmp_path, 1, lambda c, k, depth: lengths[k] if k < 6 else 4,
@@ -303,10 +304,29 @@ def test_deadlines_of_the_rounds_of_a_question_by_hand(sim, monkeypatch, tmp_pat
     assert [r["draft_start_ms"] for r in run.records[:7]] == pytest.approx([0, 232, 464, 696, 928, 1140, 1281])
     assert [r["gamma"] for r in run.records[:7]] == [4, 4, 4, 4, 3, 0, 4]
     assert run.records[5]["sample_id"] == "q0" and run.records[6]["sample_id"] == "q1"
-    by_hand = [380.0, 812.0, 464 + 1600 / 3 - 20, 1316.0, 928 + 4800 / 11 - 20, 1320.0, 1281 + 4000 / 7 - 20]
+    by_hand = [380.0, 812.0, 844.0, 696 + 1600 / 3 - 20, 1208.0, 1320.0, 1281 + 8000 / 19 - 20]
     assert deadlines[:7] == pytest.approx(by_hand, abs=1e-9)
     # counting the tokens of the whole question from the start of the round before gives another deadline in round 3
     assert deadlines[2] < 232 + 1000 * (6 + 1) / 5 - 20 == 1612
+
+
+def test_tokens_after_a_rejection_count_as_drafted(sim, monkeypatch, tmp_path):  # noqa: F811
+    """Round 1 accepts all 4 tokens and round 2 rejects its first. Then 4 of the 8 drafted tokens were accepted, so
+    round 3 expects 4 / 8 x 4 = 2 tokens and its deadline is 464 + 400 - 20 = 844. Only 5 of the 8 tokens were
+    checked: accepted over checked tokens would give 3.2 tokens and 1084. The order of the batch reads the same rate."""
+    lengths = [4, 0]
+    sets = {"max_new_tokens": 16, "controller.min_interactivity_tps": 5.0}
+    run, deadlines = _run(sim, monkeypatch, tmp_path, 1, lambda c, k, depth: lengths[k] if k < 2 else 4,
+                          lambda requests, positions: 100.0, **sets)
+    assert [r["draft_start_ms"] for r in run.records[:3]] == pytest.approx([0, 232, 464])
+    assert deadlines[:3] == pytest.approx([380.0, 232 + 800 - 20, 844.0], abs=1e-3)  # 1 is cut to 1 - 1e-6
+    assert run.submitted_rates[:3] == pytest.approx([0.5, 1.0, 0.5], abs=2e-6)
+    assert run.records[1]["alpha_hat"] == pytest.approx(4 / 5)  # the estimate of the other policies is as before
+    # another scheduler reads accepted over checked tokens, as before
+    other, _ = _run(sim, monkeypatch, tmp_path, 1, lambda c, k, depth: lengths[k] if k < 2 else 4,
+                    lambda requests, positions: 100.0, keys={},
+                    **{**sets, "verification_batching.scheduler": "capacity_knapsack"})
+    assert other.submitted_rates[:3] == pytest.approx([0.5, 1.0, 4 / 5], abs=2e-6)
 
 
 def _pseudo_random_length(client, index, depth):
@@ -336,14 +356,14 @@ def test_decision_log_agrees_with_the_rounds(sim, monkeypatch, tmp_path, stop): 
     assert (both["batch_requests"] == both["verification_batch_size"]).all()
     assert (both["batch_positions"] == both["verification_batch_token_cost"]).all()
     for _, rows in both.sort_values("client_receive_ms").groupby("client_id"):
-        hits = misses = 0
+        accepted = drafted = 0
         for row in rows.itertuples():
-            acceptance = min(1 - 1e-6, max(1e-6, hits / (hits + misses))) if hits + misses else 0.5
+            acceptance = min(1 - 1e-6, max(1e-6, accepted / drafted)) if drafted else 0.5
             tokens = acceptance * row.gamma if row.gamma else 1.0
             assert row.expected_tokens == pytest.approx(tokens, abs=1e-9)
             assert row.deadline_ms == pytest.approx(row.draft_start_ms + 1000 * tokens / x - row.rtt_ms / 2, abs=1e-6)
-            hits += row.accepted_length
-            misses += row.accepted_length < row.gamma
+            accepted += row.accepted_length
+            drafted += row.gamma
     in_time = both["late"] | (both["decision_ms"] + both["estimate_ms"] <= both["deadline_ms"])
     assert in_time.all() == stop
     assert ("deadline" in set(both["stop_reason"])) == stop

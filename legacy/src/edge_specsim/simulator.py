@@ -1012,6 +1012,10 @@ class EdgeSpecSimulator:
         draft_start_ms = client.virtual_time_ms
         draft_finish_ms = draft_start_ms + draft_edge_latency_ms
         server_arrival_ms = draft_finish_ms + client.rtt_ms / 2.0 + upload_ms
+        # WISP Eq. 6 estimates the accepted tokens of a round as acceptance x drafted tokens,
+        # so its acceptance is per drafted token. Every other scheduler keeps alpha_hat.
+        is_wisp = getattr(self.verifier, "scheduler_name", "") == "wisp"
+        acceptance_rate = client.accepted_per_drafted() if is_wisp else client.alpha_hat
         # no await between this add and the queue put inside submit(), so
         # the batcher never sees the client as neither drafting nor queued
         self._awaiting_verify.add(client.client_id)
@@ -1033,14 +1037,14 @@ class EdgeSpecSimulator:
             deadline=(
                 wisp_round_deadline_ms(
                     draft_start_ms,
-                    wisp_expected_tokens(client.alpha_hat, gamma),
+                    wisp_expected_tokens(acceptance_rate, gamma),
                     self.controller.min_tps,
                     client.rtt_ms,
                 )
-                if getattr(self.verifier, "scheduler_name", "") == "wisp"
+                if is_wisp
                 else None
             ),
-            expected_acceptance_rate=client.alpha_hat,
+            expected_acceptance_rate=acceptance_rate,
             expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
             # only used by the capacity_knapsack value_fn (0.0 default is a
@@ -1093,6 +1097,7 @@ class EdgeSpecSimulator:
             )
             client.speculative_rounds += 1
         client.refresh_learning_stats(self.total_rounds)
+        client.drafted_tokens += gamma
         client.accepted_tokens += verification.accepted_length
         client.useful_tokens += useful
         client.rounds_completed += 1

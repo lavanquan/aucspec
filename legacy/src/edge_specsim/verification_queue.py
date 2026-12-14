@@ -11,8 +11,9 @@ from .models import DraftResult, VerificationResult
 
 def wisp_expected_tokens(acceptance_rate: float, gamma: int) -> float:
     """Expected accepted tokens of one round, acceptance x depth (WISP Eq. 6),
-    with the acceptance cut to 0 to 1. A round of depth 0 still returns the one
-    token of the verifier, so it counts 1."""
+    with the acceptance cut to 0 to 1. The acceptance is accepted over drafted
+    tokens. The token that the verifier adds to a round is not counted, except in
+    a round of depth 0, which returns only that token and counts 1."""
     if gamma <= 0:
         return 1.0
     return max(0.0, min(1.0, float(acceptance_rate))) * gamma

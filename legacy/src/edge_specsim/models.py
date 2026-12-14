@@ -73,6 +73,7 @@ class ClientProfile:
     last_selected_gamma: int = 0
     last_forced_exploration: bool = False
     last_exploration_reason: str = "policy"
+    drafted_tokens: int = 0
     accepted_tokens: int = 0
     useful_tokens: int = 0
     rounds_completed: int = 0
@@ -193,6 +194,15 @@ class ClientProfile:
         self._reset_alpha_counts()
         for accepted, inspected, _ in self.alpha_recent_events:
             self._accumulate_observation(accepted=accepted, inspected=inspected)
+
+    def accepted_per_drafted(self) -> float:
+        """Accepted over drafted tokens of the rounds so far. alpha_hat is accepted over
+        checked tokens: the draft tokens after a rejection are not checked and it leaves them
+        out, so alpha_hat x depth is more than a round accepts. Before the first drafted
+        token this returns the prior, as alpha_hat does."""
+        if self.drafted_tokens <= 0:
+            return self._clip_alpha(self._alpha_prior_mean())
+        return self._clip_alpha(self.accepted_tokens / self.drafted_tokens)
 
     def positional_alpha(
         self,
