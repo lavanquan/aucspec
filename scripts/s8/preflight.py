@@ -6,12 +6,16 @@ For every line of every list in scripts/s8/stages.txt:
   subprocess launch replaced by a stub, so the exact run YAML is built
   without launching anything. The same is done for the matching argument line
   of 9 December (scripts/s8/reference/), with the COMMON string of that day.
-  The two YAMLs are diffed; a difference outside WHITELIST fails. The YAML is
-  also checked against the run layout (split, catalog, window, x by N, depth
-  set, tail) and against the run's tag.
-* agreement runs: arguments checked against the layout.
+  The two YAMLs are diffed; a difference outside WHITELIST fails, unless a word
+  of the tag stands for it (s8_common.VARIANTS) and it has exactly that value.
+  The YAML is also checked against the run layout (split, catalog, window, x by
+  N, depth set, tail) and against the run's tag.
+* agreement runs: arguments and config file checked against the layout.
 * the prompt catalog of every run must fit in its split (row count from the
   Hugging Face cache, or --split-rows).
+* the weights of both models must be in the cache that the jobs use
+  (HF_HUB_CACHE), or in a folder if the model name is a path. Not checked with
+  --split-rows.
 
 Prints PREFLIGHT OK and exits 0, or lists every problem and exits 1.
 
@@ -25,6 +29,8 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -164,6 +170,32 @@ def split_rows_from_cache(split: str, dataset_cfg: dict) -> int:
     return len(load_samples(cfg))
 
 
+def weights_problem(model: str, cache: str | None) -> str | None:
+    """None if a model can be loaded offline, else what is missing and which folder was searched.
+    model: a folder, or a repository name looked up in the Hugging Face cache as an offline run does."""
+    folder = kc.REPO_ROOT / model  # an absolute model path stays as it is
+    if not folder.is_dir():
+        if not cache:
+            return f"{model} is not a folder and HF_HUB_CACHE is not set"
+        repo = Path(cache) / ("models--" + model.replace("/", "--"))
+        ref = repo / "refs" / "main"
+        if not ref.is_file():
+            return f"{model} not found, searched {repo}"
+        folder = repo / "snapshots" / ref.read_text(encoding="utf-8").strip()
+    names = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+    index = folder / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            names += sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return f"{model}: {index} cannot be read ({type(exc).__name__}: {exc})"
+    else:
+        names.append("model.safetensors")
+    # is_file follows the links of a snapshot, so a link to a file that was never downloaded counts as missing
+    missing = [n for n in names if not (folder / n).is_file() or (folder / n).stat().st_size == 0]
+    return f"{model}: {', '.join(missing)} missing in {folder}" if missing else None
+
+
 def parse_split_rows(spec: str | None) -> dict[str, int] | None:
     if spec is None:
         return None
@@ -187,6 +219,7 @@ class Preflight:
         self.reference = kc.read_reference(reference_file)
         self.problems = Problems()
         self._rows_cache: dict[str, int] = {}
+        self.models: dict[str, str] = {}  # model name -> the first line that loads it
         self.checked = 0
 
     def rows(self, split: str, dataset_cfg: dict) -> int:
@@ -242,7 +275,7 @@ class Preflight:
                             self.checked += 1
                             try:
                                 if job.mode == "agreement":
-                                    self.check_agreement(where, words, tag)
+                                    self.check_agreement(where, stage, words, tag)
                                 else:
                                     if job.mode not in commons:
                                         commons[job.mode] = common_string(job.mode).split()
@@ -251,6 +284,24 @@ class Preflight:
                                                       words, tag, builder)
                             except Exception as exc:  # noqa: BLE001 - every failure is a problem to list
                                 self.problems.add(where, f"{type(exc).__name__}: {exc}")
+        if self.split_rows is None:
+            for model, where in self.models.items():
+                problem = weights_problem(model, os.environ.get("HF_HUB_CACHE"))
+                if problem:
+                    self.problems.add(where, f"weights of {problem}")
+
+    def note_models(self, where: str, cfg: dict) -> None:
+        for key in ("target", "draft"):
+            self.models.setdefault(str(cfg["models"][key]), where)
+
+    def check_words(self, where: str, stage: str, words: list[str], tag: str) -> None:
+        if stage not in kc.PAIR2_TAGS:
+            if words:
+                self.problems.add(where, f"tag {tag}: the word {words[0]} is not allowed in stage {stage}")
+        elif "pair2" not in words:
+            self.problems.add(where, f"tag {tag}: stage {stage} needs the word pair2")
+        elif tag not in kc.PAIR2_TAGS[stage]:
+            self.problems.add(where, f"tag {tag} is not a run of stage {stage}")
 
     # --- launcher environment ---------------------------------------------
     def check_exports(self, mode: str) -> None:
@@ -262,7 +313,7 @@ class Preflight:
             self.problems.add(f"exports {mode}", f"the launcher exports {line!r}; 9 December did not")
 
     # --- agreement ---------------------------------------------------------
-    def check_agreement(self, where: str, words: list[str], tag: str) -> None:
+    def check_agreement(self, where: str, stage: str, words: list[str], tag: str) -> None:
         sys.path.insert(0, str(kc.KIT_DIR))
         from agreement_by_position import build_parser
 
@@ -275,10 +326,30 @@ class Preflight:
             self.problems.add(where, f"--num-prompts {args.num_prompts}, layout says {expected}")
         if args.max_tokens != kc.AGREEMENT_MAX_TOKENS:
             self.problems.add(where, f"--max-tokens {args.max_tokens}, layout says {kc.AGREEMENT_MAX_TOKENS}")
+        word = m["word"] if m else None
+        self.check_words(where, stage, [word] if word else [], tag)
+        if args.config != kc.AGREEMENT_CONFIGS[word]:
+            self.problems.add(where, f"--config {args.config}, tag {tag} uses {kc.AGREEMENT_CONFIGS[word]}")
         cfg = yaml.safe_load((kc.REPO_ROOT / args.config).read_text(encoding="utf-8"))
+        ref = yaml.safe_load((kc.REPO_ROOT / kc.AGREEMENT_CONFIGS[None]).read_text(encoding="utf-8"))
+        # an agreement run takes the models from its config file; it has no batch and no depth of its own
+        declared = {k: v for k, v in (kc.VARIANTS[word](0) if word else {}).items() if k.startswith("models.")}
+        self.check_declared(where, cfg, ref, declared, set())
+        self.note_models(where, cfg)
         rows = self.rows(args.split, cfg["dataset"])
         if args.num_prompts > rows:
             self.problems.add(where, f"{args.num_prompts} prompts asked, split {args.split} has {rows}")
+
+    def check_declared(self, where: str, cfg: dict, ref: dict, declared: dict, free: set[str]) -> None:
+        """Every key that differs from ref is in free (checked elsewhere) or declared by a word of the tag,
+        and every declared key has exactly the declared value."""
+        a, b = flatten(cfg), flatten(ref)
+        for key in diff_keys(cfg, ref):
+            if key not in free and key not in declared:
+                self.problems.add(where, f"{key} = {a.get(key, '<absent>')!r}, 9 December: {b.get(key, '<absent>')!r}")
+        for key, value in declared.items():
+            if a.get(key, "<absent>") != value:
+                self.problems.add(where, f"{key} = {a.get(key, '<absent>')!r}, the tag stands for {value!r}")
 
     # --- v2_smoke runs -----------------------------------------------------
     def check_v2_run(self, where: str, stage: str, mode: str, common: list[str], words: list[str],
@@ -293,10 +364,18 @@ class Preflight:
             return
         m = kc.TAG_RE.match(tag)
         if not m:
-            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>]_s<seed>[_repeat]")
+            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_<word>]_s<seed>[_repeat]")
             return
         if m["mode"] != mode:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
+        tag_words = kc.tag_words(m)
+        self.check_words(where, stage, tag_words, tag)
+        declared = {}
+        for word in tag_words:
+            if m["depth"] is None:
+                self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
+                return
+            declared.update(kc.VARIANTS[word](int(m["depth"])))
         built = builder.build(common + words)
         if len(built) != 1:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")
@@ -308,11 +387,8 @@ class Preflight:
             raise RuntimeError(f"reference file: expected one {REFERENCE_ARM[arm]} line at N = {REFERENCE_N}")
         ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
         ref = builder.build(ref_common + kc.split_words(ref_lines[0]))[0]
-        for key in diff_keys(cfg, ref):
-            if key not in WHITELIST:
-                kit_value = flatten(cfg).get(key, "<absent>")
-                ref_value = flatten(ref).get(key, "<absent>")
-                self.problems.add(where, f"{key} = {kit_value!r}, 9 December: {ref_value!r}")
+        self.check_declared(where, cfg, ref, declared, WHITELIST)
+        self.note_models(where, cfg)
         self.check_layout(where, stage, mode, m, cfg)
 
     def check_layout(self, where: str, stage: str, mode: str, m, cfg: dict) -> None:

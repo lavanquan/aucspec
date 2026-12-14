@@ -11,3 +11,5 @@ tailscan          1    native     05:00:00  go    tailscan_1A.txt         tailsc
 depthpair_tight   1    native     08:00:00  go    depthpair_tight_1A.txt  depthpair_tight_1B.txt
 depthloads_tight  1    native     04:00:00  go    depthloads_tight_1A.txt  depthloads_tight_1B.txt
 depthloads_tight  2    native     09:00:00  go    depthloads_tight_2A.txt  depthloads_tight_2B.txt
+pair2_agreement   1    agreement  01:00:00  go    pair2_agreement_1A.txt  -
+pair2_batchtime   1    native     06:00:00  go    pair2_batchtime_1A.txt  pair2_batchtime_1B.txt

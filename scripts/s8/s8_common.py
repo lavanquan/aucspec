@@ -42,17 +42,37 @@ DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
 TAILS = (5, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
-TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
+TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime")
 
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
 AGREEMENT_MAX_TOKENS = 192
 
+# A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
+# those of 9 December. depth is the depth in the tag. No other value passes preflight.
+VARIANTS = {
+    "pair2": lambda depth: {
+        "models.target": "meta-llama/Llama-3.1-8B-Instruct",
+        "models.draft": "meta-llama/Llama-3.2-1B-Instruct",
+        "verification_batching.max_batch_size": 20,
+        "verification_batching.verify_token_budget": 20 * (depth + 1)},
+}
+# The only tags that a stage of the second model pair may hold. The word pair2 is refused in every other stage.
+PAIR2_TAGS = {
+    "pair2_agreement": {"agreement_train_pair2"},
+    "pair2_batchtime": {f"native_static_{arm}_pair2_s{seed}" for seed in (1, 2) for arm in (
+        "depth4_n8_tail5", "depth4_n48_tail5", "depth4_n96_tail5", "depth8_n96_tail9")},
+}
+# Config file of an agreement run, by the word in its tag
+AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
+
+_WORDS = "|".join(map(re.escape, VARIANTS))
 TAG_RE = re.compile(
     r"^(?P<mode>native|fanout)_(?:static_depth(?P<depth>\d+)|(?P<lift>lift))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + _WORDS + r"))*)"
+    r"_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
-AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
+AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)(?:_(?P<word>" + _WORDS + r"))?$")
 
 
 @dataclass(frozen=True)
@@ -64,6 +84,11 @@ class Job:
     gate: str
     list_a: str
     list_b: str | None
+
+
+def tag_words(m: re.Match) -> list[str]:
+    """The VARIANTS words of a TAG_RE match, in order."""
+    return [w for w in m["words"].split("_") if w]
 
 
 def layout_for_n(n: int) -> dict[str, int]:
