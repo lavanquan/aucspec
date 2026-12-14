@@ -1,15 +1,16 @@
 # s8 runs: launch kit
 
-This file has two parts. **Part 1** is for the five stages of this branch, `s8-runs-5`. Part 2 is the README of the
+This file has two parts. **Part 1** is for the four stages of this branch, `s8-runs-5`. Part 2 is the README of the
 branch `s8-runs-2` and is kept for its stages and for the steps after a failed run.
 
 ## Part 1: rerun of the WISP-S rows
 
-**Run only the five `wisp_...` stages from this worktree.** Run all other stages from the worktrees they were
+**Run only the four `wisp_...` stages from this worktree.** Run all other stages from the worktrees they were
 sent with.
 
-162 runs in seven jobs. The settings are those of the rows of the paper: GSM8K test split, 96 new tokens, 30 s warmup
-and 120 s window, seeds 1 to 3, and the same x and the same questions per client at each N. At seven loads
+162 runs in six jobs. The settings are those of the rows of the paper: GSM8K test split, 96 new tokens, 30 s warmup
+and 120 s window, seeds 1 to 3, and at each N the same x and the same questions per client. The fan-out runs with a fixed
+depth have the x of their own original runs: 4.6333 at N = 48 and 4.0 at N = 64. At seven loads
 WISP-S also runs at a second target rate x, which stands in the tag (for example `_x6.12`).
 
 ### 1. Setup (once): a worktree of its own, in a new shell
@@ -39,17 +40,15 @@ If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
 
 ### 2. Submit
 
-In this order. If GPU time is short, leave out whole stages from the end: first `wisp_native_budget`, then
-`wisp_native_rest`. Please do not stop a stage halfway. Submit each stage once. A second job with the same stage and job
+In this order. If GPU time is short, leave out the last stage, `wisp_native_rest`. Please do not stop a stage halfway. Submit each stage once. A second job with the same stage and job
 number waits until the first has ended, and then skips the runs that exist.
 
 | Stage | Submit | Jobs, expected wall time |
 |---|---|---|
 | `wisp_fanout_high_load` | `bash scripts/s8/submit_s8.sh wisp_fanout_high_load go` | 2 jobs, 42 runs, about 4 h each |
 | `wisp_native_n128` | `bash scripts/s8/submit_s8.sh wisp_native_n128 go` | 1 job, 21 runs, about 9 h |
-| `wisp_fanout_grid` | `bash scripts/s8/submit_s8.sh wisp_fanout_grid go` | 2 jobs, 75 runs, about 5 h each |
+| `wisp_fanout_grid` | `bash scripts/s8/submit_s8.sh wisp_fanout_grid go` | 2 jobs, 87 runs, about 6 h and 5 h |
 | `wisp_native_rest` | `bash scripts/s8/submit_s8.sh wisp_native_rest go` | 1 job, 12 runs, about 4 h |
-| `wisp_native_budget` | `bash scripts/s8/submit_s8.sh wisp_native_budget go` | 1 job, 12 runs, about 6 h |
 
 When a job has ended, its file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=0` for
 each run and `=== SEQ_SLOTS_S8_DONE ===`. If a run fails, see section 6 of part 2 and wait for an answer before
@@ -65,7 +64,6 @@ bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_high_loa
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_n128 --population <population file>
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_grid --population <population file>
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_rest --population <population file>
-bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_budget --population <population file>
 ```
 
 Each run gives one line `<tag> packaged exit=0`. The word `problems` at the end of a line means that a file of the run
@@ -89,17 +87,16 @@ numbers from any file or log in chat.
 | `static_depth4` | depth 4 with the aged knapsack |
 | `fcfs_depth4` | depth 4 in arrival order |
 
-| Stage | Verifier | N | Positions per batch | Arms |
-|---|---|---|---|---|
-| `wisp_fanout_high_load` | fan-out | 64 (job 1), 48 (job 2) | 100 | all five, the WISP-S arms at two targets |
-| `wisp_native_n128` | native | 128 | 100 | all five, the WISP-S arms at two targets |
-| `wisp_fanout_grid` | fan-out | 56, 32, 16, 8, 2 (job 1), 40, 24, 12, 4, 1 (job 2) | 100 | the two WISP-S arms. At a second target: the arm with the stop at N = 24 to 56, the arm without it at N = 56 |
-| `wisp_native_rest` | native | 64, 16 | 100 | the two WISP-S arms |
-| `wisp_native_budget` | native | 128 | 400, 200 (`_g400`, `_g200` in the tag) | the two WISP-S arms |
+| Stage | Verifier | N | Arms |
+|---|---|---|---|
+| `wisp_fanout_high_load` | fan-out | 64 (job 1), 48 (job 2) | all five, the WISP-S arms at two targets |
+| `wisp_native_n128` | native | 128 | all five, the WISP-S arms at two targets |
+| `wisp_fanout_grid` | fan-out | 56, 32, 16, 8, 2 (job 1), 40, 24, 12, 4, 1 (job 2) | the two WISP-S arms. At a second target: the arm with the stop at N = 24 to 56, the arm without it at N = 56. `lift` at N = 24 to 56 |
+| `wisp_native_rest` | native | 64, 16 | the two WISP-S arms |
 
 The fan-out lines of `lift`, `static_depth4` and `fcfs_depth4` join the arguments of the native runs of these arms with
-the fan-out launcher, because the original fan-out lists are not in this repository. The arms are spread over
-the two slots and change sides from seed to seed.
+the fan-out launcher. They were compared with the `run_config.json` of the original runs at N = 48 and 64. The arms are
+spread over the two slots and change sides from seed to seed.
 
 All settings of these stages are in `scripts/s8/reference/arm_lines_paper_rows.txt` (the arguments of each arm) and in the
 `PAPER_` constants of `scripts/s8/s8_common.py`. `paper_lists.py` writes the list files from them.

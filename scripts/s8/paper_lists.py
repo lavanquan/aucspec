@@ -29,34 +29,37 @@ FIRST_HALF, SECOND_HALF = (STOP, FCFS, STATIC, STOP_X), (LIFT, NO_STOP, NO_STOP_
 ALL_ARMS = ([*((arm, 1) for arm in FIRST_HALF), *((arm, 2) for arm in SECOND_HALF), *((arm, 3) for arm in FIRST_HALF)],
             [*((arm, 1) for arm in SECOND_HALF), *((arm, 2) for arm in FIRST_HALF), *((arm, 3) for arm in SECOND_HALF)])
 TWO_ARMS = ([(STOP, 1), (NO_STOP, 2), (STOP, 3)], [(NO_STOP, 1), (STOP, 2), (NO_STOP, 3)])
-# (stage, job): verifier, loads as (N, budget) in order, slots
+LIFT_TOO = [("fanout", n) for n in (56, 40, 32, 24)]    # loads of TWO_ARMS where LIFT runs as well
+# (stage, job): verifier, loads N in order, slots
 JOBS = {
-    ("wisp_fanout_high_load", 1): ("fanout", [(64, 100)], ALL_ARMS),
-    ("wisp_fanout_high_load", 2): ("fanout", [(48, 100)], ALL_ARMS),
-    ("wisp_native_n128", 1): ("native", [(128, 100)], ALL_ARMS),
-    ("wisp_fanout_grid", 1): ("fanout", [(56, 100), (32, 100), (16, 100), (8, 100), (2, 100)], TWO_ARMS),
-    ("wisp_fanout_grid", 2): ("fanout", [(40, 100), (24, 100), (12, 100), (4, 100), (1, 100)], TWO_ARMS),
-    ("wisp_native_rest", 1): ("native", [(64, 100), (16, 100)], TWO_ARMS),
-    ("wisp_native_budget", 1): ("native", [(128, 400), (128, 200)], TWO_ARMS),
+    ("wisp_fanout_high_load", 1): ("fanout", [64], ALL_ARMS),
+    ("wisp_fanout_high_load", 2): ("fanout", [48], ALL_ARMS),
+    ("wisp_native_n128", 1): ("native", [128], ALL_ARMS),
+    ("wisp_fanout_grid", 1): ("fanout", [56, 32, 16, 8, 2], TWO_ARMS),
+    ("wisp_fanout_grid", 2): ("fanout", [40, 24, 12, 4, 1], TWO_ARMS),
+    ("wisp_native_rest", 1): ("native", [64, 16], TWO_ARMS),
 }
 
 
-def runs_of_slot(mode: str, n: int, budget: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
-    """The runs of one slot at one load. Loads with two arms also get the second target rates of their arms: each such run is
-    in the other slot than the same arm and seed at its first target rate."""
-    second = kc.WISP_SECOND_X.get((mode, n), {}) if budget == kc.PAPER_BUDGET and order in TWO_ARMS else {}
+def runs_of_slot(mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """The runs of one slot at one load. Loads with two arms also get the second target rates of their arms, each such run in
+    the other slot than the same arm and seed at its first target rate, and LIFT in the slot of the arm with the stop."""
+    if order not in TWO_ARMS:
+        return order
+    second = kc.WISP_SECOND_X.get((mode, n), {})
     runs = []
     for arm, seed in order:
         other = NO_STOP if arm == STOP else STOP
         runs += [(arm, seed)] + ([(other + " x", seed)] if other in second else [])
+        runs += [(LIFT, seed)] if arm == STOP and (mode, n) in LIFT_TOO else []
     return runs
 
 
-def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budget: int, seed: int) -> str:
+def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, seed: int) -> str:
     """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
     arm, _, second = arm.partition(" ")
-    x = kc.WISP_SECOND_X[mode, n][arm] if second else kc.PAPER_X[mode][n]
-    words, = reference[kc.paper_reference_key(mode, arm, budget)]
+    x = kc.WISP_SECOND_X[mode, n][arm] if second else kc.paper_x(mode, n, arm)
+    words, = reference[kc.paper_reference_key(mode, arm)]
     if arm in (STOP, NO_STOP):
         times = ",".join(str(t) for t in kc.WISP_BATCH_TIME_MS[mode])
         words += (f" --set verification_batching.wisp_batch_time_ms=[{times}]"
@@ -68,8 +71,6 @@ def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budg
     if mode == "native":
         words += f" --set models.target_native_tail={kc.PAPER_TAIL}"
         tag += f"_tail{kc.PAPER_TAIL}"
-    if budget != kc.PAPER_BUDGET:
-        tag += f"_g{budget}"
     if second:
         tag += f"_x{x:g}"
     return f"{words} --tag {tag}_s{seed} --cells {x}:{n} --seeds {seed}"
@@ -78,8 +79,8 @@ def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budg
 def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
     """File name -> content of every list."""
     reference = kc.read_reference(reference_file)
-    return {f"{stage}_{job}{slot}.txt": "".join(list_line(reference, mode, arm, n, budget, seed) + "\n"
-                                               for n, budget in loads for arm, seed in runs_of_slot(mode, n, budget, order))
+    return {f"{stage}_{job}{slot}.txt": "".join(list_line(reference, mode, arm, n, seed) + "\n"
+                                               for n in loads for arm, seed in runs_of_slot(mode, n, order))
             for (stage, job), (mode, loads, slots) in JOBS.items() for slot, order in zip("AB", slots)}
 
 

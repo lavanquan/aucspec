@@ -66,8 +66,7 @@ def test_shipped_lists_follow_the_stage_table():
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
         "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12,
-        "wisp_fanout_high_load": 42, "wisp_native_n128": 21, "wisp_fanout_grid": 75, "wisp_native_rest": 12,
-        "wisp_native_budget": 12}
+        "wisp_fanout_high_load": 42, "wisp_native_n128": 21, "wisp_fanout_grid": 87, "wisp_native_rest": 12}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 51
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 162
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
@@ -200,33 +199,35 @@ def test_stage_names_in_the_code_exist():
 
 # --- the stages with the settings of the rows of the paper -----------------------
 
-@pytest.mark.parametrize("prefix, mode, cells, all_arms", [
-    ("wisp_fanout_high_load_1", "fanout", [(64, 100)], True),
-    ("wisp_fanout_high_load_2", "fanout", [(48, 100)], True),
-    ("wisp_native_n128_1", "native", [(128, 100)], True),
-    ("wisp_fanout_grid_1", "fanout", [(n, 100) for n in (56, 32, 16, 8, 2)], False),
-    ("wisp_fanout_grid_2", "fanout", [(n, 100) for n in (40, 24, 12, 4, 1)], False),
-    ("wisp_native_rest_1", "native", [(64, 100), (16, 100)], False),
-    ("wisp_native_budget_1", "native", [(128, 400), (128, 200)], False),
+@pytest.mark.parametrize("prefix, mode, loads, all_arms", [
+    ("wisp_fanout_high_load_1", "fanout", [64], True),
+    ("wisp_fanout_high_load_2", "fanout", [48], True),
+    ("wisp_native_n128_1", "native", [128], True),
+    ("wisp_fanout_grid_1", "fanout", [56, 32, 16, 8, 2], False),
+    ("wisp_fanout_grid_2", "fanout", [40, 24, 12, 4, 1], False),
+    ("wisp_native_rest_1", "native", [64, 16], False),
 ])
-def test_paper_stage_slots(prefix, mode, cells, all_arms):
+def test_paper_stage_slots(prefix, mode, loads, all_arms):
     """Every arm and seed of a load once, side by side, with the sides changing from seed to seed."""
-    order = {"A": ["wisp_stop 1", "wisp_nostop x 1", "wisp_nostop 2", "wisp_stop x 2", "wisp_stop 3", "wisp_nostop x 3"],
-             "B": ["wisp_nostop 1", "wisp_stop x 1", "wisp_stop 2", "wisp_nostop x 2", "wisp_nostop 3", "wisp_stop x 3"]}
+    order = {"A": ["wisp_stop 1", "wisp_nostop x 1", "lift 1", "wisp_nostop 2", "wisp_stop x 2", "wisp_stop 3", "wisp_nostop x 3", "lift 3"],
+             "B": ["wisp_nostop 1", "wisp_stop x 1", "wisp_stop 2", "wisp_nostop x 2", "lift 2", "wisp_nostop 3", "wisp_stop x 3"]}
     if all_arms:    # x: the second target rate of a wisp arm
         one, two = ["wisp_stop", "fcfs_depth4", "static_depth4", "wisp_stop x"], ["lift", "wisp_nostop", "wisp_nostop x"]
         order = {slot: [f"{arm} {seed}" for seed, arms in enumerate(halves, 1) for arm in arms]
                  for slot, halves in (("A", (one, two, one)), ("B", (two, one, two)))}
 
-    def tag_of_run(run, n, budget):
+    def is_run(run, n):
+        arm, *second, _ = run.split()
+        return arm in ROW_SECOND_X.get((mode, n), {}) if second else arm != "lift" or all_arms or mode == "fanout" and n in (24, 32, 40, 56)
+
+    def tag_of_run(run, n):
         arm, *second, seed = run.split()
-        return (f"{mode}_{arm}_n{n}{'_tail8' if mode == 'native' else ''}{'' if budget == 100 else f'_g{budget}'}"
+        return (f"{mode}_{arm}_n{n}{'_tail8' if mode == 'native' else ''}"
                 f"{f'_x{ROW_SECOND_X[mode, n][arm]}' if second else ''}_s{seed}")
 
     for slot, runs in order.items():
         tags = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / f"{prefix}{slot}.txt")]
-        assert tags == [tag_of_run(run, n, budget) for n, budget in cells for run in runs
-                        if " x " not in run or budget == 100 and run.split()[0] in ROW_SECOND_X.get((mode, n), {})]
+        assert tags == [tag_of_run(run, n) for n in loads for run in runs if is_run(run, n)]
 
 
 def test_paper_lists_come_from_the_reference_file(tmp_path):
@@ -243,7 +244,7 @@ def test_paper_lists_come_from_the_reference_file(tmp_path):
     assert paper_lists.main(options) == 0 and paper_lists.main(["--check", *options]) == 0
     changed = [line for path in sorted(lists.iterdir()) for line in kc.read_list(path)
                if line not in kc.read_list(kc.LISTS_DIR / path.name)]
-    assert sorted(kc.tag_of(line.split()) for line in changed) == [f"fanout_lift_n{n}_s{s}" for n in (48, 64) for s in (1, 2, 3)]
+    assert sorted(kc.tag_of(line.split()) for line in changed) == [f"fanout_lift_n{n}_s{s}" for n in (24, 32, 40, 48, 56, 64) for s in (1, 2, 3)]
     stage = ["--split-rows", "7473", "--stage", "wisp_fanout_high_load", "--lists-dir", str(lists)]
     assert run_preflight(*stage, "--paper-reference-file", str(reference)).returncode == 0
     r = run_preflight(*stage)   # against the shipped reference file, the same lists fail
@@ -321,7 +322,7 @@ def test_compare_takes_the_line_of_the_named_stage(run_config, capsys):
     assert crc.main([str(paper), tag, "--stage", "fanout_batchlog"]) == 1
     out = capsys.readouterr().out
     assert "DIFFERS dataset.split: file 'test', line 'train'\n" in out
-    assert "DIFFERS simulation.min_interactivity_tps: file 5.1, line 9.0\n" in out
+    assert "DIFFERS simulation.min_interactivity_tps: file 4.0, line 9.0\n" in out
     assert "DIFFERS simulation.questions_per_client: file 20, line 116\n" in out
     for stage, message in (("tailscan", f"no list line has the tag {tag} in stage tailscan"), ("no_stage", "unknown stage no_stage")):
         with pytest.raises(SystemExit, match=message):
@@ -341,16 +342,15 @@ def test_compare_run_config_stops_without_input(tmp_path, run_config, capsys):
 
 
 def test_tags():
-    m = kc.TAG_RE.match("native_wisp_stop_n128_tail8_g400_s1")
-    assert (m["wisp"], m["fixed"], m["lift"], m["n"], m["tail"], m["budget"], m["seed"]) == \
-        ("wisp_stop", None, None, "128", "8", "400", "1") and m["x"] is None
+    m = kc.TAG_RE.match("native_wisp_stop_n128_tail8_s1")
+    assert (m["wisp"], m["fixed"], m["lift"], m["n"], m["tail"], m["seed"], m["x"]) == ("wisp_stop", None, None, "128", "8", "1", None)
     for tag, x in (("fanout_wisp_nostop_n64_x6.12_s1", "6.12"), ("native_wisp_stop_n128_tail8_x10_s3", "10")):
         assert kc.TAG_RE.match(tag)["x"] == x
     m = kc.TAG_RE.match("fanout_fcfs_depth4_n64_s2")
-    assert (m["fixed"], m["depth"], m["tail"], m["budget"], m["wisp"]) == ("fcfs", "4", None, None, None)
+    assert (m["fixed"], m["depth"], m["tail"], m["wisp"]) == ("fcfs", "4", None, None)
     m = kc.TAG_RE.match("native_static_depth4_n64_tail5_s1_repeat")
     assert (m["fixed"], m["depth"], m["tail"], m["repeat"]) == ("static", "4", "5", "_repeat")
-    for wrong in ("native_wisp_n64_s1", "native_wisp_stop_depth4_n64_s1", "fanout_fcfs_n64_s1", "native_lift_n64_g_s1",
+    for wrong in ("native_wisp_n64_s1", "native_wisp_stop_depth4_n64_s1", "fanout_fcfs_n64_s1", "native_lift_n64_g400_s1",
                   "fanout_wisp_stop_n64_x_s1", "fanout_wisp_stop_n64_x6._s1", "fanout_wisp_stop_n64_s1_x6"):
         assert kc.TAG_RE.match(wrong) is None
 
@@ -367,13 +367,14 @@ V = "verification_batching."
 ROW_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
     "native": {16: 12.0, 64: 9.0, 128: 5.0}}
-ROW_SECOND_X = {("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12}, ("fanout", 48): {"wisp_stop": 8.7, "wisp_nostop": 6.96},
-                ("native", 128): {"wisp_stop": 10, "wisp_nostop": 10}, ("fanout", 56): {"wisp_stop": 8.1, "wisp_nostop": 8.1},
+ROW_X_FIXED_DEPTH = {("fanout", 48): 4.6333, ("fanout", 64): 4.0}
+ROW_SECOND_X = {("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12}, ("fanout", 48): {"wisp_stop": 10.44, "wisp_nostop": 6.96},
+                ("native", 128): {"wisp_stop": 10, "wisp_nostop": 10}, ("fanout", 56): {"wisp_stop": 9.72, "wisp_nostop": 9.72},
                 ("fanout", 40): {"wisp_stop": 9.45}, ("fanout", 32): {"wisp_stop": 11.4}, ("fanout", 24): {"wisp_stop": 9.48}}
 ROW_QUESTIONS = {1: (80, 16), 2: (80, 16), 4: (80, 16), 8: (80, 16), 12: (80, 16), 16: (80, 16), 24: (50, 24), 32: (20, 64),
                  40: (20, 64), 48: (20, 64), 56: (20, 64), 64: (20, 64), 128: (10, 128)}
 ROW_VERIFIER = {"fanout": ("prefix_fanout", 2.15, [42.0, 0.0, 2.15]), "native": ("v1_native", 0.03, [20.0, 3.86, 0.03])}
-ROW_FULL_BATCH = {("fanout", 100): 257, ("native", 100): 148, ("native", 200): 180, ("native", 400): 341}
+ROW_FULL_BATCH = {"fanout": 257, "native": 148}
 KNAPSACK = {V + "scheduler": "capacity_knapsack", V + "service_weight_v": 50, V + "age_weights": True}
 ROW_ARM = {
     "lift": KNAPSACK | {"controller.policy": "capacity_dpp", "controller.V": 1100, "controller.capacity_dpp.z_weight": 500,
@@ -389,20 +390,22 @@ def test_settings_of_every_run_of_the_paper_stages(stage):
         for line in (line for name in (job.list_a, job.list_b) for line in kc.read_list(kc.LISTS_DIR / name)):
             tag = kc.tag_of(kc.split_words(line))
             m = kc.TAG_RE.match(tag)
-            n, budget, mode = int(m["n"]), int(m["budget"] or 100), m["mode"]
+            n, mode = int(m["n"]), m["mode"]
             (questions, clients), (verify_mode, theta, batch_time) = ROW_QUESTIONS[n], ROW_VERIFIER[mode]
             x = ROW_SECOND_X[mode, n][m["wisp"]] if m["x"] else ROW_X[mode][n]
+            if m["fixed"]:
+                x = ROW_X_FIXED_DEPTH.get((mode, n), x)
             want = {
                 "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
                 "controller.min_interactivity_tps": x, "simulation.questions_per_client": questions,
                 "simulation.population_n_max": clients, "simulation.require_full_catalog": True, "dataset.split": "test",
                 "dataset.max_new_tokens": 96, "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0,
                 "models.target_verify_mode": verify_mode, V + "theta_f_fixed_ms": theta, V + "dispatch_mode": "continuous",
-                V + "verify_token_budget": budget, V + "max_batch_size": 32 if budget == 100 else 128,
+                V + "verify_token_budget": 100, V + "max_batch_size": 32,
                 "controller.gamma_choices": [0, 1, 2, 3, 4],
             } | ROW_ARM["wisp" if m["wisp"] else m["fixed"] or "lift"]
             if m["wisp"]:
-                want |= {V + "wisp_stop": m["wisp"] == "wisp_stop", V + "wisp_service_ms": ROW_FULL_BATCH[mode, budget],
+                want |= {V + "wisp_stop": m["wisp"] == "wisp_stop", V + "wisp_service_ms": ROW_FULL_BATCH[mode],
                          V + "wisp_batch_time_ms": batch_time}
             if mode == "native":
                 want["models.target_native_tail"] = 8
@@ -410,16 +413,17 @@ def test_settings_of_every_run_of_the_paper_stages(stage):
             assert {key: have.get(key) for key in want} == want, tag
 
 
-HIGH, N48, BUDGET, N128 = "wisp_fanout_high_load_1A.txt", "wisp_fanout_high_load_2A.txt", "wisp_native_budget_1A.txt", "wisp_native_n128_1A.txt"
+HIGH, N48, N128 = "wisp_fanout_high_load_1A.txt", "wisp_fanout_high_load_2A.txt", "wisp_native_n128_1A.txt"
 BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
     "wrong x": (HIGH, 0, lambda s: s.replace("--cells 5.1:64", "--cells 5.2:64"), "simulation.min_interactivity_tps = 5.2"),
+    "x of another arm": (HIGH, 1, lambda s: s.replace("--cells 4.0:64", "--cells 5.1:64"), "simulation.min_interactivity_tps = 5.1"),
+    "x of a fixed depth in lift": ("wisp_fanout_high_load_1B.txt", 0, lambda s: s.replace("--cells 5.1:64", "--cells 4.0:64"), "simulation.min_interactivity_tps = 4.0"),
     "old x of another stage": (N128, 0, lambda s: s.replace("--cells 5.0:128", "--cells 7.0:128"), "min_interactivity_tps"),
     "second target without its tag": (HIGH, 3, lambda s: re.sub(r"_x[0-9.]+_s1", "_s1b", s).replace("_s1b", "_s1_repeat"), "min_interactivity_tps"),
     "first target with the tag of the second": (HIGH, 3, lambda s: re.sub(r"--cells [0-9.]+:", "--cells 5.1:", s), "min_interactivity_tps = 5.1"),
     "another second target": (HIGH, 3, lambda s: re.sub(r"_x[0-9.]+_s1 --cells [0-9.]+:", "_x6.5_s1 --cells 6.5:", s), "tag says x = 6.5"),
-    "second target of another arm": (HIGH, 1, lambda s: s.replace("_n64_s1 --cells 5.1:", "_n64_x6.12_s1 --cells 6.12:"), "this arm and load is None"),
-    "second target of the other wisp arm": (N48, 3, lambda s: s.replace("_x8.7_s1 --cells 8.7:", "_x6.96_s1 --cells 6.96:"), "this arm and load is 8.7"),
-    "second target at another budget": (BUDGET, 0, lambda s: s.replace("_g400_s1 --cells 5.0:", "_g400_x10_s1 --cells 10:"), "this arm and load is None"),
+    "second target of another arm": (HIGH, 1, lambda s: s.replace("_n64_s1 --cells 4.0:", "_n64_x6.12_s1 --cells 6.12:"), "this arm and load is None"),
+    "second target of the other wisp arm": (N48, 3, lambda s: s.replace("_x10.44_s1 --cells 10.44:", "_x6.96_s1 --cells 6.96:"), "this arm and load is 10.44"),
     "second target at a load without one": ("wisp_native_rest_1A.txt", 0, lambda s: s.replace("_tail8_s1 --cells 9.0:", "_tail8_x13.5_s1 --cells 13.5:"), "this arm and load is None"),
     "wrong layout": (HIGH, 0, lambda s: s.replace("per_client=20", "per_client=80"), "questions_per_client = 80, expected 20"),
     "train split": (HIGH, 0, lambda s: s + " --set dataset.split=train", "dataset.split = 'train', expected 'test'"),
@@ -429,8 +433,8 @@ BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
     "wrong batch time": (HIGH, 0, lambda s: s.replace("[42.0,0.0,2.15]", "[20.0,3.86,0.03]"), f"{V}wisp_batch_time_ms"),
     "missing key": (HIGH, 0, lambda s: s.replace(f" --set {V}wisp_stop=true", ""), f"{V}wisp_stop = '<absent>'"),
     "wisp key in another arm": (HIGH, 1, lambda s: s + f" --set {V}wisp_stop=true", f"{V}wisp_stop = True"),
-    "budget against the tag": (BUDGET, 0, lambda s: s.replace("token_budget=400", "token_budget=200"), f"{V}verify_token_budget = 200"),
-    "budget without a row": (BUDGET, 0, lambda s: s.replace("_g400_", "_g300_"), "no row of the paper for arm wisp_stop"),
+    "another budget": (HIGH, 0, lambda s: s.replace("token_budget=100", "token_budget=200"), f"{V}verify_token_budget = 200"),
+    "another request limit": (HIGH, 0, lambda s: s.replace("max_batch_size=32", "max_batch_size=128"), f"{V}max_batch_size = 128"),
     "another policy": (HIGH, 1, lambda s: s.replace("fixed_gamma ", "capacity_dpp ", 1), "controller.policy"),
     "another scheduler": (HIGH, 1, lambda s: s.replace("scheduler=fcfs", "scheduler=vtc"), f"{V}scheduler = 'vtc'"),
     "depth against the tag": (HIGH, 1, lambda s: s.replace("fixed_gamma=4", "fixed_gamma=3"), "controller.fixed_gamma = 3"),
@@ -466,9 +470,9 @@ def test_paper_stage_needs_its_split():
 
 @pytest.mark.parametrize("edit, message", [
     (lambda s: s.replace("scheduler=capacity_knapsack", "scheduler=wisp"), "scheduler wisp runs only in the stages"),
-    (lambda s: s.replace("static_depth4", "wisp_stop"), "this arm, budget or target rate belongs to the stages"),
-    (lambda s: s.replace("_tail8_", "_tail8_x9_"), "this arm, budget or target rate belongs to the stages"),
-    (lambda s: s.replace("static_depth4", "fcfs_depth4"), "this arm, budget or target rate belongs to the stages"),
+    (lambda s: s.replace("static_depth4", "wisp_stop"), "this arm or target rate belongs to the stages"),
+    (lambda s: s.replace("_tail8_", "_tail8_x9_"), "this arm or target rate belongs to the stages"),
+    (lambda s: s.replace("static_depth4", "fcfs_depth4"), "this arm or target rate belongs to the stages"),
 ])
 def test_other_stages_still_refuse_wisp(tmp_path, edit, message):
     lists = _lists_with(tmp_path, "tailcheck_1A.txt", edit)
@@ -787,8 +791,7 @@ def test_submit_paper_stages(tmp_path):
     expected = {"wisp_fanout_high_load": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
                 "wisp_native_n128": ("native", [("1", "16:00:00")]),
                 "wisp_fanout_grid": ("fanout", [("1", "10:00:00"), ("2", "10:00:00")]),
-                "wisp_native_rest": ("native", [("1", "08:00:00")]),
-                "wisp_native_budget": ("native", [("1", "10:00:00")])}
+                "wisp_native_rest": ("native", [("1", "08:00:00")])}
     assert tuple(expected) == kc.PAPER_STAGES
     for stage, (mode, jobs) in expected.items():
         r = _submit(repo, env, stage)

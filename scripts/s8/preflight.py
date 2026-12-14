@@ -314,7 +314,7 @@ class Preflight:
             return
         m = kc.TAG_RE.match(tag)
         if not m:
-            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_g<G>][_x<target>]_s<seed>[_repeat]")
+            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_x<target>]_s<seed>[_repeat]")
             return
         if m["mode"] != mode:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
@@ -326,8 +326,8 @@ class Preflight:
         if stage in kc.PAPER_STAGES:
             self.check_paper_run(where, mode, m, cfg, builder)
             return
-        if m["wisp"] or m["fixed"] == "fcfs" or m["budget"] or m["x"]:
-            self.problems.add(where, f"tag {tag}: this arm, budget or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
+        if m["wisp"] or m["fixed"] == "fcfs" or m["x"]:
+            self.problems.add(where, f"tag {tag}: this arm or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
             return
         arm = "lift" if m["lift"] else "static"
         ref_lines = [line for line in self.reference[REFERENCE_ARM[arm]] if f":{REFERENCE_N} " in line + " "]
@@ -345,21 +345,21 @@ class Preflight:
     # --- runs with the settings of the rows of the paper ----------------------
     def check_paper_run(self, where: str, mode: str, m, cfg: dict, builder: YamlBuilder) -> None:
         p = self.problems
-        n, budget = int(m["n"]), int(m["budget"] or kc.PAPER_BUDGET)
-        x = kc.PAPER_X[mode].get(n)
+        n = int(m["n"])
+        arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
+        x = kc.paper_x(mode, n, arm)
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
         if m["x"]:    # a wisp arm at its second target rate
-            x = kc.WISP_SECOND_X.get((mode, n), {}).get(m["wisp"]) if budget == kc.PAPER_BUDGET else None
+            x = kc.WISP_SECOND_X.get((mode, n), {}).get(m["wisp"])
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return
         layout = kc.paper_layout_for_n(n)
-        arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
-        ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm, budget), [])
-        if len(ref_lines) != 1 or budget not in kc.PAPER_BATCH_LIMIT:
-            p.add(where, f"no row of the paper for arm {arm} with mode {mode} and budget {budget}")
+        ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm), [])
+        if len(ref_lines) != 1:
+            p.add(where, f"no row of the paper for arm {arm} with mode {mode}")
             return
         place = " ".join([*(f"--set simulation.{k}={v}" for k, v in layout.items()), f"--tag reference --cells {x}:{n} --seeds 1"])
         ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
@@ -378,15 +378,15 @@ class Preflight:
             "controller.policy": "wisp" if m["wisp"] else "capacity_dpp" if m["lift"] else "fixed_gamma",
             "verification_batching.scheduler": "wisp" if m["wisp"] else "fcfs" if m["fixed"] == "fcfs" else "capacity_knapsack",
             "verification_batching.dispatch_mode": "continuous",
-            "verification_batching.verify_token_budget": budget,
-            "verification_batching.max_batch_size": kc.PAPER_BATCH_LIMIT[budget],
+            "verification_batching.verify_token_budget": kc.PAPER_BUDGET,
+            "verification_batching.max_batch_size": kc.PAPER_BATCH_LIMIT,
             **{f"simulation.{k}": v for k, v in layout.items()},
         }
         if m["fixed"]:
             expected["controller.fixed_gamma"] = int(m["depth"])
         expected |= {f"verification_batching.{k}": "<absent>" for k in ("wisp_service_ms", "wisp_batch_time_ms", "wisp_stop")}
         if m["wisp"]:
-            expected |= {"verification_batching.wisp_service_ms": kc.WISP_FULL_BATCH_MS[mode, budget],
+            expected |= {"verification_batching.wisp_service_ms": kc.WISP_FULL_BATCH_MS[mode],
                          "verification_batching.wisp_batch_time_ms": kc.WISP_BATCH_TIME_MS[mode],
                          "verification_batching.wisp_stop": m["wisp"] == "wisp_stop"}
         native = mode == "native"

@@ -48,19 +48,21 @@ TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
 # Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
 # each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
 # above belong to the other stages.
-PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest", "wisp_native_budget")
+PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest")
 PAPER_SPLIT = "test"
 PAPER_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
     "native": {16: 12.0, 64: 9.0, 128: 5.0},
 }
-# Second target rate of a wisp arm, at a budget of 100 positions. It stands in the tag: _x<target>. An arm that is not named at a load runs
+# x of the runs with a fixed depth where it is another one than in PAPER_X, as in the run_config.json of the original runs.
+PAPER_X_FIXED_DEPTH = {("fanout", 48): 4.6333, ("fanout", 64): 4.0}
+# Second target rate of a wisp arm. It stands in the tag: _x<target>. An arm that is not named at a load runs
 # there at the x of PAPER_X only.
 WISP_SECOND_X = {
     ("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12},
-    ("fanout", 48): {"wisp_stop": 8.7, "wisp_nostop": 6.96},
+    ("fanout", 48): {"wisp_stop": 10.44, "wisp_nostop": 6.96},
     ("native", 128): {"wisp_stop": 10.0, "wisp_nostop": 10.0},
-    ("fanout", 56): {"wisp_stop": 8.1, "wisp_nostop": 8.1},
+    ("fanout", 56): {"wisp_stop": 9.72, "wisp_nostop": 9.72},
     ("fanout", 40): {"wisp_stop": 9.45},
     ("fanout", 32): {"wisp_stop": 11.4},
     ("fanout", 24): {"wisp_stop": 9.48},
@@ -68,11 +70,11 @@ WISP_SECOND_X = {
 PAPER_DEPTH = 4
 PAPER_TAIL = 8
 PAPER_BUDGET = 100
-PAPER_BATCH_LIMIT = {100: 32, 200: 128, 400: 128}   # budget in positions -> requests per batch
+PAPER_BATCH_LIMIT = 32
 # Constants of scheduler wisp: the batch time c0 + cB * requests + cP * positions in ms, and the time of a
-# full batch by verifier and budget.
+# full batch by verifier.
 WISP_BATCH_TIME_MS = {"fanout": [42.0, 0.0, 2.15], "native": [20.0, 3.86, 0.03]}
-WISP_FULL_BATCH_MS = {("fanout", 100): 257, ("native", 100): 148, ("native", 200): 180, ("native", 400): 341}
+WISP_FULL_BATCH_MS = {"fanout": 257, "native": 148}
 
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
@@ -80,7 +82,7 @@ AGREEMENT_MAX_TOKENS = 192
 
 TAG_RE = re.compile(
     r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<wisp>wisp_stop|wisp_nostop))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_g(?P<budget>\d+))?(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
 AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
 
@@ -112,10 +114,15 @@ def paper_layout_for_n(n: int) -> dict[str, int]:
     raise ValueError(f"no layout for N = {n}")
 
 
-def paper_reference_key(mode: str, arm: str, budget: int) -> str:
+def paper_x(mode: str, n: int, arm: str) -> float | None:
+    """Target rate x of an arm in the rows of the paper. None if there is no row at this load."""
+    fixed = arm.startswith(("static_", "fcfs_"))
+    return PAPER_X_FIXED_DEPTH.get((mode, n), PAPER_X[mode].get(n)) if fixed else PAPER_X[mode].get(n)
+
+
+def paper_reference_key(mode: str, arm: str) -> str:
     """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line."""
-    key = f"{mode}_{'wisp' if arm in ('wisp_stop', 'wisp_nostop') else arm}"
-    return key if budget == PAPER_BUDGET else f"{key}_g{budget}"
+    return f"{mode}_{'wisp' if arm in ('wisp_stop', 'wisp_nostop') else arm}"
 
 
 def read_stages(path: Path = STAGES_FILE) -> list[Job]:
