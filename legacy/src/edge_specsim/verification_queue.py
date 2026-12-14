@@ -3,10 +3,62 @@ from __future__ import annotations
 import asyncio
 import random
 from dataclasses import dataclass, field
-from math import inf
+from math import inf, isfinite
 
 from .expectations import expected_useful_tokens, expected_useful_tokens_from_profile
 from .models import DraftResult, VerificationResult
+
+
+def wisp_expected_tokens(acceptance_rate: float, gamma: int) -> float:
+    """Expected accepted tokens of one round, acceptance x depth (WISP Eq. 6),
+    with the acceptance cut to 0 to 1. A round of depth 0 still returns the one
+    token of the verifier, so it counts 1."""
+    if gamma <= 0:
+        return 1.0
+    return max(0.0, min(1.0, float(acceptance_rate))) * gamma
+
+
+@dataclass(frozen=True)
+class WispSettings:
+    """Settings of scheduler="wisp" (verification_batching.wisp_*)."""
+
+    service_ms: float                           # time of a full batch, used by the latest start time
+    batch_time_ms: tuple[float, float, float]   # (c0, cB, cP): batch time = c0 + cB * requests + cP * positions
+    stop: bool                                  # end the batch at the first infeasible request (WISP Algorithm 1)
+
+    def estimate_ms(self, requests: int, positions: int) -> float:
+        fixed, per_request, per_position = self.batch_time_ms
+        return fixed + per_request * requests + per_position * positions
+
+    @classmethod
+    def from_config(cls, batching: dict) -> "WispSettings | None":
+        """Settings of a run, or None for another scheduler. Every key is required
+        with the wisp scheduler, and none may be set without it, so that no run
+        uses a default or an ignored value unnoticed."""
+        prefix = "verification_batching"
+        keys = ("wisp_service_ms", "wisp_batch_time_ms", "wisp_stop")
+        if str(batching.get("scheduler", "fcfs")).lower() != "wisp":
+            for key in keys:
+                if key in batching:
+                    raise ValueError(f"{prefix}.{key} is set, but the scheduler is not wisp")
+            return None
+        for key in keys:
+            if key not in batching:
+                raise ValueError(f"{prefix}.{key} is required with scheduler wisp")
+
+        def number(value) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+        service, times, stop = (batching[key] for key in keys)
+        if not number(service) or service <= 0:
+            raise ValueError(f"{prefix}.wisp_service_ms must be a positive number, got {service!r}")
+        if not isinstance(times, (list, tuple)) or len(times) != 3 or not all(number(t) and t >= 0 for t in times):
+            raise ValueError(f"{prefix}.wisp_batch_time_ms must be three numbers >= 0, got {times!r}")
+        if not isinstance(stop, bool):
+            raise ValueError(f"{prefix}.wisp_stop must be true or false, got {stop!r}")
+        if str(batching.get("dispatch_mode", "window")).lower() != "continuous":
+            raise ValueError(f"{prefix}.dispatch_mode must be continuous with scheduler wisp")
+        return cls(float(service), tuple(float(t) for t in times), stop)
 
 
 @dataclass
@@ -119,6 +171,11 @@ class VerificationQueue:
     # deficit VTC is meant to repay. Unused for every other scheduler.
     vtc_counter: dict = field(default_factory=dict)
     _vtc_last_served: float = field(default=0.0, init=False, repr=False)
+    # scheduler="wisp": its settings, the time the verifier is free (set by the
+    # batcher before each pop) and one row per request of the last selection.
+    wisp: WispSettings | None = None
+    wisp_server_free_ms: float = 0.0
+    wisp_last_selection: list[dict] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.random_seed)
@@ -306,31 +363,115 @@ class VerificationQueue:
         del utility_lambda
         return cls._weighted_utility_value(request, 0.0) / request.verifier_token_cost
 
-    def _select_wisp(self, eligible, max_batch_size, verify_token_budget):
-        """WISP-S batch: EDF over requests past their latest start time, then greedy fill by
-        expected accepted tokens per verifier position (ties: more tokens, earlier arrival)."""
-        now = float(getattr(self, "now_ms", max(r.arrival_time for r in eligible)))
-        svc = float(getattr(self, "wisp_service_ms", 0.0))
-        urgent = sorted((r for r in eligible if r.deadline is not None and r.deadline - svc <= now),
-                        key=lambda r: (r.deadline, r.arrival_time))
-        rest = sorted((r for r in eligible if not (r.deadline is not None and r.deadline - svc <= now)),
-                      key=lambda r: (-(r.expected_accepted_tokens / r.verifier_token_cost), -r.expected_accepted_tokens, r.arrival_time))
-        import os as _os
-        _dbg = _os.environ.get("WISP_DEBUG_CSV")
-        if _dbg:
-            _dl = [r.deadline for r in eligible if r.deadline is not None]
-            with open(_dbg, "a") as _fh:
-                _fh.write("%.1f,%.1f,%d,%d,%d,%.1f\n" % (now, svc, len(eligible), len(urgent),
-                          sum(r.deadline is None for r in eligible), min(_dl) if _dl else -1.0))
-        selected, used = [], 0
-        for r in urgent + rest:
-            if len(selected) >= max_batch_size:
-                break
-            if used + r.verifier_token_cost <= verify_token_budget:
-                selected.append(r); used += r.verifier_token_cost
-        if not selected and eligible:  # never stall: serve the oldest request
-            selected = [min(eligible, key=lambda r: r.arrival_time)]
+    def _select_wisp(
+        self,
+        eligible: list[VerificationRequest],
+        max_batch_size: int,
+        verify_token_budget: int,
+    ) -> list[VerificationRequest]:
+        """WISP-S batch (WISP Algorithm 1): requests past their latest start time by
+        earliest deadline, then the others by expected accepted tokens per position.
+        The decision time is the start of the batch: the verifier is free and every
+        eligible request has arrived. Requests still on their way do not move it."""
+        if self.wisp is None:
+            raise ValueError("scheduler wisp needs its settings (verification_batching.wisp_*)")
+        if any(request.deadline is None for request in eligible):
+            raise ValueError("scheduler wisp needs a deadline on every request")
+        now_ms = max(self.wisp_server_free_ms, max(request.arrival_time for request in eligible))
+        urgent, rest = self._wisp_order(eligible, now_ms)
+        fill = self._fill_wisp_with_stop if self.wisp.stop else self._fill_wisp_without_stop
+        selected, stop_reason = fill(urgent + rest, now_ms, max_batch_size, verify_token_budget)
+        positions = sum(request.verifier_token_cost for request in selected)
+        estimate_ms = self.wisp.estimate_ms(len(selected), positions)
+        urgent_ids = {id(request) for request in urgent}
+        self.wisp_last_selection = [
+            {
+                "client_id": request.client_id,
+                "order": index,
+                "decision_ms": now_ms,
+                "deadline_ms": request.deadline,
+                "expected_tokens": wisp_expected_tokens(request.expected_acceptance_rate, request.gamma),
+                "group": "urgent" if id(request) in urgent_ids else "rest",
+                "late": self._wisp_late(request, now_ms),
+                "eligible": len(eligible),
+                "batch_requests": len(selected),
+                "batch_positions": positions,
+                "estimate_ms": estimate_ms,
+                "stop_reason": stop_reason,
+            }
+            for index, request in enumerate(selected)
+        ]
         return selected
+
+    def _wisp_latest_start_ms(self, request: VerificationRequest) -> float:
+        """Deadline - own verification time - guard time (WISP Eq. 18). WISP publishes
+        no guard value; here it is the rest of a full batch, the wait of a request that
+        is passed over, so own time and guard add up to the time of a full batch."""
+        return request.deadline - self.wisp.service_ms
+
+    def _wisp_late(self, request: VerificationRequest, now_ms: float) -> bool:
+        """The request misses its deadline even in a batch of its own."""
+        return now_ms + self.wisp.estimate_ms(1, request.verifier_token_cost) > request.deadline
+
+    @staticmethod
+    def _wisp_value_density(request: VerificationRequest) -> float:
+        """Expected accepted tokens per verified position (WISP Eq. 17)."""
+        return request.expected_accepted_tokens / request.verifier_token_cost
+
+    def _wisp_order(
+        self, eligible: list[VerificationRequest], now_ms: float
+    ) -> tuple[list[VerificationRequest], list[VerificationRequest]]:
+        """(urgent requests by earliest deadline, the others by value density)."""
+        urgent: list[VerificationRequest] = []
+        rest: list[VerificationRequest] = []
+        for request in eligible:
+            (urgent if now_ms >= self._wisp_latest_start_ms(request) else rest).append(request)
+        urgent.sort(key=lambda r: (r.deadline, r.arrival_time))
+        rest.sort(key=lambda r: (-self._wisp_value_density(r), -r.expected_accepted_tokens, r.arrival_time))
+        return urgent, rest
+
+    def _fill_wisp_with_stop(
+        self, order: list[VerificationRequest], now_ms: float, max_batch_size: int, verify_token_budget: int
+    ) -> tuple[list[VerificationRequest], str]:
+        """The first request that breaks the budget, the request limit or the deadline
+        condition ends the batch (WISP Eq. 16 and Algorithm 1). WISP has no rule for a
+        request that is already late. Here it keeps its place in the order and does not
+        bind the batch, so the first request always fits and no batch is empty."""
+        selected: list[VerificationRequest] = []
+        positions = 0
+        earliest_ms = inf  # earliest deadline of the batch among the requests that are not late
+        for request in order:
+            positions += request.verifier_token_cost
+            if not self._wisp_late(request, now_ms):
+                earliest_ms = min(earliest_ms, request.deadline)
+            if selected:
+                if positions > verify_token_budget:
+                    return selected, "positions"
+                if len(selected) >= max_batch_size:
+                    return selected, "requests"
+                if now_ms + self.wisp.estimate_ms(len(selected) + 1, positions) > earliest_ms:
+                    return selected, "deadline"
+            selected.append(request)
+        return selected, "none"
+
+    @staticmethod
+    def _fill_wisp_without_stop(
+        order: list[VerificationRequest], now_ms: float, max_batch_size: int, verify_token_budget: int
+    ) -> tuple[list[VerificationRequest], str]:
+        """Fill the budget: skip a request that does not fit and go on. No deadline test."""
+        del now_ms
+        selected: list[VerificationRequest] = []
+        positions = 0
+        stop_reason = "none"
+        for request in order:
+            if selected and len(selected) >= max_batch_size:
+                return selected, "requests"
+            if selected and positions + request.verifier_token_cost > verify_token_budget:
+                stop_reason = "positions"
+                continue
+            selected.append(request)
+            positions += request.verifier_token_cost
+        return selected, stop_reason
 
     def _select_vtc(
         self,

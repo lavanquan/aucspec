@@ -38,6 +38,7 @@ from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
 from .verification_batcher import VerificationBatcher
+from .verification_queue import WispSettings, wisp_expected_tokens
 
 
 def resolve_native_tail(model_cfg: dict, verify_mode: str, gamma_choices: list[int]) -> int:
@@ -85,6 +86,20 @@ def check_full_catalog(loaded: int, requested: int, nested: bool) -> None:
             f"simulation.require_full_catalog: loaded {loaded} prompts, "
             f"{what} asks for {requested}"
         )
+
+
+def wisp_round_deadline_ms(
+    round_start_ms: float, expected_tokens: float, min_tps: float, rtt_ms: float
+) -> float:
+    """Time by which the verification of one round must end for the round to reach
+    min_tps (WISP Eq. 4 to 7 and 13): arrival + (expected tokens / min_tps - draft
+    time - network time). The arrival already holds the draft time, the upload and
+    half the round trip, so only the way back is left. The download time of the
+    tokens is not known yet and is left out. The budget is the one of this round:
+    it starts at the round and counts the tokens of the round only."""
+    if min_tps <= 0.0:
+        raise ValueError(f"scheduler wisp needs a positive min_interactivity_tps, got {min_tps!r}")
+    return round_start_ms + 1000.0 * expected_tokens / min_tps - rtt_ms / 2.0
 
 
 class EdgeSpecSimulator:
@@ -161,6 +176,7 @@ class EdgeSpecSimulator:
             raise ValueError("models.draft_devices must contain at least one draft device")
         verify_mode = str(model_cfg.get("target_verify_mode", "prompt_logprobs"))
         native_tail = resolve_native_tail(model_cfg, verify_mode, gamma_choices)
+        wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -214,6 +230,7 @@ class EdgeSpecSimulator:
             target_replication_factor=target_replication_factor,
             service_time_model=str(batching.get("service_time_model", "per_request_average")),
         )
+        self.verifier.server_queue.wisp = wisp_settings
         self.verifier.theta_f_signal = str(batching.get("theta_f_signal", "none")).lower()
         if self.verifier.theta_f_signal not in {"none", "measured", "fixed"}:
             raise ValueError("verification_batching.theta_f_signal must be none, measured or fixed")
@@ -1014,10 +1031,15 @@ class EdgeSpecSimulator:
                 + self.controller.capacity_dpp_weighted_z(client)
             ),
             deadline=(
-                client.virtual_start_time_ms
-                + (client.generated_for_sample + 1) * 1000.0 / max(1e-6, float(self.controller.min_tps))
-                - client.rtt_ms / 2.0
-            ) if getattr(self.verifier, "scheduler_name", "") == "wisp" else None,
+                wisp_round_deadline_ms(
+                    draft_start_ms,
+                    wisp_expected_tokens(client.alpha_hat, gamma),
+                    self.controller.min_tps,
+                    client.rtt_ms,
+                )
+                if getattr(self.verifier, "scheduler_name", "") == "wisp"
+                else None
+            ),
             expected_acceptance_rate=client.alpha_hat,
             expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
@@ -1316,6 +1338,9 @@ class EdgeSpecSimulator:
         except Exception as exc:
             with (artifacts_dir / "rounds_parquet_error.txt").open("w", encoding="utf-8") as handle:
                 handle.write(f"{type(exc).__name__}: {exc}\n")
+        decisions = getattr(self.verifier, "wisp_decisions", None)
+        if decisions:
+            pd.DataFrame(decisions).to_csv(artifacts_dir / "wisp_decisions.csv", index=False)
         self._write_events_jsonl(events_jsonl, df)
         self._write_run_config_json(run_config_json, output_csv=output, artifacts_dir=artifacts_dir)
         self._write_summary_json(summary_json, df, output_csv=output, artifacts_dir=artifacts_dir)

@@ -73,6 +73,8 @@ class VerificationBatcher:
         self.server_queue = VerificationQueue(random_seed=scheduler_seed)
         self.task: asyncio.Task[None] | None = None
         self.batch_counter = 0
+        # scheduler="wisp": one row per served request, in service order
+        self.wisp_decisions: list[dict] = []
         # Optional (request, now_ms) -> weight. When set, every waiting
         # request's weight is recomputed before each pop, so a request that
         # waits keeps accruing deficit (its Z grows while it is unserved)
@@ -113,16 +115,6 @@ class VerificationBatcher:
         self.theta_f_fixed_ms = 0.0
         self.theta_f_ema_weight = 0.1
         self._theta_f_ema: float | None = None
-
-    def _set_wisp_clock(self) -> None:
-        """For scheduler="wisp": decision time = when the verifier is next free, and the
-        estimated service of a full batch (theta_0 + theta_f * budget)."""
-        q = self.server_queue
-        q.now_ms = max(self.server_available_at_ms, max((r.arrival_time for r in q.waiting), default=0.0)) \
-            if self.dispatch_mode == "continuous" else self.server_available_at_ms
-        import os as _os
-        _env = _os.environ.get("WISP_SERVICE_MS")
-        q.wisp_service_ms = float(_env) if _env else (float(getattr(self, "wisp_theta0_ms", 42.0)) + float(self.theta_f_fixed_ms or 2.15) * float(self.verify_token_budget))
 
     def notify(self) -> None:
         self.queue.put_nowait(_WAKE)
@@ -280,7 +272,7 @@ class VerificationBatcher:
                 while self.server_queue:
                     effective_budget = self._effective_verify_token_budget()
                     await self._process(
-                        self._set_wisp_clock() or self._pop_batch(
+                        self._pop_batch(
                             scheduler_name=self.scheduler_name,
                             max_batch_size=self.max_batch_size,
                             batch_wait_ms=self._window_ms(),
@@ -297,7 +289,6 @@ class VerificationBatcher:
                 if not await self._await_causal_arrivals():
                     break
                 effective_budget = self._effective_verify_token_budget()
-                self._set_wisp_clock()
                 batch = self._pop_batch(
                     scheduler_name=self.scheduler_name,
                     max_batch_size=self.max_batch_size,
@@ -327,6 +318,7 @@ class VerificationBatcher:
             now_ms = float(self.server_available_at_ms)
             for request in self.server_queue.waiting:
                 request.weight = float(self.weight_refresh(request, now_ms))
+        self.server_queue.wisp_server_free_ms = self.server_available_at_ms
         return self.server_queue.pop_batch(**kwargs)
 
     async def _drain_queue(self) -> None:
@@ -482,6 +474,12 @@ class VerificationBatcher:
             backlog_token_cost=batch_metadata.backlog_token_cost,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
+        if self.scheduler_name == "wisp":
+            # the selection that produced `batch`: no pop between the two (see _loop)
+            self.wisp_decisions.extend(
+                {"batch_id": batch_metadata.batch_id, **row}
+                for row in self.server_queue.wisp_last_selection
+            )
         for request, result in zip(batch, results):
             if self.causal_release_bound:
                 self._released_bound[int(request.client_id)] = batch_metadata.verify_finish_ms
