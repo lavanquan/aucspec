@@ -3,6 +3,8 @@
 # Submits the jobs of one stage of scripts/s8/stages.txt: one sbatch per row, 8 GCDs, two slots
 # (seq_slots_s8.sh). Stages marked "go" are submitted only with the word go, after a go message.
 # Runs preflight.py on the stage first and submits nothing if it fails.
+# --dependency=singleton: a job waits until every earlier job of the same name (stage and job number) has
+# ended, so a stage submitted twice does not share its runs between two jobs that run side by side.
 # Output: results/s8/<STAGE>/ (runs/, logs/, jobs/<stage>_<job>_<jobid>.out).
 STAGE=$1; GO=${2:-}
 [ -n "$STAGE" ] || { echo "usage: submit_s8.sh STAGE [go]" >&2; exit 2; }
@@ -24,7 +26,7 @@ mkdir -p "$O/jobs"
 while read -r stage job mode time gate la lb; do
   LISTB=""; [ "$lb" != "-" ] && LISTB=$K/lists/$lb
   sbatch --parsable --partition="${S8_PARTITION:-gpu}" --account="${S8_ACCOUNT:-pawsey1257-gpu}" --gres=gpu:8 \
-    --time="$time" --job-name="s8_${stage}_$job" --output="$O/jobs/${stage}_${job}_%j.out" \
+    --dependency=singleton --time="$time" --job-name="s8_${stage}_$job" --output="$O/jobs/${stage}_${job}_%j.out" \
     $K/seq_slots_s8.sh "$mode" "$O" "$K/lists/$la" $LISTB \
     || { echo "!! sbatch failed for $stage job $job" >&2; exit 1; }
 done <<<"$ROWS"

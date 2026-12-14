@@ -6,9 +6,11 @@ For every line of every list in scripts/s8/stages.txt:
   subprocess launch replaced by a stub, so the exact run YAML is built
   without launching anything. The same is done for the matching argument line
   of 9 December (scripts/s8/reference/), with the COMMON string of that day.
-  The two YAMLs are diffed; a difference outside WHITELIST fails. The YAML is
-  also checked against the run layout (split, catalog, window, x by N, depth
-  set, tail) and against the run's tag.
+  The two YAMLs are diffed; a difference outside WHITELIST fails, unless the
+  tag holds the word of s8_common.VARIANTS that stands for this setting with
+  this value. The YAML is also checked against the run layout (split, catalog,
+  window, x by N, depth set, tail) and against the run's tag. A stage of
+  s8_common.STAGE_TAGS holds the runs named there only.
 * agreement runs: arguments checked against the layout.
 * the prompt catalog of every run must fit in its split (row count from the
   Hugging Face cache, or --split-rows).
@@ -210,7 +212,11 @@ class Preflight:
                 if path.name not in listed:
                     self.problems.add(path.name, "list file not used by any stage")
         commons = {}
-        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=kc.REPO_ROOT / "results") as tmp:
+        # inside RESULTS_DIR, which the clean-tree check leaves out: a job that starts while another stage is
+        # being checked must not find these files
+        scratch = kc.REPO_ROOT / kc.RESULTS_DIR
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=scratch) as tmp:
             builder = YamlBuilder(Path(tmp))
             for stage in dict.fromkeys(j.stage for j in jobs):
                 tags: set[str] = set()
@@ -293,8 +299,15 @@ class Preflight:
             return
         m = kc.TAG_RE.match(tag)
         if not m:
-            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>]_s<seed>[_repeat]")
+            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_<word>]_s<seed>[_repeat], "
+                                     f"with the words {', '.join(kc.VARIANTS)}")
             return
+        if stage in kc.STAGE_TAGS:
+            belongs = kc.tag_without_seed(m) in kc.STAGE_TAGS[stage]
+        else:
+            belongs = not m["words"]
+        if not belongs:
+            self.problems.add(where, f"tag {tag} is not one of stage {stage}")
         if m["mode"] != mode:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
         built = builder.build(common + words)
@@ -308,11 +321,16 @@ class Preflight:
             raise RuntimeError(f"reference file: expected one {REFERENCE_ARM[arm]} line at N = {REFERENCE_N}")
         ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
         ref = builder.build(ref_common + kc.split_words(ref_lines[0]))[0]
+        declared = kc.variant_settings(m)
+        kit_values, ref_values = flatten(cfg), flatten(ref)
         for key in diff_keys(cfg, ref):
-            if key not in WHITELIST:
-                kit_value = flatten(cfg).get(key, "<absent>")
-                ref_value = flatten(ref).get(key, "<absent>")
-                self.problems.add(where, f"{key} = {kit_value!r}, 9 December: {ref_value!r}")
+            if key not in WHITELIST and key not in declared:
+                self.problems.add(where, f"{key} = {kit_values.get(key, '<absent>')!r}, "
+                                         f"9 December: {ref_values.get(key, '<absent>')!r}")
+        for key, (word, value) in declared.items():
+            if kit_values.get(key, "<absent>") != value:
+                self.problems.add(where, f"{key} = {kit_values.get(key, '<absent>')!r}, "
+                                         f"tag word {word} says {value!r}")
         self.check_layout(where, stage, mode, m, cfg)
 
     def check_layout(self, where: str, stage: str, mode: str, m, cfg: dict) -> None:
@@ -361,6 +379,10 @@ class Preflight:
             if choices != list(range(int(m["depth"]) + 1)):
                 p.add(where, f"gamma_choices {choices}: a native static arm of depth {m['depth']} "
                              f"has 0 to {m['depth']}")
+        elif m["lift"] and stage in kc.LIFT_DEPTHS:
+            if choices != kc.LIFT_DEPTHS[stage]:
+                p.add(where, f"gamma_choices {choices}: a lift arm of stage {stage} has "
+                             f"0 to {max(kc.LIFT_DEPTHS[stage])}")
         elif choices not in (kc.DEPTHS_DEFAULT, kc.DEPTHS_WIDE):
             p.add(where, f"gamma_choices {choices}: 0..4 or 0..12 only")
         if sim.get("gamma_max") != (max(choices) if choices else None):

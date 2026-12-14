@@ -52,6 +52,15 @@ def test_preflight_passes_on_every_shipped_list():
     assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (51 runs)"
 
 
+def test_preflight_of_the_new_stage_ends_as_the_readme_says():
+    r = run_preflight("--split-rows", "7473", "--stage", "operating_point_n128")
+    assert r.returncode == 0, r.stdout + r.stderr
+    last = r.stdout.strip().splitlines()[-1]
+    assert last == "PREFLIGHT OK (12 runs)"
+    readme = (KIT / "README.md").read_text(encoding="utf-8")
+    assert f"scripts/s8/preflight.py --stage operating_point_n128   # must end with: {last}\n" in readme
+
+
 def test_shipped_lists_follow_the_stage_table():
     jobs = kc.read_stages()
     tags = {}
@@ -62,7 +71,7 @@ def test_shipped_lists_follow_the_stage_table():
                     kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name))
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
-        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12}
+        "tailscan": 6, "depthpair_tight": 6, "operating_point_n128": 12}
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -89,16 +98,28 @@ def test_dropped_common_flag_fails(tmp_path):
     assert "verification_batching.causal_release_bound" in r.stdout
 
 
-def _lists_with(tmp_path: Path, name: str, edit) -> Path:
+def _lists_with(tmp_path: Path, name: str, edit, number: int = 1) -> Path:
+    """A copy of the shipped lists in which edit changed one line of the list name."""
     lists = tmp_path / "lists"
     shutil.copytree(kc.LISTS_DIR, lists)
     path = lists / name
     lines = kc.read_list(path)
-    lines[0] = edit(lines[0])
+    lines[number - 1] = edit(lines[number - 1])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return lists
 
 
+UP_TO_8 = "--gamma-choices 0,1,2,3,4,5,6,7,8 "
+WIDE = "--gamma-choices " + ",".join(map(str, kc.DEPTHS_WIDE)) + " "
+LIFT_LINE = "operating_point_n128_1A.txt:2"  # the first lift run of the kit
+
+
+def _first_lift_line() -> str:
+    name, number = LIFT_LINE.split(":")
+    return kc.read_list(kc.LISTS_DIR / name)[int(number) - 1]
+
+
+# case: (list, or list:line when it is not the first line; edit of that line; text that the output must hold)
 BROKEN = {
     "a COMMON flag overridden": ("tailcheck_1A.txt", lambda s: s + " --set verification_batching.server_queue_work=none"),
     "old questions per client": ("tailcheck_1A.txt", lambda s: s.replace("questions_per_client=116", "questions_per_client=20")),
@@ -116,26 +137,91 @@ BROKEN = {
     "out-dir in the line": ("tailcheck_1A.txt", lambda s: s + " --out-dir results/x"),
     "shell syntax in the line": ("tailcheck_1A.txt", lambda s: s + " $(true)"),
     "agreement prompt count": ("agreement_1A.txt", lambda s: s.replace("7424", "7000")),
+    # words of the tag and the settings they stand for; the third entry must be in the output
+    "max128 in the tag, 32 in the line": (
+        "operating_point_n128_1B.txt", lambda s: s.replace("max_batch_size=128", "max_batch_size=32"),
+        "verification_batching.max_batch_size = 32, tag word max128 says 128"),
+    "max128 in the tag, no limit in the line": (
+        "operating_point_n128_1B.txt",
+        lambda s: s.replace(" --set verification_batching.max_batch_size=128", ""),
+        "verification_batching.max_batch_size = 32, tag word max128 says 128"),
+    "max128 in the tag, 64 in the line": (
+        "operating_point_n128_1B.txt", lambda s: s.replace("max_batch_size=128", "max_batch_size=64"),
+        "verification_batching.max_batch_size = 64, tag word max128 says 128"),
+    "128 in the line, not in the tag": (
+        "operating_point_n128_1A.txt", lambda s: s.replace("max_batch_size=32", "max_batch_size=128"),
+        "verification_batching.max_batch_size = 128, 9 December: 32"),
+    "token budget of 60": (
+        "operating_point_n128_1B.txt", lambda s: s.replace("verify_token_budget=100", "verify_token_budget=60"),
+        "verification_batching.verify_token_budget = 60, 9 December: 100"),
+    "word of a new stage in an old stage": (
+        "depthpair_tight_1A.txt",
+        lambda s: s.replace("max_batch_size=32", "max_batch_size=128").replace("tail5_s1", "tail5_max128_s1"),
+        "tag native_static_depth4_n64_tail5_max128_s1 is not one of stage depthpair_tight"),
+    "run of an old stage in a new stage": (
+        "operating_point_n128_1A.txt", lambda s: kc.read_list(kc.LISTS_DIR / "depthpair_tight_1A.txt")[0],
+        "tag native_static_depth4_n64_tail5_s1 is not one of stage operating_point_n128"),
+    "repeat of a run in a new stage": (
+        "operating_point_n128_1A.txt", lambda s: s.replace("tail5_s1", "tail5_s1_repeat"),
+        "tag native_static_depth4_n128_tail5_s1_repeat is not one of stage operating_point_n128"),
+    "unknown word in the tag": (
+        "operating_point_n128_1B.txt", lambda s: s.replace("_max128_", "_max64_"),
+        "tag native_static_depth4_n128_tail5_max64_s1 does not follow"),
+    "lift: zw50 in the tag, 500 in the line": (
+        LIFT_LINE, lambda s: s.replace("z_weight=50", "z_weight=500"),
+        "controller.capacity_dpp.z_weight = 500, tag word zw50 says 50"),
+    "lift: 50 in the line, not in the tag": (
+        LIFT_LINE, lambda s: s.replace("_zw50_", "_"), "controller.capacity_dpp.z_weight = 50, 9 December: 500"),
+    "lift: max128 in the tag, 32 in the line": (
+        LIFT_LINE, lambda s: s.replace("max_batch_size=128", "max_batch_size=32"),
+        "verification_batching.max_batch_size = 32, tag word max128 says 128"),
+    "lift: another V": (LIFT_LINE, lambda s: s.replace("--V 1100", "--V 50"), "controller.V = 50.0, 9 December: 1100.0"),
+    "lift: no z_relative": (
+        LIFT_LINE, lambda s: s.replace(" --set controller.capacity_dpp.z_relative=true", ""),
+        "controller.capacity_dpp.z_relative = '<absent>', 9 December: True"),
+    "lift: another z_load_damping": (
+        LIFT_LINE, lambda s: s.replace("z_load_damping=0.8", "z_load_damping=0.5"),
+        "controller.capacity_dpp.z_load_damping = 0.5, 9 December: 0.8"),
+    "lift: depths 0 to 8 at tail 8": (
+        LIFT_LINE, lambda s: s.replace("target_native_tail=9", "target_native_tail=8").replace("tail9", "tail8"),
+        "target_native_tail 8 < max depth 8 + 1"),
+    "lift: depths 0 to 4 in the new stage": (
+        LIFT_LINE, lambda s: s.replace(UP_TO_8, "--gamma-choices 0,1,2,3,4 "),
+        "gamma_choices [0, 1, 2, 3, 4]: a lift arm of stage operating_point_n128 has 0 to 8"),
+    "lift: depths 0 to 12 in the new stage": (
+        LIFT_LINE, lambda s: s.replace(UP_TO_8, WIDE),
+        "11, 12]: a lift arm of stage operating_point_n128 has 0 to 8"),
+    "lift: depths 0 to 8 in an old stage": (
+        "loadsweep_1A.txt",
+        lambda s: _first_lift_line().replace("_max128_zw50_", "_").replace("z_weight=50", "z_weight=500")
+        .replace("max_batch_size=128", "max_batch_size=32"),
+        "gamma_choices [0, 1, 2, 3, 4, 5, 6, 7, 8]: 0..4 or 0..12 only"),
+    "lift: the two words in the other order": (
+        LIFT_LINE, lambda s: s.replace("_max128_zw50_", "_zw50_max128_"),
+        "tag native_lift_n128_tail9_zw50_max128_s1 is not one of stage operating_point_n128"),
 }
 
 
 @pytest.mark.parametrize("case", sorted(BROKEN))
 def test_broken_line_fails(tmp_path, case):
-    name, edit = BROKEN[case]
+    place, edit, *message = BROKEN[case]
+    name, _, number = place.partition(":")
     stage = name.rsplit("_", 1)[0]
-    lists = _lists_with(tmp_path, name, edit)
+    lists = _lists_with(tmp_path, name, edit, int(number or 1))
     r = run_preflight("--split-rows", "7473", "--stage", stage, "--lists-dir", str(lists))
     assert r.returncode == 1, case + "\n" + r.stdout
     assert "PREFLIGHT FAILED" in r.stdout
+    assert f"!! {name}:{number or 1}: " in r.stdout
+    assert all(text in r.stdout for text in message), r.stdout
 
 
 def _list_runs(name: str) -> list[dict]:
-    """(depth, N, tail, depth set, seed, repeat) of every run of a shipped list, in order."""
+    """(depth, N, tail, depth set, seed, repeat) of every run of a shipped list, in order; a lift arm has no depth."""
     runs = []
     for line in kc.read_list(kc.LISTS_DIR / name):
         words = kc.split_words(line)
         m = kc.TAG_RE.match(kc.tag_of(words))
-        runs.append({"depth": int(m["depth"]), "n": int(m["n"]), "tail": int(m["tail"]), "seed": int(m["seed"]),
+        runs.append({"depth": int(m["depth"]) if m["depth"] else None, "n": int(m["n"]), "tail": int(m["tail"]), "seed": int(m["seed"]),
                      "repeat": bool(m["repeat"]),
                      "set": [int(g) for g in kc.option_values(words, "--gamma-choices")[0].split(",")]})
     return runs
@@ -149,27 +235,59 @@ def test_tailscan_slot_table():
     assert all((r["depth"], r["n"], r["seed"], r["set"]) == (4, 64, 1, [0, 1, 2, 3, 4]) for r in slot_a + slot_b)
 
 
-@pytest.mark.parametrize("prefix, n", [("depthpair_tight_1", 64), ("depthloads_tight_1", 16), ("depthloads_tight_2", 128)])
-def test_tight_pairs_alternate_the_slot(prefix, n):
+def test_tight_pairs_alternate_the_slot():
     """Depth 4 at tail 5 beside depth 8 at tail 9: depth 4 in slot A for seeds 1 and 3, in slot B for seed 2."""
-    slot_a, slot_b = _list_runs(f"{prefix}A.txt"), _list_runs(f"{prefix}B.txt")
+    slot_a, slot_b = _list_runs("depthpair_tight_1A.txt"), _list_runs("depthpair_tight_1B.txt")
     assert [(r["seed"], r["depth"]) for r in slot_a] == [(1, 4), (2, 8), (3, 4)]
     assert [(r["seed"], r["depth"]) for r in slot_b] == [(1, 8), (2, 4), (3, 8)]
     for r in slot_a + slot_b:
-        assert r["n"] == n and not r["repeat"]
+        assert r["n"] == 64 and not r["repeat"]
         assert r["tail"] == r["depth"] + 1 and r["set"] == list(range(r["depth"] + 1))
 
 
-WIDE = "--gamma-choices " + ",".join(map(str, kc.DEPTHS_WIDE)) + " "
+def _tags(name: str) -> list[str]:
+    return [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name)]
+
+
+N128_DEPTH4, N128_DEPTH4_MAX128 = "native_static_depth4_n128_tail5", "native_static_depth4_n128_tail5_max128"
+N128_DEPTH8, N128_LIFT = "native_static_depth8_n128_tail9_max128", "native_lift_n128_tail9_max128_zw50"
+# stage -> the rows of its one job, (slot A, slot B); the two runs of a row stand side by side
+SLOT_TABLES = {
+    "operating_point_n128": [
+        (f"{N128_DEPTH4}_s1", f"{N128_DEPTH4_MAX128}_s1"),
+        (f"{N128_LIFT}_s1", f"{N128_DEPTH8}_s1"),
+        (f"{N128_DEPTH8}_s2", f"{N128_LIFT}_s2"),
+        (f"{N128_DEPTH4_MAX128}_s2", f"{N128_DEPTH4}_s2"),
+        (f"{N128_DEPTH4}_s3", f"{N128_DEPTH4_MAX128}_s3"),
+        (f"{N128_LIFT}_s3", f"{N128_DEPTH8}_s3"),
+    ],
+}
+
+
+@pytest.mark.parametrize("stage", sorted(SLOT_TABLES))
+def test_operating_point_slot_table(stage):
+    rows = SLOT_TABLES[stage]
+    assert _tags(f"{stage}_1A.txt") == [a for a, _ in rows if a] and _tags(f"{stage}_1B.txt") == [b for _, b in rows if b]
+    assert {re.sub(r"_s\d+$", "", tag) for row in rows for tag in row if tag} == set(kc.STAGE_TAGS[stage])
+    slot_a, slot_b = _list_runs(f"{stage}_1A.txt"), _list_runs(f"{stage}_1B.txt")
+    assert all(r["tail"] == max(r["set"]) + 1 for r in slot_a + slot_b)
+    for a, b in zip(slot_a, slot_b):  # the slots stay in step: one depth set, and so one length, in each row
+        assert (a["n"], a["set"], a["seed"]) == (b["n"], b["set"], b["seed"])
+    for seed in (1, 2, 3):  # depth 4 and depth 8 with the limit 128 run in the same slot
+        assert (f"{N128_DEPTH4_MAX128}_s{seed}" in [a for a, _ in rows]) == (f"{N128_DEPTH8}_s{seed}" in [a for a, _ in rows])
+    readme = (KIT / "README.md").read_text(encoding="utf-8")
+    for i, row in enumerate(rows, 1):
+        cells = [f"`{tag}`" if tag else "none" for tag in row]
+        assert f"| {i} | {cells[0]} | {cells[1]} |\n" in readme
 
 
 @pytest.mark.parametrize("name, edit, message", [
     ("depthpair_tight_1A.txt",  # tail 8 is valid at depth 4, but not the shortest one
      lambda s: s.replace("target_native_tail=5", "target_native_tail=8").replace("tail5", "tail8"),
      "stage depthpair_tight runs at max depth 4 + 1"),
-    ("depthloads_tight_2B.txt",
+    ("depthpair_tight_1B.txt",
      lambda s: s.replace("target_native_tail=9", "target_native_tail=16").replace("tail9", "tail16"),
-     "stage depthloads_tight runs at max depth 8 + 1"),
+     "stage depthpair_tight runs at max depth 8 + 1"),
     ("depthpair_tight_1A.txt", lambda s: s.replace("--gamma-choices 0,1,2,3,4 ", WIDE),
      "a native static arm of depth 4 has 0 to 4"),
     ("tailscan_1B.txt", lambda s: s.replace("--gamma-choices 0,1,2,3,4 ", WIDE),
@@ -187,7 +305,61 @@ def test_tail_and_depth_set_rules(tmp_path, name, edit, message):
 
 def test_stage_names_in_the_code_exist():
     stages = {j.stage for j in kc.read_stages()}
-    assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
+    assert set(kc.STAGE_TAGS) <= set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
+
+
+def _yamls(*lines: list[str]) -> list[dict]:
+    """The run YAML of each argument line, built as the launcher builds it."""
+    common = pf.common_string("native").split()
+    with tempfile.TemporaryDirectory(prefix=".s8-test-", dir=REPO / "results") as tmp:
+        builder = pf.YamlBuilder(Path(tmp))
+        return [builder.build(common + words)[0] for words in lines]
+
+
+def _shipped_yamls(stage: str) -> dict[str, dict]:
+    """{tag: run YAML} of every run of a stage with one job."""
+    lines = [kc.split_words(line) for slot in "AB" for line in kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt")]
+    return dict(zip(map(kc.tag_of, lines), _yamls(*lines)))
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_the_two_arms_at_n128_differ_in_the_request_limit_only(seed):
+    runs = _shipped_yamls("operating_point_n128")
+    one, two = runs[f"{N128_DEPTH4}_s{seed}"], runs[f"{N128_DEPTH4_MAX128}_s{seed}"]
+    assert pf.diff_keys(one, two) == ["simulation.output_csv", "verification_batching.max_batch_size"]
+    assert [c["verification_batching"]["max_batch_size"] for c in (one, two)] == [32, 128]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_lift_and_static_depth_8_differ_in_the_depth_choice_only(seed):
+    """controller.V, z_relative and z_load_damping enter only the depth choice, because service_weight_v is set."""
+    runs = _shipped_yamls("operating_point_n128")
+    lift, static = runs[f"{N128_LIFT}_s{seed}"], runs[f"{N128_DEPTH8}_s{seed}"]
+    assert pf.diff_keys(lift, static) == [
+        "controller.V", "controller.capacity_dpp.z_load_damping", "controller.capacity_dpp.z_relative",
+        "controller.fixed_gamma", "controller.policy", "simulation.output_csv"]
+    for cfg in (lift, static):
+        assert cfg["controller"]["capacity_dpp"]["z_weight"] == 50
+        assert cfg["verification_batching"]["service_weight_v"] == 50
+        assert cfg["verification_batching"]["max_batch_size"] == 128
+        assert cfg["controller"]["gamma_choices"] == kc.DEPTHS_TO_8 == list(range(9))
+        assert cfg["models"]["target_native_tail"] == 9
+
+
+# written out, so that a change in a table of the kit and in the lists together still shows
+N128_SETTINGS = {
+    "simulation.num_clients": 128, "simulation.min_interactivity_tps": 5.0, "controller.min_interactivity_tps": 5.0,
+    "simulation.questions_per_client": 58, "simulation.population_n_max": 128, "dataset.split": "train",
+    "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0,
+    "verification_batching.verify_token_budget": 100, "verification_batching.service_weight_v": 50,
+    "verification_batching.theta_f_fixed_ms": 0.03, "controller.capacity_dpp.z_weight": 50,
+}
+
+
+def test_settings_of_every_run_at_n128():
+    for tag, cfg in _shipped_yamls("operating_point_n128").items():
+        flat = pf.flatten(cfg)
+        assert {key: flat.get(key) for key in N128_SETTINGS} == N128_SETTINGS, tag
 
 
 # --- the depth set of a static arm ----------------------------------------------
@@ -211,16 +383,14 @@ def legacy_path(monkeypatch):
 
 
 def _configs_of_two_sets(depth: int) -> tuple[dict, dict]:
-    """Run YAMLs of one shipped line (N = 16, seed 1) with the depth set 0 to g and with 0 to 12."""
-    name = "depthloads_tight_1A.txt" if depth == 4 else "depthloads_tight_1B.txt"
+    """Run YAMLs of one shipped line (N = 64, seed 1) with the depth set 0 to g and with 0 to 12."""
+    name = "depthpair_tight_1A.txt" if depth == 4 else "depthpair_tight_1B.txt"
     words = kc.split_words(kc.read_list(kc.LISTS_DIR / name)[0])
     assert kc.TAG_RE.match(kc.tag_of(words))["depth"] == str(depth)
     wide = list(words)
     wide[wide.index("--gamma-choices") + 1] = ",".join(map(str, kc.DEPTHS_WIDE))
-    common = pf.common_string("native").split()
-    with tempfile.TemporaryDirectory(prefix=".s8-test-", dir=REPO / "results") as tmp:
-        builder = pf.YamlBuilder(Path(tmp))
-        return builder.build(common + words)[0], builder.build(common + wide)[0]
+    own_cfg, wide_cfg = _yamls(words, wide)
+    return own_cfg, wide_cfg
 
 
 class _FakeTarget:
@@ -282,8 +452,9 @@ WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_meas
                       "draft_queue_wait_ms", "verification_batch_measured_service_ms"]
 
 
-def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str) -> pd.DataFrame:
-    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier."""
+def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, tail: int = 16) -> pd.DataFrame:
+    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier.
+    The default tail is one that every depth set may use."""
     import asyncio
 
     async def inline(fn, *args):
@@ -296,7 +467,7 @@ def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str) -> pd.Dat
 
     monkeypatch.setattr(sim, "load_samples", lambda ds: [
         PromptSample(f"gsm8k-train-{i}", "gsm8k", f"p{i}", ds["max_new_tokens"]) for i in range(ds["num_questions"])])
-    cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
+    cfg["models"]["target_native_tail"] = tail
     cfg["experiment"].update(warmup_seconds=2.0, measurement_seconds=20.0)
     path = tmp_path / f"{label}.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -320,6 +491,35 @@ def test_depth_set_changes_nothing_else_for_a_static_arm(legacy_path, _simulator
     # the comparison is not empty: many rounds, batches of several sizes, accepted lengths from 0 to g
     assert len(a) > 500 and a["verification_batch_size"].nunique() > 3
     assert set(a["accepted_length"]) == set(range(depth + 1))
+
+
+@pytest.mark.usefixtures("legacy_path")
+def test_request_limit_of_128_never_starts_a_batch(_simulator, monkeypatch, tmp_path):
+    """A batch starts before the verifier has seen every possible arrival when max_batch_size requests wait. With
+    the limit 32 this happens at N = 128, with the limit 128 it does not, and the token budget binds in both."""
+    from edge_specsim.verification_batcher import VerificationBatcher
+
+    runs = _shipped_yamls("operating_point_n128")
+    original, looks = VerificationBatcher._causally_blocked, []
+
+    def recorded(batcher):
+        if batcher.server_queue:
+            waiting = len(batcher.server_queue.eligible_requests(batcher._window_ms()))
+            looks.append(waiting >= batcher.max_batch_size)
+        return original(batcher)
+
+    monkeypatch.setattr(VerificationBatcher, "_causally_blocked", recorded)
+    reached = {}
+    for arm, tail in ((N128_DEPTH4, 5), (N128_DEPTH4_MAX128, 5), (N128_LIFT, 9)):
+        looks.clear()
+        rounds = _simulate(_simulator, monkeypatch, tmp_path, runs[f"{arm}_s1"], arm, tail=tail)
+        assert len(rounds) > 500 and rounds["client_id"].nunique() == 128
+        assert 95 < rounds["verification_batch_token_cost"].max() <= 100
+        reached[arm] = (sum(looks), len(looks))
+    assert reached[N128_DEPTH4][0] > 50
+    for arm in (N128_DEPTH4_MAX128, N128_LIFT):
+        assert reached[arm][0] == 0 and reached[arm][1] > 50
+    assert set(rounds["selected_gamma"]) <= set(range(9)) and rounds["selected_gamma"].max() > 4  # the lift run
 
 
 def test_short_split_fails():
@@ -475,21 +675,27 @@ def test_submit_new_stages(tmp_path):
     log = tmp_path / "sbatch.log"
     env["AUCSPEC_REPO"] = str(repo)
     expected = {"tailscan": [("1", "05:00:00")], "depthpair_tight": [("1", "08:00:00")],
-                "depthloads_tight": [("1", "04:00:00"), ("2", "09:00:00")]}
+                "operating_point_n128": [("1", "12:00:00")]}
     for stage, jobs in expected.items():
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
         r = _submit(repo, env, stage, "go")
         assert r.returncode == 0, r.stdout + r.stderr
         assert log.read_text(encoding="utf-8").splitlines() == [
-            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --time={time} "
+            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --dependency=singleton --time={time} "
             f"--job-name=s8_{stage}_{job} --output=results/s8/{stage}/jobs/{stage}_{job}_%j.out "
             f"scripts/s8/seq_slots_s8.sh native results/s8/{stage} "
             f"scripts/s8/lists/{stage}_{job}A.txt scripts/s8/lists/{stage}_{job}B.txt" for job, time in jobs]
         log.unlink()
-    for stage in ("depthpair", "depthgrid"):  # replaced by the tight stages
+    for stage in ("depthpair", "depthgrid", "depthloads_tight"):  # not on this branch
         r = _submit(repo, env, stage, "go")
         assert r.returncode == 2 and f"unknown stage {stage}" in r.stderr and not log.exists()
+
+
+def test_every_job_has_its_own_name():
+    """submit_s8.sh lets a job wait for earlier jobs of its name, so two different jobs may not share a name."""
+    names = [f"s8_{job.stage}_{job.job}" for job in kc.read_stages()]
+    assert len(set(names)) == len(names)
 
 
 def test_submit_needs_its_own_worktree(tmp_path):
@@ -567,7 +773,8 @@ def _rounds(tag_depth: int = 4) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | None = None) -> tuple[Path, Path, Path]:
+def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | None = None,
+                cfgs: dict[str, dict] | None = None) -> tuple[Path, Path, Path]:
     lists = tmp_path / "lists"
     lists.mkdir()
     (lists / "x_1A.txt").write_text("".join(f"--tag {t}\n" for t in tags), encoding="utf-8")
@@ -578,7 +785,7 @@ def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | 
     (outdir / "logs/run_meta_7_A.txt").write_text(
         "commit=abc\njob=7\nslot=A\nstatus_rc=0\nstatus_short_begin\nstatus_short_end\n", encoding="utf-8")
     for i, tag in enumerate(tags):
-        _write_raw(outdir / "runs" / tag, tag, df)
+        _write_raw(outdir / "runs" / tag, tag, df, (cfgs or {}).get(tag))
         (outdir / "runs" / tag / "smoke_summary.json").write_text('[{"exit": 0}]', encoding="utf-8")
         (outdir / "runs" / f"{tag}.log").write_text("SMOKE goodput\n", encoding="utf-8")
         (outdir / "runs" / f"{tag}.meta").write_text(
@@ -587,25 +794,28 @@ def _fake_stage(tmp_path: Path, stage: str, tags: list[str], df: pd.DataFrame | 
     return stages, lists, outdir
 
 
-def _write_raw(run_dir: Path, tag: str, df: pd.DataFrame | None = None) -> None:
-    """The files a v2_smoke run leaves in its out-dir: rounds CSV, run YAML, summary."""
+def _write_raw(run_dir: Path, tag: str, df: pd.DataFrame | None = None, cfg: dict | None = None) -> None:
+    """The files a v2_smoke run leaves in its out-dir: rounds CSV, run YAML (cfg, or a small one), summary."""
     m = kc.TAG_RE.match(tag)
     raw = run_dir / "raw"
     raw.mkdir(parents=True)
-    cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N,
-                          "require_full_catalog": True},
-           "dataset": {"name": "gsm8k", "split": "train"},
-           "models": {"target_verify_mode": "v1_native",
-                      "target_native_tail": int(m["tail"]) if m and m["tail"] else 8},
-           "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"]) if m else 4}}
+    if cfg is None:
+        cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N,
+                              "require_full_catalog": True},
+               "dataset": {"name": "gsm8k", "split": "train"},
+               "models": {"target_verify_mode": "v1_native",
+                          "target_native_tail": int(m["tail"]) if m and m["tail"] else 8},
+               "verification_batching": {"max_batch_size": 32},
+               "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"]) if m else 4,
+                              "gamma_choices": [0, 1, 2, 3, 4], "capacity_dpp": {"z_weight": 50}}}
     (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     (df if df is not None else _rounds()).to_csv(raw / "label.csv", index=False)
     (raw / "label_artifacts").mkdir()
     (raw / "label_artifacts/summary.json").write_text('{"goodput": 1}', encoding="utf-8")
 
 
-def _package(tmp_path, stage, tags, df=None, population=None):
-    stages, lists, outdir = _fake_stage(tmp_path, stage, tags, df)
+def _package(tmp_path, stage, tags, df=None, population=None, cfgs=None):
+    stages, lists, outdir = _fake_stage(tmp_path, stage, tags, df, cfgs)
     dest = tmp_path / "packages"
     status = pr.package_stage(stage, outdir, dest, population, stages_file=stages, lists_dir=lists,
                               catalog_fn=lambda ds, count: PROMPTS[:count])
@@ -658,6 +868,58 @@ def test_sanity_is_layout_only(tmp_path):
     assert sanity["tail"] == "8" and sanity["split"] == "train" and sanity["tree_clean"] == "yes"
     assert sanity["commit"] == "abc" and sanity["population_fingerprint"] == "fp1"
     assert sanity["problems"] == "none"
+    assert {key: sanity[key] for key in SETTINGS} == {
+        "policy": "fixed_gamma", "depth_set": "0,1,2,3,4", "max_requests": "32", "z_weight": "50"}
+
+
+SETTINGS = ("policy", "depth_set", "max_requests", "z_weight")
+# arm -> policy, depth_set, max_requests, z_weight, static_depth and tail of its sanity.txt
+ARM_SETTINGS = {
+    N128_DEPTH4: ("fixed_gamma", "0,1,2,3,4", "32", "50", "4", "5"),
+    N128_DEPTH4_MAX128: ("fixed_gamma", "0,1,2,3,4", "128", "50", "4", "5"),
+    N128_DEPTH8: ("fixed_gamma", "0,1,2,3,4,5,6,7,8", "128", "50", "8", "9"),
+    N128_LIFT: ("capacity_dpp", "0,1,2,3,4,5,6,7,8", "128", "50", "n/a", "9"),
+}
+
+
+@pytest.mark.parametrize("stage", sorted(SLOT_TABLES))
+def test_sanity_gives_the_settings_of_the_run_yaml(tmp_path, stage):
+    runs = _shipped_yamls(stage)
+    _, dest = _package(tmp_path, stage, list(runs), cfgs=runs)
+    members = _members(dest / f"s8_{stage}_all.tar.gz")
+    for tag in runs:
+        sanity = _sanity(members, tag, stage)
+        assert tuple(sanity[key] for key in (*SETTINGS, "static_depth", "tail")) == ARM_SETTINGS[re.sub(r"_s\d$", "", tag)]
+        reduced = pd.read_csv(gzip.open(io.BytesIO(members[f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz"])))
+        assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
+
+
+def test_sanity_reads_the_run_yaml_and_not_the_tag(tmp_path):
+    tag = f"{N128_LIFT}_s1"
+    cfg = _shipped_yamls("operating_point_n128")[tag]
+    cfg["verification_batching"]["max_batch_size"] = 32
+    cfg["controller"]["capacity_dpp"]["z_weight"] = 500
+    _, dest = _package(tmp_path, "operating_point_n128", [tag], cfgs={tag: cfg})
+    sanity = _sanity(_members(dest / "s8_operating_point_n128_all.tar.gz"), tag, "operating_point_n128")
+    assert (sanity["max_requests"], sanity["z_weight"]) == ("32", "500")
+
+
+def test_package_keeps_every_column_by_name():
+    assert pr.TOKEN_COLUMNS == ["committed_token_ids", "proposed_token_ids"]
+    assert {"client_id", "sample_id", "round_id", "verification_batch_id", "verification_batch_size",
+            "verification_batch_token_cost", "verification_batch_service_ms", "selected_gamma", "gamma",
+            "accepted_length", "useful_tokens", "generated_for_sample", "max_new_tokens", "reached_eos",
+            "server_arrival_ms", "batch_start_ms", "client_receive_ms", "experiment_warmup_end_ms",
+            "experiment_measurement_end_ms", "in_measurement_window"} <= set(pr.REDUCED_COLUMNS)
+
+
+def test_sanity_says_when_the_run_yaml_lacks_a_setting(tmp_path):
+    tag = "native_static_depth4_n64_tail8_s1"
+    cfg = {"simulation": {"num_clients": N, "seed": 1, "questions_per_client": QPC, "population_n_max": N},
+           "dataset": {"split": "train"}, "controller": {}}
+    _, dest = _package(tmp_path, "tailcheck", [tag], cfgs={tag: cfg})
+    sanity = _sanity(_members(dest / "s8_tailcheck_all.tar.gz"), tag, "tailcheck")
+    assert [sanity[key] for key in SETTINGS] == ["not set"] * 4
 
 
 def test_sanity_counts_a_wrong_depth(tmp_path):
@@ -833,6 +1095,33 @@ def test_tree_clean_ignores_only_the_kit_output(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert kc.git_tree_clean(plain) == "unknown"            # not a repository: never reported clean
+
+
+def test_tree_stays_clean_while_a_stage_is_checked(tmp_path):
+    """A job may start while submit_s8.sh checks the next stage in the same worktree: at every line that the check
+    builds, the tree must read clean, in the shell and in Python."""
+    repo, _ = _submit_repo(tmp_path)
+    (repo / "results/old.txt").write_text("tracked result\n", encoding="utf-8")
+    shutil.copy2(REPO / ".gitignore", repo)
+    _git_repo(repo)
+    script = '''
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "scripts/s8")
+import preflight as pf, s8_common as kc
+build, seen = pf.YamlBuilder.build, []
+def watched(self, words):
+    out = build(self, words)
+    seen.append((kc.git_tree_clean(kc.REPO_ROOT), len(list(self.scratch.rglob("*.json"))) > 0))
+    return out
+pf.YamlBuilder.build = watched
+assert pf.main(["--split-rows", "7473", "--stage", "operating_point_n128"]) == 0
+print(len(seen), set(seen))
+'''
+    r = subprocess.run([sys.executable, "-c", script], cwd=str(repo), capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == "24 {(True, True)}"   # two builds for each of the 12 lines
+    assert not list((repo / "results").rglob(".s8-preflight-*"))
 
 
 @pytest.mark.parametrize("stray", [False, True])

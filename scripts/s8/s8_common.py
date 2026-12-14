@@ -39,10 +39,26 @@ MAX_NEW_TOKENS = 96
 WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 120.0}
 SMOKE_WINDOW = {"warmup_seconds": 15.0, "measurement_seconds": 60.0}
 DEPTHS_DEFAULT = list(range(5))
+DEPTHS_TO_8 = list(range(9))
 DEPTHS_WIDE = list(range(13))
 TAILS = (5, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
-TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
+TIGHT_STAGES = ("depthpair_tight", "operating_point_n128")
+# Depth set of the lift arms of a stage; in every other stage they have DEPTHS_DEFAULT or DEPTHS_WIDE.
+LIFT_DEPTHS = {"operating_point_n128": DEPTHS_TO_8}
+
+# Words that a tag may hold between the tail and the seed, each with the exact setting it stands for.
+# preflight.py accepts such a setting only when the tag has its word, and only with this value.
+VARIANTS = {
+    "max128": {"verification_batching.max_batch_size": 128},
+    "zw50": {"controller.capacity_dpp.z_weight": 50},
+}
+# Stages with a fixed set of runs: the tags, without their seed, that their lists may hold. The tags
+# of every other stage hold no word of VARIANTS.
+STAGE_TAGS = {
+    "operating_point_n128": ("native_static_depth4_n128_tail5", "native_static_depth4_n128_tail5_max128",
+                             "native_static_depth8_n128_tail9_max128", "native_lift_n128_tail9_max128_zw50"),
+}
 
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
@@ -50,7 +66,8 @@ AGREEMENT_MAX_TOKENS = 192
 
 TAG_RE = re.compile(
     r"^(?P<mode>native|fanout)_(?:static_depth(?P<depth>\d+)|(?P<lift>lift))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + "|".join(VARIANTS) + r"))*)"
+    r"_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
 AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
 
@@ -123,6 +140,17 @@ def tag_of(words: list[str]) -> str:
     if len(tags) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]+", tags[0]):
         raise ValueError("every list line needs exactly one --tag made of letters, digits, _ . -")
     return tags[0]
+
+
+def tag_without_seed(m: re.Match) -> str:
+    """The tag of a TAG_RE match without its _s<seed>; a _repeat at the end stays."""
+    return m.string[:m.start("seed") - len("_s")] + m.string[m.end("seed"):]
+
+
+def variant_settings(m: re.Match) -> dict[str, tuple[str, object]]:
+    """{dotted key: (word, value)} of the settings that the words of a tag stand for."""
+    return {key: (word, value) for word in m["words"].split("_") if word
+            for key, value in VARIANTS[word].items()}
 
 
 def strip_out_dir(common: str) -> str:

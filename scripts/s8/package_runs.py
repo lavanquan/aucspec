@@ -6,9 +6,10 @@ results/s8/<stage>/runs/:
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES) and gzipped; sanity.txt
   records the layout of the run (LAYOUT ONLY: exit code, commit, clean tree,
-  job, slot, companion runs, tail, split, prompt catalog hash, population
-  fingerprint, client parameters, run-out counts, static depth check). It holds
-  no rate, goodput, batch size, wait, accepted length or question count.
+  job, slot, companion runs, tail, split, policy, depth set, request limit,
+  z_weight, prompt catalog hash, population fingerprint, client parameters,
+  run-out counts, static depth check). It holds no rate, goodput, batch size,
+  wait, accepted length or question count.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
 
 The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
@@ -58,7 +59,7 @@ REDUCED_COLUMNS = [
     "experiment_warmup_end_ms", "experiment_measurement_end_ms", "in_measurement_window",
 ]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
-TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight"}
+TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "operating_point_n128"}
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
 UNREAD_FILES = ("summary.json", "run_config.json")
@@ -203,6 +204,8 @@ def companions(outdir: Path, meta: dict[str, str]) -> list[str]:
 
 def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.DataFrame | None) -> dict:
     sim, ds, models, ctl = cfg["simulation"], cfg["dataset"], cfg.get("models", {}), cfg["controller"]
+    batching, dpp = cfg.get("verification_batching") or {}, ctl.get("capacity_dpp") or {}
+    choices = ctl.get("gamma_choices")
     n, qpc, n_max = int(sim["num_clients"]), int(sim["questions_per_client"]), int(sim["population_n_max"])
     out: dict[str, object] = {
         "verify_mode": models.get("target_verify_mode"),
@@ -213,6 +216,10 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         "questions_per_client": qpc,
         "population_n_max": n_max,
         "seed": sim.get("seed"),
+        "policy": ctl.get("policy", "not set"),
+        "depth_set": "not set" if choices is None else ",".join(map(str, choices)),
+        "max_requests": batching.get("max_batch_size", "not set"),  # at most this many requests in a batch
+        "z_weight": dpp.get("z_weight", "not set"),
     }
     try:
         catalog = catalog_fn(ds, n_max * qpc)

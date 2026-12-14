@@ -9,5 +9,4 @@ loadsweep         1    native     10:00:00  go    loadsweep_1A.txt        loadsw
 fanout_batchlog   1    fanout     08:00:00  go    fanout_batchlog_1A.txt  fanout_batchlog_1B.txt
 tailscan          1    native     05:00:00  go    tailscan_1A.txt         tailscan_1B.txt
 depthpair_tight   1    native     08:00:00  go    depthpair_tight_1A.txt  depthpair_tight_1B.txt
-depthloads_tight  1    native     04:00:00  go    depthloads_tight_1A.txt  depthloads_tight_1B.txt
-depthloads_tight  2    native     09:00:00  go    depthloads_tight_2A.txt  depthloads_tight_2B.txt
+operating_point_n128  1  native  12:00:00  go  operating_point_n128_1A.txt  operating_point_n128_1B.txt
