@@ -243,7 +243,11 @@ class Preflight:
                 if path.name not in listed:
                     self.problems.add(path.name, "list file not used by any stage")
         commons = {}
-        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=kc.REPO_ROOT / "results") as tmp:
+        # inside RESULTS_DIR, which the clean-tree check leaves out: a job that starts while another stage is
+        # being checked must not find these files
+        scratch = kc.REPO_ROOT / kc.RESULTS_DIR
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=scratch) as tmp:
             builder = YamlBuilder(Path(tmp))
             for stage in dict.fromkeys(j.stage for j in jobs):
                 tags: set[str] = set()
@@ -295,12 +299,10 @@ class Preflight:
             self.models.setdefault(str(cfg["models"][key]), where)
 
     def check_words(self, where: str, stage: str, words: list[str], tag: str) -> None:
-        if stage not in kc.PAIR2_TAGS:
+        if stage not in kc.STAGE_TAGS:
             if words:
                 self.problems.add(where, f"tag {tag}: the word {words[0]} is not allowed in stage {stage}")
-        elif "pair2" not in words:
-            self.problems.add(where, f"tag {tag}: stage {stage} needs the word pair2")
-        elif tag not in kc.PAIR2_TAGS[stage]:
+        elif tag not in kc.STAGE_TAGS[stage]:
             self.problems.add(where, f"tag {tag} is not a run of stage {stage}")
 
     # --- launcher environment ---------------------------------------------

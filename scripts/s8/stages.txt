@@ -13,3 +13,4 @@ depthloads_tight  1    native     04:00:00  go    depthloads_tight_1A.txt  depth
 depthloads_tight  2    native     09:00:00  go    depthloads_tight_2A.txt  depthloads_tight_2B.txt
 pair2_agreement   1    agreement  01:00:00  go    pair2_agreement_1A.txt  -
 pair2_batchtime   1    native     06:00:00  go    pair2_batchtime_1A.txt  pair2_batchtime_1B.txt
+slower_devices    1    native     10:00:00  go    slower_devices_1A.txt   slower_devices_1B.txt

@@ -51,7 +51,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 def test_preflight_passes_on_every_shipped_list():
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (60 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (78 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -64,7 +64,8 @@ def test_shipped_lists_follow_the_stage_table():
                     kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name))
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
-        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12, "pair2_agreement": 1, "pair2_batchtime": 8}
+        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12, "pair2_agreement": 1, "pair2_batchtime": 8,
+        "slower_devices": 18}
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -191,7 +192,7 @@ def test_tail_and_depth_set_rules(tmp_path, name, edit, message):
 def test_stage_names_in_the_code_exist():
     stages = {j.stage for j in kc.read_stages()}
     assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
-    assert set(kc.PAIR2_TAGS) == {s for s in stages if s.startswith("pair2")}
+    assert set(kc.STAGE_TAGS) == {s for s in stages if s.startswith("pair2")} | {"slower_devices"}
 
 
 # --- stages of the second model pair ---------------------------------------------
@@ -210,7 +211,7 @@ def test_pair2_slot_table():
     for stage, names in (("pair2_agreement", ["pair2_agreement_1A.txt"]),
                          ("pair2_batchtime", ["pair2_batchtime_1A.txt", "pair2_batchtime_1B.txt"])):
         tags = [kc.tag_of(kc.split_words(line)) for name in names for line in kc.read_list(kc.LISTS_DIR / name)]
-        assert sorted(tags) == sorted(kc.PAIR2_TAGS[stage])
+        assert sorted(tags) == sorted(kc.STAGE_TAGS[stage])
 
 
 @pytest.mark.parametrize("name, edit, message", [
@@ -218,7 +219,7 @@ def test_pair2_slot_table():
      "verification_batching.max_batch_size = 32, the tag stands for 20"),
     ("depthpair_tight_1A.txt", lambda s: s.replace("max_batch_size=32", "max_batch_size=20"),
      "verification_batching.max_batch_size = 20, 9 December: 32"),
-    ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_s1"), "stage pair2_batchtime needs the word pair2"),
+    ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_s1"), "native_static_depth4_n8_tail5_s1 is not a run of stage pair2_batchtime"),
     ("pair2_batchtime_1A.txt", lambda s: s.replace("token_budget=100", "token_budget=180"),
      "verification_batching.verify_token_budget = 180, the tag stands for 100"),
     ("pair2_batchtime_1A.txt",  # the depth 8 line in the place of the first one
@@ -247,7 +248,7 @@ def test_pair2_slot_table():
     ("agreement_1A.txt", lambda s: s.replace("configs/capacity_frontier_v2_screen.yaml", "scripts/s8/configs/pair2.yaml"),
      "tag agreement_train uses configs/capacity_frontier_v2_screen.yaml"),
     ("pair2_agreement_1A.txt", lambda s: s.replace("agreement_train_pair2", "agreement_train"),
-     "stage pair2_agreement needs the word pair2"),
+     "agreement_train is not a run of stage pair2_agreement"),
     ("agreement_1A.txt", lambda s: s.replace("agreement_train", "agreement_train_pair2"),
      "the word pair2 is not allowed in stage agreement"),
     ("pair2_agreement_1A.txt", lambda s: s.replace("train", "test").replace("7424", "1280"),
@@ -265,7 +266,7 @@ def test_pair2_settings_are_exact(tmp_path, name, edit, message):
 def test_pair2_config_changes_the_two_models_only():
     old, new = (yaml.safe_load((REPO / kc.AGREEMENT_CONFIGS[w]).read_text(encoding="utf-8")) for w in (None, "pair2"))
     assert pf.diff_keys(new, old) == ["models.draft", "models.target"]
-    assert pf.flatten(new)[RANGE] == list(pr.STANDARD_DEVICES)
+    assert pf.flatten(new)[RANGE] == [20.0, 60.0]
 
 
 @pytest.mark.parametrize("name, row", [(f"pair2_batchtime_1{slot}.txt", row) for slot in "AB" for row in range(4)])
@@ -301,7 +302,7 @@ PAIR2_BY_LOAD = {8: (12.0, 116, 64), 48: (10.0, 116, 64), 96: (7.0, 58, 128)}   
 PAIR2_BY_DEPTH = {4: (5, 100, [0, 1, 2, 3, 4]), 8: (9, 180, [0, 1, 2, 3, 4, 5, 6, 7, 8])}   # depth: tail, token budget, depth set
 
 
-def _pair2_yaml(words: list[str]) -> dict:
+def _native_yaml(words: list[str]) -> dict:
     with tempfile.TemporaryDirectory(prefix=".s8-test-", dir=REPO / "results") as tmp:
         return pf.YamlBuilder(Path(tmp)).build(pf.common_string("native").split() + words)[0]
 
@@ -318,7 +319,7 @@ def test_settings_of_every_pair2_run():
                     "simulation.questions_per_client": questions, "simulation.population_n_max": largest,
                     "controller.fixed_gamma": int(m["depth"]), "controller.gamma_choices": depths,
                     "models.target_native_tail": tail, "verification_batching.verify_token_budget": budget}
-            flat = pf.flatten(_pair2_yaml(words))
+            flat = pf.flatten(_native_yaml(words))
             assert {key: flat.get(key) for key in want} == want, kc.tag_of(words)
 
 
@@ -342,14 +343,18 @@ def _model_files(folder: Path, shards: int) -> None:
         json.dumps({"weight_map": {f"layer{i}": n for i, n in enumerate(names)}}), encoding="utf-8")
 
 
-def _model_cache(root: Path) -> tuple[Path, Path]:
-    """Made-up Hugging Face cache with both models of pair2; returns it and the snapshot of the target."""
-    for model, shards in ((kc.VARIANTS["pair2"](4)["models.target"], 4), (kc.VARIANTS["pair2"](4)["models.draft"], 1)):
+FIRST_PAIR = ("Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct")
+SECOND_PAIR = ("meta-llama/Llama-3.1-8B-Instruct", "meta-llama/Llama-3.2-1B-Instruct")
+
+
+def _model_cache(root: Path, pair: tuple[str, str] = SECOND_PAIR) -> tuple[Path, Path]:
+    """Made-up Hugging Face cache with both models of a pair; returns it and the snapshot of the target."""
+    for model, shards in zip(pair, (4, 1)):
         repo = root / ("models--" + model.replace("/", "--"))
         _model_files(repo / "snapshots" / "abc", shards)
         (repo / "refs").mkdir()
         (repo / "refs/main").write_text("abc", encoding="utf-8")
-    return root, root / "models--meta-llama--Llama-3.1-8B-Instruct/snapshots/abc"
+    return root, root / ("models--" + pair[0].replace("/", "--")) / "snapshots/abc"
 
 
 def _weights_problems(cache: Path, monkeypatch, stage: str = "pair2_agreement") -> list[str]:
@@ -362,10 +367,16 @@ def _weights_problems(cache: Path, monkeypatch, stage: str = "pair2_agreement") 
     return list(check.problems)
 
 
-@pytest.mark.parametrize("stage", sorted(kc.PAIR2_TAGS))
-def test_weights_found(tmp_path, monkeypatch, stage):
-    cache, _ = _model_cache(tmp_path / "models")
+@pytest.mark.parametrize("stage, pair, other", [("pair2_agreement", SECOND_PAIR, FIRST_PAIR),
+                                                ("pair2_batchtime", SECOND_PAIR, FIRST_PAIR),
+                                                ("slower_devices", FIRST_PAIR, SECOND_PAIR)])
+def test_weights_found(tmp_path, monkeypatch, stage, pair, other):
+    """A stage needs the two models of its own pair and no other model."""
+    cache, _ = _model_cache(tmp_path / "models", pair)
     assert _weights_problems(cache, monkeypatch, stage) == []
+    cache, _ = _model_cache(tmp_path / "models of the other pair", other)
+    problems = _weights_problems(cache, monkeypatch, stage)
+    assert len(problems) == 2 and all(f"weights of {name} not found" in p for name, p in zip(pair, problems)), problems
 
 
 @pytest.mark.parametrize("missing", ["model-00003-of-00004.safetensors", "tokenizer.json", "config.json"])
@@ -400,6 +411,137 @@ def test_weights_in_a_folder(tmp_path):
     assert "model.safetensors missing" in pf.weights_problem(str(tmp_path / "one-file"), None)
     (tmp_path / "Llama-3.1-8B-Instruct/model.safetensors.index.json").write_text("[]", encoding="utf-8")
     assert "cannot be read" in pf.weights_problem(str(tmp_path / "Llama-3.1-8B-Instruct"), None)
+
+
+# --- stage slower_devices: the first model pair ------------------------------------
+
+def _stage_lines(stage: str) -> dict[str, list[str]]:
+    """Words of every line of a stage with one job, by tag."""
+    return {kc.tag_of(w): w for slot in "AB" for w in map(kc.split_words, kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt"))}
+
+
+# written out, like PAIR2_SAME
+SLOWER_SAME = {**PAIR2_SAME, "models.target": "Qwen/Qwen2.5-7B-Instruct", "models.draft": "Qwen/Qwen2.5-1.5B-Instruct",
+               "verification_batching.max_batch_size": 128, "verification_batching.verify_token_budget": 100}
+SLOWER_BY_LOAD = {16: (12.0, 116, 64), 128: (5.0, 58, 128)}   # N: x, questions per client, largest N
+SLOWER_BY_DEPTH = {4: (5, [0, 1, 2, 3, 4]), 8: (9, [0, 1, 2, 3, 4, 5, 6, 7, 8])}   # depth: tail, depth set
+DEVICES = {"max128": [20.0, 60.0], "max128_slow2": [10.0, 30.0]}   # words of the tag: range of the drafting speed
+
+
+def test_slower_devices_slot_table():
+    """Rows of the job in order: (N, depth, words, seed) in slot A and in slot B. The two depths of a seed share a row."""
+    rows = []
+    for slot in "AB":
+        runs = [kc.TAG_RE.match(kc.tag_of(kc.split_words(s))) for s in kc.read_list(kc.LISTS_DIR / f"slower_devices_1{slot}.txt")]
+        assert not any(m["repeat"] for m in runs)
+        rows.append([(int(m["n"]), int(m["depth"]), m["words"], int(m["seed"])) for m in runs])
+    standard, slow = "_max128", "_max128_slow2"
+    assert rows[0] == [(16, 8, slow, 1), (16, 8, standard, 1), (16, 4, standard, 2), (16, 4, slow, 2), (16, 8, slow, 3),
+                       (16, 8, standard, 3), (128, 4, slow, 1), (128, 8, slow, 2), (128, 4, slow, 3)]
+    assert rows[1] == [(n, 12 - depth, words, seed) for n, depth, words, seed in rows[0]]
+    assert set(_stage_lines("slower_devices")) == kc.STAGE_TAGS["slower_devices"]
+
+
+def test_settings_of_every_slower_devices_run():
+    lines = _stage_lines("slower_devices")
+    for tag, words in lines.items():
+        m = kc.TAG_RE.match(tag)
+        x, questions, largest = SLOWER_BY_LOAD[int(m["n"])]
+        tail, depths = SLOWER_BY_DEPTH[int(m["depth"])]
+        want = {**SLOWER_SAME, "simulation.num_clients": int(m["n"]), "simulation.seed": int(m["seed"]),
+                "simulation.min_interactivity_tps": x, "controller.min_interactivity_tps": x,
+                "simulation.questions_per_client": questions, "simulation.population_n_max": largest,
+                "controller.fixed_gamma": int(m["depth"]), "controller.gamma_choices": depths,
+                "models.target_native_tail": tail, RANGE: DEVICES[m["words"].strip("_")]}
+        flat = pf.flatten(_native_yaml(words))
+        assert {key: flat.get(key) for key in want} == want, tag
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda s: s.replace("max_batch_size=128", "max_batch_size=32"), "max_batch_size = 32, the tag stands for 128"),
+    (lambda s: s.replace("token_budget=100", "token_budget=180"), "verify_token_budget = 180, 9 December: 100"),
+    (lambda s: s.replace("[10.0,30.0]", "[13.333333333333334,40.0]"), f"{RANGE} = [13.333333333333334, 40.0], the tag stands for [10.0, 30.0]"),
+    (lambda s: s.replace("[10.0,30.0]", "[10.0,60.0]"), f"{RANGE} = [10.0, 60.0], the tag stands for [10.0, 30.0]"),
+    (lambda s: s.replace(f" --set {RANGE}=[10.0,30.0]", ""), f"{RANGE} = [20.0, 60.0], the tag stands for [10.0, 30.0]"),
+    (lambda s: s.replace("_max128_slow2_", "_max128_"), f"{RANGE} = [10.0, 30.0], 9 December: [20.0, 60.0]"),
+    (lambda s: s.replace("_max128_slow2_", "_slow2_"), "is not a run of stage slower_devices"),
+    (lambda s: s.replace("_max128_slow2_", "_max128_slow1.5_"), "is not a run of stage slower_devices"),
+    (lambda s: s.replace("_max128_slow2_", "_pair2_"), "is not a run of stage slower_devices"),
+    (lambda s: s.replace("_max128_slow2_", "_"), "is not a run of stage slower_devices"),
+    (lambda s: PAIR2_CONFIG + s, "models.target = 'meta-llama/Llama-3.1-8B-Instruct', 9 December: 'Qwen/Qwen2.5-7B-Instruct'"),
+    (lambda s: s + " --set models.draft=meta-llama/Llama-3.2-1B-Instruct",
+     "models.draft = 'meta-llama/Llama-3.2-1B-Instruct', 9 December: 'Qwen/Qwen2.5-1.5B-Instruct'"),
+    (lambda s: re.sub(r"native_tail=\d+", "native_tail=16", s).replace("_tail5_", "_tail16_").replace("_tail9_", "_tail16_"),
+     "stage slower_devices runs at max depth"),
+    (lambda s: re.sub(r"--cells \S+:", "--cells 11.0:", s), "x = 11.0 at N ="),
+    (lambda s: re.sub(r"questions_per_client=\d+", "questions_per_client=20", s), "questions_per_client = 20 at N ="),
+    (lambda s: s + " --set clients.rtt_ms_range=[1.0,2.0]", "clients.rtt_ms_range = [1.0, 2.0], 9 December:"),
+])
+def test_slower_devices_settings_are_exact(tmp_path, edit, message):
+    name = "slower_devices_1A.txt"
+    line = next(s for s in kc.read_list(kc.LISTS_DIR / name) if "_slow2_" in s)
+    assert edit(line) != line
+    lists = _lists_with(tmp_path, name, lambda _: edit(line))
+    r = run_preflight("--split-rows", "7473", "--stage", "slower_devices", "--lists-dir", str(lists))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("name, edit, message", [
+    ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_pair2_slow2_s1") + f" --set {RANGE}=[10.0,30.0]",
+     "is not a run of stage pair2_batchtime"),
+    ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_max128_s1"), "is not a run of stage pair2_batchtime"),
+    ("depthpair_tight_1A.txt", lambda s: s.replace("tail5_s1", "tail5_max128_s1").replace("max_batch_size=32", "max_batch_size=128"),
+     "the word max128 is not allowed in stage depthpair_tight"),
+    ("depthpair_tight_1A.txt", lambda s: s.replace("tail5_s1", "tail5_slow2_s1") + f" --set {RANGE}=[10.0,30.0]",
+     "the word slow2 is not allowed in stage depthpair_tight"),
+    ("pair2_agreement_1A.txt", lambda s: s.replace("train_pair2", "train_slow2"), "tag agreement_train_slow2 does not match --split train"),
+])
+def test_words_stay_in_their_stage(tmp_path, name, edit, message):
+    lists = _lists_with(tmp_path, name, edit)
+    r = run_preflight("--split-rows", "7473", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
+
+
+def test_one_model_pair_per_stage():
+    """The word pair2, its config file and its models are in every line of the stages pair2_* and in no other line."""
+    for job in kc.read_stages():
+        for name in filter(None, (job.list_a, job.list_b)):
+            for line in kc.read_list(kc.LISTS_DIR / name):
+                tag, second = kc.tag_of(kc.split_words(line)), job.stage.startswith("pair2_")
+                assert ("pair2" in tag.split("_")) == second and (PAIR2_CONFIG.strip() in line) == second, tag
+                assert "models.target=" not in line and "models.draft=" not in line, tag
+                if job.mode != "agreement" and job.stage in kc.STAGE_TAGS:
+                    models = _native_yaml(kc.split_words(line))["models"]
+                    assert (models["target"], models["draft"]) == (SECOND_PAIR if second else FIRST_PAIR), tag
+
+
+def test_values_of_the_words():
+    """Written out: the settings that a word of a tag stands for, at depth 4 and depth 8."""
+    for depth, budget in ((4, 100), (8, 180)):
+        assert {word: settings(depth) for word, settings in kc.VARIANTS.items()} == {
+            "pair2": {"models.target": SECOND_PAIR[0], "models.draft": SECOND_PAIR[1],
+                      "verification_batching.max_batch_size": 20, "verification_batching.verify_token_budget": budget},
+            "max128": {"verification_batching.max_batch_size": 128},
+            "slow1.5": {RANGE: [13.333333333333334, 40.0]},
+            "slow2": {RANGE: [10.0, 30.0]}}
+
+
+@pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])
+def test_slower_devices_with_the_second_pair(tmp_path, monkeypatch, capsys, word, speeds, factor):
+    """The words for slower devices also work beside pair2, in a stage whose table allows the tag."""
+    line = kc.read_list(kc.LISTS_DIR / "pair2_batchtime_1A.txt")[3]
+    tag = kc.tag_of(kc.split_words(line)).replace("_pair2_", f"_pair2_{word}_")
+    (tmp_path / "x_1A.txt").write_text(line.replace("_pair2_", f"_pair2_{word}_") + f" --set {RANGE}={speeds}\n", encoding="utf-8")
+    (tmp_path / "stages.txt").write_text("made_up 1 native 01:00:00 go x_1A.txt -\n", encoding="utf-8")
+    args = ["--split-rows", "7473", "--lists-dir", str(tmp_path), "--stages-file", str(tmp_path / "stages.txt"), "--stage", "made_up"]
+    assert pf.main(args) == 1 and f"the word pair2 is not allowed in stage made_up" in capsys.readouterr().out
+    monkeypatch.setitem(kc.STAGE_TAGS, "made_up", {tag})
+    assert pf.main(args) == 0, capsys.readouterr().out
+    cfg = _native_yaml(kc.split_words(kc.read_list(tmp_path / "x_1A.txt")[0]))
+    sanity = pr.v2_sanity(_rounds(8), cfg, tag, lambda ds, count: PROMPTS, None)
+    assert sanity["device_factor"] == factor and sanity["target_model"] == SECOND_PAIR[0] and sanity["static_depth"] == 8
+    (tmp_path / "x_1A.txt").write_text(line.replace("_pair2_", f"_pair2_{word}_") + f" --set {RANGE}=[5.0,15.0]\n", encoding="utf-8")
+    assert pf.main(args) == 1 and f"{RANGE} = [5.0, 15.0], the tag stands for" in capsys.readouterr().out
 
 
 # --- the depth set of a static arm ----------------------------------------------
@@ -532,6 +674,32 @@ def test_depth_set_changes_nothing_else_for_a_static_arm(legacy_path, _simulator
     # the comparison is not empty: many rounds, batches of several sizes, accepted lengths from 0 to g
     assert len(a) > 500 and a["verification_batch_size"].nunique() > 3
     assert set(a["accepted_length"]) == set(range(depth + 1))
+
+
+@pytest.mark.usefixtures("legacy_path")
+def test_slower_devices_change_the_drafting_time_only(legacy_path, _simulator, monkeypatch, tmp_path):
+    """The clients that the real simulator draws for two lines of the stage: same links, same fixed times, same
+    questions, half the drafting speed. The packaging finds them equal to the population file once it divides by 2."""
+    lines = _stage_lines("slower_devices")
+    runs = {}
+    for word in ("max128", "max128_slow2"):
+        cfg = _native_yaml(lines[f"native_static_depth4_n16_tail5_{word}_s1"])
+        factor = pr.device_settings(cfg)[1]
+        runs[word] = _simulate(_simulator, monkeypatch, tmp_path, cfg, word), factor
+    (standard, one), (slower, two) = runs["max128"], runs["max128_slow2"]
+    assert (one, two) == (1.0, 2.0)
+    per = [df.groupby("client_id").first() for df in (standard, slower)]
+    assert len(per[0]) == 16 and per[0]["draft_tokens_per_second"].between(20.0, 60.0).all()
+    assert list(per[0]["draft_tokens_per_second"] / 2) == list(per[1]["draft_tokens_per_second"])
+    for column in ("rtt_ms", "draft_fixed_latency_ms", "population_fingerprint", "sample_id"):
+        assert list(per[0][column]) == list(per[1][column]), column
+    speed = per[0]["draft_tokens_per_second"]
+    pop = pd.DataFrame({"client_id": per[0].index, "rtt": per[0]["rtt_ms"].round(3), "dfix": per[0]["draft_fixed_latency_ms"].round(3),
+                        "tau_d": (1000.0 / speed).round(3)})
+    for df, right, wrong in ((standard, one, two), (slower, two, one)):
+        assert pr.population_check(df, pop, right) == {
+            "clients_checked": 16, "clients_param_mismatch": 0, "clients_not_in_population_file": 0}
+        assert pr.population_check(df, pop, wrong)["clients_param_mismatch"] == 16
 
 
 def test_short_split_fails():
@@ -702,7 +870,9 @@ def test_submit_new_stages(tmp_path):
     for stage, mode, time, lists in (
             ("pair2_agreement", "agreement", "01:00:00", "scripts/s8/lists/pair2_agreement_1A.txt"),
             ("pair2_batchtime", "native", "06:00:00",
-             "scripts/s8/lists/pair2_batchtime_1A.txt scripts/s8/lists/pair2_batchtime_1B.txt")):
+             "scripts/s8/lists/pair2_batchtime_1A.txt scripts/s8/lists/pair2_batchtime_1B.txt"),
+            ("slower_devices", "native", "10:00:00",
+             "scripts/s8/lists/slower_devices_1A.txt scripts/s8/lists/slower_devices_1B.txt")):
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
         r = _submit(repo, env, stage, "go")
@@ -752,13 +922,34 @@ def test_readme_rerun_command_leaves_the_repeat_run(tmp_path):
     assert sorted(p.name for p in aside.iterdir()) == [tag, f"{tag}.log", f"{tag}.meta"]
 
 
-def test_readme_commands_of_the_pair2_stages():
-    """The submit lines hold the word go, and the folder that is exported is the one of the new worktree."""
+def test_readme_commands():
+    """The submit lines hold the word go, the package lines the population file, and the folder that is exported is the
+    one of the new worktree."""
     lines = [line.split("#")[0].strip() for line in (KIT / "README.md").read_text(encoding="utf-8").splitlines()]
-    assert [line for line in lines if line.startswith("bash scripts/s8/submit_s8.sh pair2")] == [
-        "bash scripts/s8/submit_s8.sh pair2_agreement go", "bash scripts/s8/submit_s8.sh pair2_batchtime go"]
+    assert [line for line in lines if line.startswith("bash scripts/s8/submit_s8.sh")] == [
+        "bash scripts/s8/submit_s8.sh pair2_agreement go", "bash scripts/s8/submit_s8.sh pair2_batchtime go",
+        "bash scripts/s8/submit_s8.sh slower_devices go"]
+    package = "bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py"
+    assert [line for line in lines if line.startswith(package)] == [
+        f"{package} pair2_agreement", f"{package} pair2_batchtime --population <population file>",
+        f"{package} slower_devices --population <population file>",
+        f"{package} <stage> --population <population file> --dest results/s8/packages_repeat"]
     folder = next(line.split()[3] for line in lines if line.startswith("git worktree add "))
     assert [line for line in lines if line.startswith("export AUCSPEC_REPO=")] == [f"export AUCSPEC_REPO={folder}"]
+
+
+def test_readme_tables_are_the_lists():
+    """The tables of runs and the counts of the check in the README are those of the lists."""
+    text = (KIT / "README.md").read_text(encoding="utf-8")
+    shown = re.findall(r"^\| (\d+) \| `(\S+)` \| `(\S+)` \|$", text, re.M)
+    rows = [row for stage in ("pair2_batchtime", "slower_devices")
+            for row in zip(*([kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt")]
+                             for slot in "AB"))]
+    assert [(a, b) for _, a, b in shown] == rows
+    assert [int(i) for i, _, _ in shown] == [*range(1, 5), *range(1, 10)]
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["1", "8", "18"]
+    assert re.findall(r"submit_s8.sh (\S+) go +# 1 job, (\d+) runs?,", text) == [
+        ("pair2_agreement", "1"), ("pair2_batchtime", "8"), ("slower_devices", "18")]
 
 
 def test_submit_refuses_a_go_stage_without_go(tmp_path):
@@ -987,11 +1178,47 @@ def test_pair2_package_records_the_settings(tmp_path):
     assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
 
 
+@pytest.mark.parametrize("n, words, speeds, factor, other_factor, tau_d", [
+    (16, "max128", "20.0,60.0", "1", "2", 25.0), (16, "max128_slow2", "10.0,30.0", "2", "1", 12.5),
+    (128, "max128_slow2", "10.0,30.0", "2", "1", 12.5)])
+def test_slower_devices_package_records_the_settings(tmp_path, n, words, speeds, factor, other_factor, tau_d):
+    """As for pair2. The rounds have clients of 40 tokens/s, so the file of the standard devices has 25 ms per token for a
+    run with factor 1, and 12.5 ms for a run with factor 2."""
+    tag = f"native_static_depth8_n{n}_tail9_{words}_s2"
+    x, questions, largest = SLOWER_BY_LOAD[n]
+    cfg = _native_yaml(_stage_lines("slower_devices")[tag])
+    stages, lists, outdir = _fake_stage(tmp_path, "slower_devices", [tag], _rounds(8))
+    raw, pop = outdir / "runs" / tag / "raw/label.yaml", tmp_path / "population.csv"
+    raw.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    pd.DataFrame({"client_id": [0, 1], "rtt": [20.0, 21.0], "dfix": [10.0, 10.0], "tau_d": [tau_d, tau_d]}).to_csv(pop, index=False)
+
+    def package(name: str) -> dict[str, bytes]:
+        assert pr.package_stage("slower_devices", outdir, tmp_path / name, pop, stages_file=stages, lists_dir=lists,
+                                catalog_fn=lambda ds, count: PROMPTS) == 0
+        return _members(tmp_path / name / "s8_slower_devices_all.tar.gz")
+
+    members = package("packages")
+    sanity = _sanity(members, tag, "slower_devices")
+    want = {"target_model": "Qwen/Qwen2.5-7B-Instruct", "draft_model": "Qwen/Qwen2.5-1.5B-Instruct", "max_requests": "128",
+            "verify_token_budget": "100", "target_x": str(x), "num_clients": str(n), "questions_per_client": str(questions),
+            "population_n_max": str(largest), "seed": "2", "split": "train", "verify_mode": "v1_native", "device_range": speeds,
+            "device_factor": factor, "tail": "9", "static_depth": "8", "clients_checked": "2", "clients_param_mismatch": "0",
+            "clients_not_in_population_file": "0"}
+    assert {k: sanity[k] for k in want} == want
+    assert not any(word in key for key in sanity for word in OUTCOME_WORDS)
+    reduced = pd.read_csv(gzip.open(io.BytesIO(members[f"s8_slower_devices_all/{tag}/rounds_reduced.csv.gz"])))
+    assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
+    cfg["clients"]["draft_tokens_per_second_range"] = [20.0 / float(other_factor), 60.0 / float(other_factor)]
+    raw.write_text(yaml.safe_dump(cfg), encoding="utf-8")   # the devices of the YAML and not those of the tag
+    sanity = _sanity(package("packages of another range"), tag, "slower_devices")
+    assert sanity["device_factor"] == other_factor and sanity["clients_param_mismatch"] == "2"
+
+
 def test_pair2_sanity_reads_the_run_yaml_and_not_the_tag(tmp_path):
     """Every setting in sanity.txt is the one in the YAML of the run, also when the tag stands for another value."""
     tag = "native_static_depth8_n96_tail9_pair2_s1"
     words = next(w for w in map(kc.split_words, kc.read_list(kc.LISTS_DIR / "pair2_batchtime_1A.txt")) if kc.tag_of(w) == tag)
-    cfg = _pair2_yaml(words)
+    cfg = _native_yaml(words)
     cfg["models"].update(target="other/target", draft="other/draft", target_native_tail=16, target_verify_mode="other")
     cfg["verification_batching"].update(max_batch_size=32, verify_token_budget=77)
     cfg["simulation"].update(num_clients=48, seed=3, min_interactivity_tps=6.5, questions_per_client=3, population_n_max=2)
@@ -1168,6 +1395,33 @@ def test_tree_clean_ignores_only_the_kit_output(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert kc.git_tree_clean(plain) == "unknown"            # not a repository: never reported clean
+
+
+def test_tree_stays_clean_while_a_stage_is_checked(tmp_path):
+    """A job may start while submit_s8.sh checks the next stage in the same worktree: at every line that the check
+    builds, the tree must read clean, in the shell and in Python."""
+    repo, _ = _submit_repo(tmp_path)
+    (repo / "results/old.txt").write_text("tracked result\n", encoding="utf-8")
+    shutil.copy2(REPO / ".gitignore", repo)
+    _git_repo(repo)
+    script = '''
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "scripts/s8")
+import preflight as pf, s8_common as kc
+build, seen = pf.YamlBuilder.build, []
+def watched(self, words):
+    out = build(self, words)
+    seen.append((kc.git_tree_clean(kc.REPO_ROOT), len(list(self.scratch.rglob("*.json"))) > 0))
+    return out
+pf.YamlBuilder.build = watched
+assert pf.main(["--split-rows", "7473", "--stage", "pair2_batchtime"]) == 0
+print(len(seen), set(seen))
+'''
+    r = subprocess.run([sys.executable, "-c", script], cwd=str(repo), capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == "16 {(True, True)}"   # two builds for each of the 8 lines
+    assert not list((repo / "results").rglob(".s8-preflight-*"))
 
 
 @pytest.mark.parametrize("stray", [False, True])

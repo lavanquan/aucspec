@@ -60,10 +60,10 @@ REDUCED_COLUMNS = [
     "experiment_warmup_end_ms", "experiment_measurement_end_ms", "in_measurement_window",
 ]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
-TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime"}
+TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
+                "slower_devices"}
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
-STANDARD_DEVICES = (20.0, 60.0)  # tokens/s: the range of the population file, and the simulator's default
 UNREAD_FILES = ("summary.json", "run_config.json")
 
 
@@ -129,11 +129,11 @@ def device_settings(cfg: dict) -> tuple[tuple[float, float], float | None]:
     """(range of the drafting speed, factor by which every device is slower than the standard one).
     The speeds are drawn uniformly from the range, so a range with both ends divided by one factor
     slows every client by exactly that factor. None if the two ends give different factors."""
-    low, high = map(float, cfg.get("clients", {}).get("draft_tokens_per_second_range", STANDARD_DEVICES))
+    low, high = map(float, cfg.get("clients", {}).get("draft_tokens_per_second_range", kc.STANDARD_DEVICES))
     if low <= 0.0 or high <= 0.0:
         return (low, high), None
-    factor = STANDARD_DEVICES[0] / low
-    same = math.isclose(factor, STANDARD_DEVICES[1] / high, rel_tol=1e-9)
+    factor = kc.STANDARD_DEVICES[0] / low
+    same = math.isclose(factor, kc.STANDARD_DEVICES[1] / high, rel_tol=1e-9)
     return (low, high), round(factor, 9) if same else None
 
 

@@ -42,11 +42,21 @@ DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
 TAILS = (5, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
-TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime")
+TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slower_devices")
 
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
 AGREEMENT_MAX_TOKENS = 192
+
+# Emulated devices: the drafting speed of a client is drawn uniformly from this range, in tokens/s. It is the range of
+# 9 December and of the population file, and the simulator's default.
+STANDARD_DEVICES = (20.0, 60.0)
+
+
+def slower_devices(factor: float) -> dict[str, object]:
+    """Both ends of the range divided by the factor: every client then drafts slower by exactly this factor."""
+    return {"clients.draft_tokens_per_second_range": [speed / factor for speed in STANDARD_DEVICES]}
+
 
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
@@ -56,12 +66,19 @@ VARIANTS = {
         "models.draft": "meta-llama/Llama-3.2-1B-Instruct",
         "verification_batching.max_batch_size": 20,
         "verification_batching.verify_token_budget": 20 * (depth + 1)},
+    "max128": lambda depth: {"verification_batching.max_batch_size": 128},
+    "slow1.5": lambda depth: slower_devices(1.5),
+    "slow2": lambda depth: slower_devices(2),
 }
-# The only tags that a stage of the second model pair may hold. The word pair2 is refused in every other stage.
-PAIR2_TAGS = {
+# The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
+# and with it the second model pair, is in every tag of the stages pair2_* and in no other.
+STAGE_TAGS = {
     "pair2_agreement": {"agreement_train_pair2"},
     "pair2_batchtime": {f"native_static_{arm}_pair2_s{seed}" for seed in (1, 2) for arm in (
         "depth4_n8_tail5", "depth4_n48_tail5", "depth4_n96_tail5", "depth8_n96_tail9")},
+    "slower_devices": {f"native_static_{arm}_s{seed}" for seed in (1, 2, 3) for arm in (
+        "depth4_n16_tail5_max128", "depth8_n16_tail9_max128", "depth4_n16_tail5_max128_slow2",
+        "depth8_n16_tail9_max128_slow2", "depth4_n128_tail5_max128_slow2", "depth8_n128_tail9_max128_slow2")},
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
@@ -72,7 +89,8 @@ TAG_RE = re.compile(
     r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + _WORDS + r"))*)"
     r"_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
-AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)(?:_(?P<word>" + _WORDS + r"))?$")
+AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)(?:_(?P<word>"
+                              + "|".join(re.escape(w) for w in AGREEMENT_CONFIGS if w) + r"))?$")
 
 
 @dataclass(frozen=True)
