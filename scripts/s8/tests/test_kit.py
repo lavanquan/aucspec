@@ -197,6 +197,9 @@ def test_stage_names_in_the_code_exist():
 
 # --- stages of the second model pair ---------------------------------------------
 
+# written out, not taken from s8_common: the models are folders on the cluster
+LLAMA_8B = "/software/projects/pawsey1257/quanla/specplan-models/huggingface/Meta-Llama-3.1-8B-Instruct"
+LLAMA_1B = "/software/projects/pawsey1257/quanla/specplan-models/huggingface/Llama-3.2-1B-Instruct"
 PAIR2_CONFIG = "--config scripts/s8/configs/pair2.yaml "
 RANGE = "clients.draft_tokens_per_second_range"
 
@@ -226,13 +229,13 @@ def test_pair2_slot_table():
      lambda s: kc.read_list(kc.LISTS_DIR / "pair2_batchtime_1A.txt")[3].replace("token_budget=180", "token_budget=100"),
      "verification_batching.verify_token_budget = 100, the tag stands for 180"),
     ("pair2_batchtime_1A.txt", lambda s: s.replace(PAIR2_CONFIG, ""),
-     "models.target = 'Qwen/Qwen2.5-7B-Instruct', the tag stands for 'meta-llama/Llama-3.1-8B-Instruct'"),
+     f"models.target = 'Qwen/Qwen2.5-7B-Instruct', the tag stands for '{LLAMA_8B}'"),
     ("pair2_batchtime_1A.txt", lambda s: s + " --set models.draft=Qwen/Qwen2.5-1.5B-Instruct",
-     "models.draft = 'Qwen/Qwen2.5-1.5B-Instruct', the tag stands for 'meta-llama/Llama-3.2-1B-Instruct'"),
+     f"models.draft = 'Qwen/Qwen2.5-1.5B-Instruct', the tag stands for '{LLAMA_1B}'"),
     ("depthpair_tight_1A.txt", lambda s: s.replace("tail5_s1", "tail5_pair2_s1"),
      "the word pair2 is not allowed in stage depthpair_tight"),
     ("depthpair_tight_1A.txt", lambda s: PAIR2_CONFIG + s,
-     "models.target = 'meta-llama/Llama-3.1-8B-Instruct', 9 December: 'Qwen/Qwen2.5-7B-Instruct'"),
+     f"models.target = '{LLAMA_8B}', 9 December: 'Qwen/Qwen2.5-7B-Instruct'"),
     ("pair2_batchtime_1A.txt", lambda s: s + f" --set {RANGE}=[10.0,30.0]", f"{RANGE} = [10.0, 30.0], 9 December: [20.0, 60.0]"),
     ("pair2_batchtime_1A.txt", lambda s: s.replace("native_tail=5", "native_tail=8").replace("tail5", "tail8"),
      "stage pair2_batchtime runs at max depth 4 + 1"),
@@ -289,7 +292,7 @@ def test_pair2_line_differs_in_declared_keys_only(name, row):
 
 # written out, so that a change in a table of the kit and in the lists together still shows
 PAIR2_SAME = {
-    "models.target": "meta-llama/Llama-3.1-8B-Instruct", "models.draft": "meta-llama/Llama-3.2-1B-Instruct",
+    "models.target": LLAMA_8B, "models.draft": LLAMA_1B,
     "models.target_verify_mode": "v1_native", "dataset.name": "gsm8k", "dataset.split": "train", "dataset.max_new_tokens": 96,
     "controller.policy": "fixed_gamma", "simulation.require_full_catalog": True,
     "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0,
@@ -344,25 +347,36 @@ def _model_files(folder: Path, shards: int) -> None:
 
 
 FIRST_PAIR = ("Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct")
-SECOND_PAIR = ("meta-llama/Llama-3.1-8B-Instruct", "meta-llama/Llama-3.2-1B-Instruct")
+SECOND_PAIR = (LLAMA_8B, LLAMA_1B)
 
 
-def _model_cache(root: Path, pair: tuple[str, str] = SECOND_PAIR) -> tuple[Path, Path]:
-    """Made-up Hugging Face cache with both models of a pair; returns it and the snapshot of the target."""
+def _model_files_of(root: Path, pair: tuple[str, str]) -> Path:
+    """Made-up files of both models of a pair; returns the folder that holds the files of the target. A name that is a path
+    is a plain folder, here below root; another name is a repository in the Hugging Face cache root/models."""
+    (root / "models").mkdir(parents=True, exist_ok=True)
+    folders = []
     for model, shards in zip(pair, (4, 1)):
-        repo = root / ("models--" + model.replace("/", "--"))
-        _model_files(repo / "snapshots" / "abc", shards)
-        (repo / "refs").mkdir()
-        (repo / "refs/main").write_text("abc", encoding="utf-8")
-    return root, root / ("models--" + pair[0].replace("/", "--")) / "snapshots/abc"
+        folder = Path(f"{root}{model}")
+        if not model.startswith("/"):
+            repo = root / "models" / ("models--" + model.replace("/", "--"))
+            (repo / "refs").mkdir(parents=True)
+            (repo / "refs/main").write_text("abc", encoding="utf-8")
+            folder = repo / "snapshots/abc"
+        _model_files(folder, shards)
+        folders.append(folder)
+    return folders[0]
 
 
-def _weights_problems(cache: Path, monkeypatch, stage: str = "pair2_agreement") -> list[str]:
-    """Problems of one stage as on the cluster, with the row count of the split given in place of the dataset cache."""
-    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+def _weights_problems(root: Path, monkeypatch, stage: str = "pair2_agreement") -> list[str]:
+    """Problems of one stage as on the cluster, with the row count of the split given in place of the dataset cache and
+    with the paths of the model folders below root."""
+    monkeypatch.setenv("HF_HUB_CACHE", str(root / "models"))
     check = pf.Preflight(kc.STAGES_FILE, kc.LISTS_DIR, None, kc.REFERENCE_FILE)
     check._rows_cache["train"] = 7473
-    check.run([stage])
+    with monkeypatch.context() as patch:
+        patch.setattr(pf, "weights_problem", lambda model, cache, real=pf.weights_problem: real(
+            f"{root}{model}" if model.startswith("/") else model, cache))
+        check.run([stage])
     assert check.checked > 0
     return list(check.problems)
 
@@ -372,45 +386,50 @@ def _weights_problems(cache: Path, monkeypatch, stage: str = "pair2_agreement") 
                                                 ("slower_devices", FIRST_PAIR, SECOND_PAIR)])
 def test_weights_found(tmp_path, monkeypatch, stage, pair, other):
     """A stage needs the two models of its own pair and no other model."""
-    cache, _ = _model_cache(tmp_path / "models", pair)
-    assert _weights_problems(cache, monkeypatch, stage) == []
-    cache, _ = _model_cache(tmp_path / "models of the other pair", other)
-    problems = _weights_problems(cache, monkeypatch, stage)
-    assert len(problems) == 2 and all(f"weights of {name} not found" in p for name, p in zip(pair, problems)), problems
+    _model_files_of(tmp_path / "own", pair)
+    assert _weights_problems(tmp_path / "own", monkeypatch, stage) == []
+    _model_files_of(tmp_path / "other", other)
+    problems = _weights_problems(tmp_path / "other", monkeypatch, stage)
+    texts = [f"weights of {tmp_path / 'other'}{name}: there is no such folder" if name.startswith("/")
+             else f"weights of {name} not found, searched {tmp_path / 'other/models'}" for name in pair]
+    assert len(problems) == 2 and all(text in p for text, p in zip(texts, problems)), problems
 
 
+@pytest.mark.parametrize("stage, pair", [("pair2_batchtime", SECOND_PAIR), ("slower_devices", FIRST_PAIR)])
 @pytest.mark.parametrize("missing", ["model-00003-of-00004.safetensors", "tokenizer.json", "config.json"])
-def test_weights_with_a_missing_file(tmp_path, monkeypatch, missing):
-    cache, snapshot = _model_cache(tmp_path / "models")
-    (snapshot / missing).unlink()
+def test_weights_with_a_missing_file(tmp_path, monkeypatch, missing, stage, pair):
+    folder = _model_files_of(tmp_path, pair)
+    (folder / missing).unlink()
     for link_to_nowhere in (False, True):  # a snapshot holds links to the blobs; a blob may be gone
         if link_to_nowhere:
-            (snapshot / missing).symlink_to(tmp_path / "gone")
-        problems = _weights_problems(cache, monkeypatch)
+            (folder / missing).symlink_to(tmp_path / "gone")
+        problems = _weights_problems(tmp_path, monkeypatch, stage)
         assert len(problems) == 1
-        assert f"meta-llama/Llama-3.1-8B-Instruct: {missing} missing in {snapshot}" in problems[0]
+        assert f"{pair[0]}: {missing} missing in {folder}" in problems[0]
 
 
-def test_weights_not_in_the_cache(tmp_path, monkeypatch):
-    (tmp_path / "models").mkdir()
-    problems = _weights_problems(tmp_path / "models", monkeypatch)
-    assert len(problems) == 2
-    for problem, name in zip(problems, ("meta-llama/Llama-3.1-8B-Instruct", "meta-llama/Llama-3.2-1B-Instruct")):
-        assert f"weights of {name} not found, searched {tmp_path / 'models'}" in problem
-    assert "HF_HUB_CACHE is not set" in pf.weights_problem("meta-llama/Llama-3.2-1B-Instruct", None)
+def test_a_missing_model_folder_is_named_by_its_path(tmp_path):
+    """A path is never looked up in the cache, so the message does not send the reader there."""
+    path = str(tmp_path / "Meta-Llama-3.1-8B-Instruct")
+    for cache in (None, str(tmp_path)):
+        assert pf.weights_problem(path, cache) == f"{path}: there is no such folder"
+    Path(path).write_text("a file", encoding="utf-8")
+    assert pf.weights_problem(path, None) == f"{path}: there is no such folder"
+    assert "HF_HUB_CACHE is not set" in pf.weights_problem(FIRST_PAIR[1], None)
 
 
 def test_weights_in_a_folder(tmp_path):
-    _model_files(tmp_path / "Llama-3.1-8B-Instruct", 4)
-    assert pf.weights_problem(str(tmp_path / "Llama-3.1-8B-Instruct"), None) is None
-    (tmp_path / "Llama-3.1-8B-Instruct/model-00001-of-00004.safetensors").unlink()
-    assert "model-00001-of-00004.safetensors missing" in pf.weights_problem(str(tmp_path / "Llama-3.1-8B-Instruct"), None)
-    _model_files(tmp_path / "one-file", 1)
-    assert pf.weights_problem(str(tmp_path / "one-file"), None) is None
-    (tmp_path / "one-file/model.safetensors").write_text("", encoding="utf-8")  # an empty file is no weights file
-    assert "model.safetensors missing" in pf.weights_problem(str(tmp_path / "one-file"), None)
-    (tmp_path / "Llama-3.1-8B-Instruct/model.safetensors.index.json").write_text("[]", encoding="utf-8")
-    assert "cannot be read" in pf.weights_problem(str(tmp_path / "Llama-3.1-8B-Instruct"), None)
+    target, one = tmp_path / "Meta-Llama-3.1-8B-Instruct", tmp_path / "one-file"
+    _model_files(target, 4)
+    assert pf.weights_problem(str(target), None) is None
+    (target / "model-00001-of-00004.safetensors").unlink()
+    assert "model-00001-of-00004.safetensors missing" in pf.weights_problem(str(target), None)
+    _model_files(one, 1)
+    assert pf.weights_problem(str(one), None) is None
+    (one / "model.safetensors").write_text("", encoding="utf-8")  # an empty file is no weights file
+    assert "model.safetensors missing" in pf.weights_problem(str(one), None)
+    (target / "model.safetensors.index.json").write_text("[]", encoding="utf-8")
+    assert "cannot be read" in pf.weights_problem(str(target), None)
 
 
 # --- stage slower_devices: the first model pair ------------------------------------
@@ -468,9 +487,9 @@ def test_settings_of_every_slower_devices_run():
     (lambda s: s.replace("_max128_slow2_", "_max128_slow1.5_"), "is not a run of stage slower_devices"),
     (lambda s: s.replace("_max128_slow2_", "_pair2_"), "is not a run of stage slower_devices"),
     (lambda s: s.replace("_max128_slow2_", "_"), "is not a run of stage slower_devices"),
-    (lambda s: PAIR2_CONFIG + s, "models.target = 'meta-llama/Llama-3.1-8B-Instruct', 9 December: 'Qwen/Qwen2.5-7B-Instruct'"),
-    (lambda s: s + " --set models.draft=meta-llama/Llama-3.2-1B-Instruct",
-     "models.draft = 'meta-llama/Llama-3.2-1B-Instruct', 9 December: 'Qwen/Qwen2.5-1.5B-Instruct'"),
+    (lambda s: PAIR2_CONFIG + s, f"models.target = '{LLAMA_8B}', 9 December: 'Qwen/Qwen2.5-7B-Instruct'"),
+    (lambda s: s + f" --set models.draft={LLAMA_1B}",
+     f"models.draft = '{LLAMA_1B}', 9 December: 'Qwen/Qwen2.5-1.5B-Instruct'"),
     (lambda s: re.sub(r"native_tail=\d+", "native_tail=16", s).replace("_tail5_", "_tail16_").replace("_tail9_", "_tail16_"),
      "stage slower_devices runs at max depth"),
     (lambda s: re.sub(r"--cells \S+:", "--cells 11.0:", s), "x = 11.0 at N ="),
@@ -1170,7 +1189,7 @@ def test_pair2_package_records_the_settings(tmp_path):
     sanity = _sanity(members, tag, "pair2_batchtime")
     assert {k: sanity[k] for k in ("target_model", "draft_model", "max_requests", "verify_token_budget", "target_x",
                                    "device_range", "device_factor", "tail", "static_depth", "clients_param_mismatch")} == {
-        "target_model": "meta-llama/Llama-3.1-8B-Instruct", "draft_model": "meta-llama/Llama-3.2-1B-Instruct",
+        "target_model": LLAMA_8B, "draft_model": LLAMA_1B,
         "max_requests": "20", "verify_token_budget": "180", "target_x": "7.0", "device_range": "20.0,60.0",
         "device_factor": "1", "tail": "9", "static_depth": "8", "clients_param_mismatch": "0"}
     assert not any(word in key for key in sanity for word in OUTCOME_WORDS)

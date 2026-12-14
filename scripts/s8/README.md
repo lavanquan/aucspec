@@ -2,8 +2,9 @@
 
 **Run only these three stages from this branch:**
 
-* `pair2_agreement` and `pair2_batchtime`: a second pair of models, `meta-llama/Llama-3.1-8B-Instruct` (target) with
-  `meta-llama/Llama-3.2-1B-Instruct` (draft).
+* `pair2_agreement` and `pair2_batchtime`: a second pair of models, Llama-3.1-8B-Instruct (target) with
+  Llama-3.2-1B-Instruct (draft), read from the folders `Meta-Llama-3.1-8B-Instruct` and `Llama-3.2-1B-Instruct` in
+  `/software/projects/pawsey1257/quanla/specplan-models/huggingface/`.
 * `slower_devices`: the first pair, `Qwen/Qwen2.5-7B-Instruct` with `Qwen/Qwen2.5-1.5B-Instruct`, with the standard
   emulated devices and with devices that draft at half their speed.
 
@@ -87,7 +88,7 @@ plus one, GSM8K train split, 30 s warmup and 120 s window. The depth set of dept
 
 The word `pair2` in a tag stands for exact settings (`VARIANTS` in `s8_common.py`): the two models, the 20 requests and
 the token budget. The check refuses any other value, and refuses the word in any other stage. The configuration is
-`scripts/s8/configs/pair2.yaml`, the one of the earlier stages with the two models changed.
+`scripts/s8/configs/pair2.yaml`, the one of the earlier stages with the two models changed to the paths of their folders.
 
 `slower_devices`: native verifier, static depth, a token budget of 100 and at most 128 requests per batch, GSM8K train
 split, the same window, depth sets and tails as above, seeds 1 to 3. The configuration and the models are those of the

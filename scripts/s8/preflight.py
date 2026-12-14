@@ -13,8 +13,8 @@ For every line of every list in scripts/s8/stages.txt:
 * agreement runs: arguments and config file checked against the layout.
 * the prompt catalog of every run must fit in its split (row count from the
   Hugging Face cache, or --split-rows).
-* the weights of both models must be in the cache that the jobs use
-  (HF_HUB_CACHE), or in a folder if the model name is a path. Not checked with
+* the weights of both models must be in their folder if the model name is a
+  path, else in the cache that the jobs use (HF_HUB_CACHE). Not checked with
   --split-rows.
 
 Prints PREFLIGHT OK and exits 0, or lists every problem and exits 1.
@@ -172,9 +172,11 @@ def split_rows_from_cache(split: str, dataset_cfg: dict) -> int:
 
 def weights_problem(model: str, cache: str | None) -> str | None:
     """None if a model can be loaded offline, else what is missing and which folder was searched.
-    model: a folder, or a repository name looked up in the Hugging Face cache as an offline run does."""
+    model: the path of a folder, or a repository name looked up in the Hugging Face cache as an offline run does."""
     folder = kc.REPO_ROOT / model  # an absolute model path stays as it is
     if not folder.is_dir():
+        if Path(model).is_absolute():
+            return f"{model}: there is no such folder"
         if not cache:
             return f"{model} is not a folder and HF_HUB_CACHE is not set"
         repo = Path(cache) / ("models--" + model.replace("/", "--"))

@@ -58,12 +58,16 @@ def slower_devices(factor: float) -> dict[str, object]:
     return {"clients.draft_tokens_per_second_range": [speed / factor for speed in STANDARD_DEVICES]}
 
 
+# The second model pair, Llama-3.1-8B-Instruct with Llama-3.2-1B-Instruct: plain Hugging Face folders on the cluster,
+# which are not in HF_HUB_CACHE. The same two paths are in configs/pair2.yaml.
+PAIR2_FOLDER = "/software/projects/pawsey1257/quanla/specplan-models/huggingface"
+
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
 VARIANTS = {
     "pair2": lambda depth: {
-        "models.target": "meta-llama/Llama-3.1-8B-Instruct",
-        "models.draft": "meta-llama/Llama-3.2-1B-Instruct",
+        "models.target": f"{PAIR2_FOLDER}/Meta-Llama-3.1-8B-Instruct",
+        "models.draft": f"{PAIR2_FOLDER}/Llama-3.2-1B-Instruct",
         "verification_batching.max_batch_size": 20,
         "verification_batching.verify_token_budget": 20 * (depth + 1)},
     "max128": lambda depth: {"verification_batching.max_batch_size": 128},

@@ -1,5 +1,5 @@
 # Copy of configs/capacity_frontier_v2_screen.yaml with another target and draft model (models.target,
-# models.draft) and nothing else changed. The text below is that of the source file.
+# models.draft) and nothing else changed. Both are folders on the cluster. The text below is that of the source file.
 #
 # V2 screening grid (2026-10-31): capacity_frontier_budget100.yaml with a
 # 120 s window and at most 5 seeds, to pick which policies get the 240 s
@@ -13,8 +13,8 @@ decoding:
   temperature: 0.0
 
 models:
-  target: meta-llama/Llama-3.1-8B-Instruct
-  draft: meta-llama/Llama-3.2-1B-Instruct
+  target: /software/projects/pawsey1257/quanla/specplan-models/huggingface/Meta-Llama-3.1-8B-Instruct
+  draft: /software/projects/pawsey1257/quanla/specplan-models/huggingface/Llama-3.2-1B-Instruct
   draft_devices: [cuda:1, cuda:2, cuda:3, cuda:4, cuda:5, cuda:6, cuda:7]
   target_gpu_memory_utilization: 0.70
   target_max_model_len: 4096
