@@ -41,6 +41,17 @@ JOBS = {
 }
 
 
+def runs_of_slot(mode: str, n: int, budget: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """The runs of one slot at one load. Loads with two arms also get the second target rates of their arms: each such run is
+    in the other slot than the same arm and seed at its first target rate."""
+    second = kc.WISP_SECOND_X.get((mode, n), {}) if budget == kc.PAPER_BUDGET and order in TWO_ARMS else {}
+    runs = []
+    for arm, seed in order:
+        other = NO_STOP if arm == STOP else STOP
+        runs += [(arm, seed)] + ([(other + " x", seed)] if other in second else [])
+    return runs
+
+
 def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budget: int, seed: int) -> str:
     """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
     arm, _, second = arm.partition(" ")
@@ -68,7 +79,7 @@ def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
     """File name -> content of every list."""
     reference = kc.read_reference(reference_file)
     return {f"{stage}_{job}{slot}.txt": "".join(list_line(reference, mode, arm, n, budget, seed) + "\n"
-                                               for n, budget in loads for arm, seed in order)
+                                               for n, budget in loads for arm, seed in runs_of_slot(mode, n, budget, order))
             for (stage, job), (mode, loads, slots) in JOBS.items() for slot, order in zip("AB", slots)}
 
 

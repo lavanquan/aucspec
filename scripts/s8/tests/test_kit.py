@@ -52,7 +52,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 def test_preflight_passes_on_every_shipped_list():
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (198 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (213 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -66,10 +66,10 @@ def test_shipped_lists_follow_the_stage_table():
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
         "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12,
-        "wisp_fanout_high_load": 42, "wisp_native_n128": 21, "wisp_fanout_grid": 60, "wisp_native_rest": 12,
+        "wisp_fanout_high_load": 42, "wisp_native_n128": 21, "wisp_fanout_grid": 75, "wisp_native_rest": 12,
         "wisp_native_budget": 12}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 51
-    assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 147
+    assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 162
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -211,7 +211,8 @@ def test_stage_names_in_the_code_exist():
 ])
 def test_paper_stage_slots(prefix, mode, cells, all_arms):
     """Every arm and seed of a load once, side by side, with the sides changing from seed to seed."""
-    order = {"A": ["wisp_stop 1", "wisp_nostop 2", "wisp_stop 3"], "B": ["wisp_nostop 1", "wisp_stop 2", "wisp_nostop 3"]}
+    order = {"A": ["wisp_stop 1", "wisp_nostop x 1", "wisp_nostop 2", "wisp_stop x 2", "wisp_stop 3", "wisp_nostop x 3"],
+             "B": ["wisp_nostop 1", "wisp_stop x 1", "wisp_stop 2", "wisp_nostop x 2", "wisp_nostop 3", "wisp_stop x 3"]}
     if all_arms:    # x: the second target rate of a wisp arm
         one, two = ["wisp_stop", "fcfs_depth4", "static_depth4", "wisp_stop x"], ["lift", "wisp_nostop", "wisp_nostop x"]
         order = {slot: [f"{arm} {seed}" for seed, arms in enumerate(halves, 1) for arm in arms]
@@ -224,7 +225,8 @@ def test_paper_stage_slots(prefix, mode, cells, all_arms):
 
     for slot, runs in order.items():
         tags = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / f"{prefix}{slot}.txt")]
-        assert tags == [tag_of_run(run, n, budget) for n, budget in cells for run in runs]
+        assert tags == [tag_of_run(run, n, budget) for n, budget in cells for run in runs
+                        if " x " not in run or budget == 100 and run.split()[0] in ROW_SECOND_X.get((mode, n), {})]
 
 
 def test_paper_lists_come_from_the_reference_file(tmp_path):
@@ -366,7 +368,8 @@ ROW_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
     "native": {16: 12.0, 64: 9.0, 128: 5.0}}
 ROW_SECOND_X = {("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12}, ("fanout", 48): {"wisp_stop": 8.7, "wisp_nostop": 6.96},
-                ("native", 128): {"wisp_stop": 10, "wisp_nostop": 10}}
+                ("native", 128): {"wisp_stop": 10, "wisp_nostop": 10}, ("fanout", 56): {"wisp_stop": 8.1, "wisp_nostop": 8.1},
+                ("fanout", 40): {"wisp_stop": 9.45}, ("fanout", 32): {"wisp_stop": 11.4}, ("fanout", 24): {"wisp_stop": 9.48}}
 ROW_QUESTIONS = {1: (80, 16), 2: (80, 16), 4: (80, 16), 8: (80, 16), 12: (80, 16), 16: (80, 16), 24: (50, 24), 32: (20, 64),
                  40: (20, 64), 48: (20, 64), 56: (20, 64), 64: (20, 64), 128: (10, 128)}
 ROW_VERIFIER = {"fanout": ("prefix_fanout", 2.15, [42.0, 0.0, 2.15]), "native": ("v1_native", 0.03, [20.0, 3.86, 0.03])}
@@ -417,6 +420,7 @@ BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
     "second target of another arm": (HIGH, 1, lambda s: s.replace("_n64_s1 --cells 5.1:", "_n64_x6.12_s1 --cells 6.12:"), "this arm and load is None"),
     "second target of the other wisp arm": (N48, 3, lambda s: s.replace("_x8.7_s1 --cells 8.7:", "_x6.96_s1 --cells 6.96:"), "this arm and load is 8.7"),
     "second target at another budget": (BUDGET, 0, lambda s: s.replace("_g400_s1 --cells 5.0:", "_g400_x10_s1 --cells 10:"), "this arm and load is None"),
+    "second target at a load without one": ("wisp_native_rest_1A.txt", 0, lambda s: s.replace("_tail8_s1 --cells 9.0:", "_tail8_x13.5_s1 --cells 13.5:"), "this arm and load is None"),
     "wrong layout": (HIGH, 0, lambda s: s.replace("per_client=20", "per_client=80"), "questions_per_client = 80, expected 20"),
     "train split": (HIGH, 0, lambda s: s + " --set dataset.split=train", "dataset.split = 'train', expected 'test'"),
     "stop against the tag": (HIGH, 0, lambda s: s.replace("wisp_stop=true", "wisp_stop=false"), f"{V}wisp_stop = False"),
@@ -782,7 +786,7 @@ def test_submit_paper_stages(tmp_path):
     env["AUCSPEC_REPO"] = str(repo)
     expected = {"wisp_fanout_high_load": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
                 "wisp_native_n128": ("native", [("1", "16:00:00")]),
-                "wisp_fanout_grid": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
+                "wisp_fanout_grid": ("fanout", [("1", "10:00:00"), ("2", "10:00:00")]),
                 "wisp_native_rest": ("native", [("1", "08:00:00")]),
                 "wisp_native_budget": ("native", [("1", "10:00:00")])}
     assert tuple(expected) == kc.PAPER_STAGES
@@ -810,7 +814,7 @@ def test_readme_commands_name_every_paper_stage():
     for stage in kc.PAPER_STAGES:
         assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
         assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
-    assert "must end with: PREFLIGHT OK (198 runs)" in text
+    assert "must end with: PREFLIGHT OK (213 runs)" in text
 
 
 def test_submit_needs_its_own_worktree(tmp_path):

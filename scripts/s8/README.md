@@ -8,9 +8,9 @@ branch `s8-runs-2` and is kept for its stages and for the steps after a failed r
 **Run only the five `wisp_...` stages from this worktree.** Run all other stages from the worktrees they were
 sent with.
 
-147 runs in seven jobs. The settings are those of the rows of the paper: GSM8K test split, 96 new tokens, 30 s warmup
-and 120 s window, seeds 1 to 3, and the same x and the same questions per client at each N. In the first two stages the two
-WISP-S arms also run at a second target rate x, which stands in the tag (for example `_x6.12`).
+162 runs in seven jobs. The settings are those of the rows of the paper: GSM8K test split, 96 new tokens, 30 s warmup
+and 120 s window, seeds 1 to 3, and the same x and the same questions per client at each N. At seven loads
+WISP-S also runs at a second target rate x, which stands in the tag (for example `_x6.12`).
 
 ### 1. Setup (once): a worktree of its own, in a new shell
 
@@ -32,7 +32,7 @@ cd "$AUCSPEC_REPO"
 Then check all lists. This starts no job:
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (198 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (213 runs)
 ```
 
 If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
@@ -47,7 +47,7 @@ number waits until the first has ended, and then skips the runs that exist.
 |---|---|---|
 | `wisp_fanout_high_load` | `bash scripts/s8/submit_s8.sh wisp_fanout_high_load go` | 2 jobs, 42 runs, about 4 h each |
 | `wisp_native_n128` | `bash scripts/s8/submit_s8.sh wisp_native_n128 go` | 1 job, 21 runs, about 9 h |
-| `wisp_fanout_grid` | `bash scripts/s8/submit_s8.sh wisp_fanout_grid go` | 2 jobs, 60 runs, about 4 h each |
+| `wisp_fanout_grid` | `bash scripts/s8/submit_s8.sh wisp_fanout_grid go` | 2 jobs, 75 runs, about 5 h each |
 | `wisp_native_rest` | `bash scripts/s8/submit_s8.sh wisp_native_rest go` | 1 job, 12 runs, about 4 h |
 | `wisp_native_budget` | `bash scripts/s8/submit_s8.sh wisp_native_budget go` | 1 job, 12 runs, about 6 h |
 
@@ -93,7 +93,7 @@ numbers from any file or log in chat.
 |---|---|---|---|---|
 | `wisp_fanout_high_load` | fan-out | 64 (job 1), 48 (job 2) | 100 | all five, the WISP-S arms at two targets |
 | `wisp_native_n128` | native | 128 | 100 | all five, the WISP-S arms at two targets |
-| `wisp_fanout_grid` | fan-out | 56, 32, 16, 8, 2 (job 1), 40, 24, 12, 4, 1 (job 2) | 100 | the two WISP-S arms |
+| `wisp_fanout_grid` | fan-out | 56, 32, 16, 8, 2 (job 1), 40, 24, 12, 4, 1 (job 2) | 100 | the two WISP-S arms. At a second target: the arm with the stop at N = 24 to 56, the arm without it at N = 56 |
 | `wisp_native_rest` | native | 64, 16 | 100 | the two WISP-S arms |
 | `wisp_native_budget` | native | 128 | 400, 200 (`_g400`, `_g200` in the tag) | the two WISP-S arms |
 

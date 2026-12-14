@@ -15,7 +15,7 @@ depthloads_tight  2    native     09:00:00  go    depthloads_tight_2A.txt  depth
 wisp_fanout_high_load  1  fanout  08:00:00  go  wisp_fanout_high_load_1A.txt  wisp_fanout_high_load_1B.txt
 wisp_fanout_high_load  2  fanout  08:00:00  go  wisp_fanout_high_load_2A.txt  wisp_fanout_high_load_2B.txt
 wisp_native_n128       1  native  16:00:00  go  wisp_native_n128_1A.txt  wisp_native_n128_1B.txt
-wisp_fanout_grid       1  fanout  08:00:00  go  wisp_fanout_grid_1A.txt  wisp_fanout_grid_1B.txt
-wisp_fanout_grid       2  fanout  08:00:00  go  wisp_fanout_grid_2A.txt  wisp_fanout_grid_2B.txt
+wisp_fanout_grid       1  fanout  10:00:00  go  wisp_fanout_grid_1A.txt  wisp_fanout_grid_1B.txt
+wisp_fanout_grid       2  fanout  10:00:00  go  wisp_fanout_grid_2A.txt  wisp_fanout_grid_2B.txt
 wisp_native_rest       1  native  08:00:00  go  wisp_native_rest_1A.txt  wisp_native_rest_1B.txt
 wisp_native_budget     1  native  10:00:00  go  wisp_native_budget_1A.txt  wisp_native_budget_1B.txt
