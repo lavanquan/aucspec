@@ -3,7 +3,8 @@
 Every setting of these runs is in one of two places:
 
 * reference/arm_lines_paper_rows.txt: the arguments of each arm, one line per verifier and arm;
-* s8_common.py: x by N, the prompt layout, the tail, and the constants of scheduler wisp.
+* s8_common.py: x by N, the second target rate of the wisp arms, the prompt layout, the tail, and the constants of
+  scheduler wisp.
 
 To change a setting, edit it there and write the lists again:
 
@@ -22,15 +23,17 @@ import s8_common as kc  # noqa: E402
 
 STOP, NO_STOP = "wisp_stop", "wisp_nostop"
 LIFT, STATIC, FCFS = "lift", "static_depth4", "fcfs_depth4"
+STOP_X, NO_STOP_X = STOP + " x", NO_STOP + " x"    # the arm at its second target rate
 # (arm, seed) in slot A and slot B. Runs of one row are side by side, and the arms change sides from seed to seed.
-FIVE_ARMS = ([(STOP, 1), (FCFS, 1), (STATIC, 1), (LIFT, 2), (NO_STOP, 2), (STOP, 3), (FCFS, 3), (STATIC, 3)],
-             [(LIFT, 1), (NO_STOP, 1), (STOP, 2), (FCFS, 2), (STATIC, 2), (LIFT, 3), (NO_STOP, 3)])
+FIRST_HALF, SECOND_HALF = (STOP, FCFS, STATIC, STOP_X), (LIFT, NO_STOP, NO_STOP_X)
+ALL_ARMS = ([*((arm, 1) for arm in FIRST_HALF), *((arm, 2) for arm in SECOND_HALF), *((arm, 3) for arm in FIRST_HALF)],
+            [*((arm, 1) for arm in SECOND_HALF), *((arm, 2) for arm in FIRST_HALF), *((arm, 3) for arm in SECOND_HALF)])
 TWO_ARMS = ([(STOP, 1), (NO_STOP, 2), (STOP, 3)], [(NO_STOP, 1), (STOP, 2), (NO_STOP, 3)])
 # (stage, job): verifier, loads as (N, budget) in order, slots
 JOBS = {
-    ("wisp_fanout_high_load", 1): ("fanout", [(64, 100)], FIVE_ARMS),
-    ("wisp_fanout_high_load", 2): ("fanout", [(48, 100)], FIVE_ARMS),
-    ("wisp_native_n128", 1): ("native", [(128, 100)], FIVE_ARMS),
+    ("wisp_fanout_high_load", 1): ("fanout", [(64, 100)], ALL_ARMS),
+    ("wisp_fanout_high_load", 2): ("fanout", [(48, 100)], ALL_ARMS),
+    ("wisp_native_n128", 1): ("native", [(128, 100)], ALL_ARMS),
     ("wisp_fanout_grid", 1): ("fanout", [(56, 100), (32, 100), (16, 100), (8, 100), (2, 100)], TWO_ARMS),
     ("wisp_fanout_grid", 2): ("fanout", [(40, 100), (24, 100), (12, 100), (4, 100), (1, 100)], TWO_ARMS),
     ("wisp_native_rest", 1): ("native", [(64, 100), (16, 100)], TWO_ARMS),
@@ -40,6 +43,8 @@ JOBS = {
 
 def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budget: int, seed: int) -> str:
     """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
+    arm, _, second = arm.partition(" ")
+    x = kc.WISP_SECOND_X[mode, n][arm] if second else kc.PAPER_X[mode][n]
     words, = reference[kc.paper_reference_key(mode, arm, budget)]
     if arm in (STOP, NO_STOP):
         times = ",".join(str(t) for t in kc.WISP_BATCH_TIME_MS[mode])
@@ -54,7 +59,9 @@ def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, budg
         tag += f"_tail{kc.PAPER_TAIL}"
     if budget != kc.PAPER_BUDGET:
         tag += f"_g{budget}"
-    return f"{words} --tag {tag}_s{seed} --cells {kc.PAPER_X[mode][n]}:{n} --seeds {seed}"
+    if second:
+        tag += f"_x{x:g}"
+    return f"{words} --tag {tag}_s{seed} --cells {x}:{n} --seeds {seed}"
 
 
 def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:

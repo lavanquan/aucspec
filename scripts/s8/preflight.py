@@ -314,7 +314,7 @@ class Preflight:
             return
         m = kc.TAG_RE.match(tag)
         if not m:
-            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_g<G>]_s<seed>[_repeat]")
+            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_g<G>][_x<target>]_s<seed>[_repeat]")
             return
         if m["mode"] != mode:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
@@ -326,8 +326,8 @@ class Preflight:
         if stage in kc.PAPER_STAGES:
             self.check_paper_run(where, mode, m, cfg, builder)
             return
-        if m["wisp"] or m["fixed"] == "fcfs" or m["budget"]:
-            self.problems.add(where, f"tag {tag}: this arm or budget belongs to the stages {', '.join(kc.PAPER_STAGES)}")
+        if m["wisp"] or m["fixed"] == "fcfs" or m["budget"] or m["x"]:
+            self.problems.add(where, f"tag {tag}: this arm, budget or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
             return
         arm = "lift" if m["lift"] else "static"
         ref_lines = [line for line in self.reference[REFERENCE_ARM[arm]] if f":{REFERENCE_N} " in line + " "]
@@ -350,6 +350,11 @@ class Preflight:
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
+        if m["x"]:    # a wisp arm at its second target rate
+            x = kc.WISP_SECOND_X.get((mode, n), {}).get(m["wisp"]) if budget == kc.PAPER_BUDGET else None
+            if x is None or m["x"] != f"{x:g}":
+                p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
+                return
         layout = kc.paper_layout_for_n(n)
         arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
         ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm, budget), [])

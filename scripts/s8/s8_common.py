@@ -54,6 +54,12 @@ PAPER_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
     "native": {16: 12.0, 64: 9.0, 128: 5.0},
 }
+# Second target rate of the two wisp arms at the loads that also run the comparison arms. It stands in the tag: _x<target>.
+WISP_SECOND_X = {
+    ("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12},
+    ("fanout", 48): {"wisp_stop": 8.7, "wisp_nostop": 6.96},
+    ("native", 128): {"wisp_stop": 10.0, "wisp_nostop": 10.0},
+}
 PAPER_DEPTH = 4
 PAPER_TAIL = 8
 PAPER_BUDGET = 100
@@ -69,7 +75,7 @@ AGREEMENT_MAX_TOKENS = 192
 
 TAG_RE = re.compile(
     r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<wisp>wisp_stop|wisp_nostop))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_g(?P<budget>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_g(?P<budget>\d+))?(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
 AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
 
