@@ -9,6 +9,10 @@ For every line of every list in scripts/s8/stages.txt:
   The two YAMLs are diffed; a difference outside WHITELIST fails. The YAML is
   also checked against the run layout (split, catalog, window, x by N, depth
   set, tail) and against the run's tag.
+* the stages in PAPER_STAGES have the settings of the rows of the paper: their
+  YAML is diffed against the argument line of the same arm in
+  reference/arm_lines_paper_rows.txt at the same N, with a shorter whitelist,
+  and checked against the x, the layout and the constants of those rows.
 * agreement runs: arguments checked against the layout.
 * the prompt catalog of every run must fit in its split (row count from the
   Hugging Face cache, or --split-rows).
@@ -54,6 +58,18 @@ WHITELIST = {
     "capacity_search.warmup_seconds",
     "experiment.measurement_seconds",
     "simulation.output_csv",
+}
+
+# The same for the stages with the settings of the rows of the paper.
+PAPER_WHITELIST = {
+    "simulation.output_csv",
+    "simulation.seed",
+    "simulation.require_full_catalog",
+    "models.target_native_tail",
+}
+PAPER_WHITELIST_WISP = {
+    "verification_batching.wisp_batch_time_ms",
+    "verification_batching.wisp_stop",
 }
 
 REFERENCE_ARM = {"static": "arm_static", "lift": "arm_lift"}
@@ -129,9 +145,9 @@ def common_string(mode: str) -> str:
     return r.stdout.strip()
 
 
-# WISP_SERVICE_MS is read only by the wisp scheduler (verification_batcher._set_wisp_clock), which no
-# kit run uses (checked per run below); the public fan-out launcher exports it, the one of 9 December
-# did not. Every other export must equal the 9 December one.
+# No code reads WISP_SERVICE_MS any more: the wisp scheduler takes its constants from the run YAML. The
+# launchers still export it; the fan-out launcher of 9 December did not. Every other export must equal the
+# 9 December one.
 EXPORTS_IGNORED = ("WISP_SERVICE_MS",)
 
 
@@ -180,11 +196,12 @@ def parse_split_rows(spec: str | None) -> dict[str, int] | None:
 
 class Preflight:
     def __init__(self, stages_file: Path, lists_dir: Path, split_rows: dict[str, int] | None,
-                 reference_file: Path) -> None:
+                 reference_file: Path, paper_reference_file: Path = kc.PAPER_REFERENCE_FILE) -> None:
         self.jobs = kc.read_stages(stages_file)
         self.lists_dir = lists_dir
         self.split_rows = split_rows
         self.reference = kc.read_reference(reference_file)
+        self.paper_reference = kc.read_reference(paper_reference_file)
         self.problems = Problems()
         self._rows_cache: dict[str, int] = {}
         self.checked = 0
@@ -210,7 +227,11 @@ class Preflight:
                 if path.name not in listed:
                     self.problems.add(path.name, "list file not used by any stage")
         commons = {}
-        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=kc.REPO_ROOT / "results") as tmp:
+        # inside RESULTS_DIR, which the clean-tree check leaves out: a job that starts while another stage is
+        # being checked must not find these files
+        scratch = kc.REPO_ROOT / kc.RESULTS_DIR
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".s8-preflight-", dir=scratch) as tmp:
             builder = YamlBuilder(Path(tmp))
             for stage in dict.fromkeys(j.stage for j in jobs):
                 tags: set[str] = set()
@@ -293,7 +314,7 @@ class Preflight:
             return
         m = kc.TAG_RE.match(tag)
         if not m:
-            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>]_s<seed>[_repeat]")
+            self.problems.add(where, f"tag {tag} does not follow <mode>_<arm>_n<N>[_tail<T>][_g<G>]_s<seed>[_repeat]")
             return
         if m["mode"] != mode:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
@@ -302,6 +323,12 @@ class Preflight:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")
             return
         cfg = built[0]
+        if stage in kc.PAPER_STAGES:
+            self.check_paper_run(where, mode, m, cfg, builder)
+            return
+        if m["wisp"] or m["fixed"] == "fcfs" or m["budget"]:
+            self.problems.add(where, f"tag {tag}: this arm or budget belongs to the stages {', '.join(kc.PAPER_STAGES)}")
+            return
         arm = "lift" if m["lift"] else "static"
         ref_lines = [line for line in self.reference[REFERENCE_ARM[arm]] if f":{REFERENCE_N} " in line + " "]
         if len(ref_lines) != 1:
@@ -314,6 +341,66 @@ class Preflight:
                 ref_value = flatten(ref).get(key, "<absent>")
                 self.problems.add(where, f"{key} = {kit_value!r}, 9 December: {ref_value!r}")
         self.check_layout(where, stage, mode, m, cfg)
+
+    # --- runs with the settings of the rows of the paper ----------------------
+    def check_paper_run(self, where: str, mode: str, m, cfg: dict, builder: YamlBuilder) -> None:
+        p = self.problems
+        n, budget = int(m["n"]), int(m["budget"] or kc.PAPER_BUDGET)
+        x = kc.PAPER_X[mode].get(n)
+        if x is None:
+            p.add(where, f"no row of the paper at N = {n} with mode {mode}")
+            return
+        layout = kc.paper_layout_for_n(n)
+        arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
+        ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm, budget), [])
+        if len(ref_lines) != 1 or budget not in kc.PAPER_BATCH_LIMIT:
+            p.add(where, f"no row of the paper for arm {arm} with mode {mode} and budget {budget}")
+            return
+        place = " ".join([*(f"--set simulation.{k}={v}" for k, v in layout.items()), f"--tag reference --cells {x}:{n} --seeds 1"])
+        ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
+        ref = builder.build(ref_common + kc.split_words(ref_lines[0]) + place.split())[0]
+        allowed = PAPER_WHITELIST | (PAPER_WHITELIST_WISP if m["wisp"] else set())
+        for name in diff_keys(cfg, ref):
+            if name not in allowed:
+                p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
+                             f"row of the paper: {flatten(ref).get(name, '<absent>')!r}")
+        expected = {
+            "dataset.name": "gsm8k", "dataset.split": kc.PAPER_SPLIT, "dataset.max_new_tokens": kc.MAX_NEW_TOKENS,
+            "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
+            "simulation.require_full_catalog": True, "simulation.nested_population": True,
+            "experiment.warmup_seconds": kc.WINDOW["warmup_seconds"],
+            "experiment.measurement_seconds": kc.WINDOW["measurement_seconds"],
+            "controller.policy": "wisp" if m["wisp"] else "capacity_dpp" if m["lift"] else "fixed_gamma",
+            "verification_batching.scheduler": "wisp" if m["wisp"] else "fcfs" if m["fixed"] == "fcfs" else "capacity_knapsack",
+            "verification_batching.dispatch_mode": "continuous",
+            "verification_batching.verify_token_budget": budget,
+            "verification_batching.max_batch_size": kc.PAPER_BATCH_LIMIT[budget],
+            **{f"simulation.{k}": v for k, v in layout.items()},
+        }
+        if m["fixed"]:
+            expected["controller.fixed_gamma"] = int(m["depth"])
+        expected |= {f"verification_batching.{k}": "<absent>" for k in ("wisp_service_ms", "wisp_batch_time_ms", "wisp_stop")}
+        if m["wisp"]:
+            expected |= {"verification_batching.wisp_service_ms": kc.WISP_FULL_BATCH_MS[mode, budget],
+                         "verification_batching.wisp_batch_time_ms": kc.WISP_BATCH_TIME_MS[mode],
+                         "verification_batching.wisp_stop": m["wisp"] == "wisp_stop"}
+        native = mode == "native"
+        expected["models.target_native_tail"] = kc.PAPER_TAIL if native else "<absent>"
+        have = flatten(cfg)
+        for name, value in expected.items():
+            found = have.get(name, "<absent>")
+            if found != value or isinstance(found, bool) != isinstance(value, bool):
+                p.add(where, f"{name} = {found!r}, expected {value!r}")
+        if int(m["seed"]) not in (1, 2, 3) or m["repeat"]:
+            p.add(where, "seeds are 1, 2, 3, each once")
+        if m["tail"] != (str(kc.PAPER_TAIL) if native else None):
+            p.add(where, f"tag tail {m['tail']}: native runs have tail {kc.PAPER_TAIL}, fan-out runs none")
+        if (have.get("models.target_verify_mode") == "v1_native") != native:
+            p.add(where, f"{mode} run with verify mode {have.get('models.target_verify_mode')}")
+        catalog = layout["questions_per_client"] * layout["population_n_max"]
+        rows = self.rows(kc.PAPER_SPLIT, cfg["dataset"])
+        if catalog > rows:
+            p.add(where, f"catalog of {catalog} prompts, split {kc.PAPER_SPLIT} has {rows}")
 
     def check_layout(self, where: str, stage: str, mode: str, m, cfg: dict) -> None:
         p = self.problems
@@ -333,7 +420,7 @@ class Preflight:
         if ds.get("max_new_tokens") != kc.MAX_NEW_TOKENS:
             p.add(where, f"max_new_tokens {ds.get('max_new_tokens')}, layout says {kc.MAX_NEW_TOKENS}")
         if cfg.get("verification_batching", {}).get("scheduler") == "wisp":
-            p.add(where, "scheduler wisp: the kit does not compare WISP_SERVICE_MS, so it runs no wisp arm")
+            p.add(where, f"scheduler wisp runs only in the stages {', '.join(kc.PAPER_STAGES)}")
         if sim.get("require_full_catalog") is not True:
             p.add(where, "simulation.require_full_catalog must be true")
         if sim.get("nested_population") is not True:
@@ -401,9 +488,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stages-file", type=Path, default=kc.STAGES_FILE)
     ap.add_argument("--lists-dir", type=Path, default=kc.LISTS_DIR)
     ap.add_argument("--reference-file", type=Path, default=kc.REFERENCE_FILE)
+    ap.add_argument("--paper-reference-file", type=Path, default=kc.PAPER_REFERENCE_FILE)
     args = ap.parse_args(argv)
     try:
-        pf = Preflight(args.stages_file, args.lists_dir, parse_split_rows(args.split_rows), args.reference_file)
+        pf = Preflight(args.stages_file, args.lists_dir, parse_split_rows(args.split_rows), args.reference_file,
+                       args.paper_reference_file)
         pf.run(args.stage)
     except Exception as exc:  # noqa: BLE001 - report and fail closed
         print(f"PREFLIGHT FAILED: {type(exc).__name__}: {exc}")

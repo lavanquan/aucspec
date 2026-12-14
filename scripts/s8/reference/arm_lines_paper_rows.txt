@@ -1,0 +1,25 @@
+# Argument lines of the arms behind the rows of the paper, without layout, tag, cell and seeds: one line per
+# verifier and arm. This file and the PAPER_ constants of s8_common.py are the only places with the settings of
+# the stages in PAPER_STAGES. paper_lists.py writes the lists from them, and preflight.py checks the lists against
+# them. compare_run_config.py compares a list line with the run_config.json of an older run.
+# One entry per line: <key><TAB><argument string>.
+
+# WISP-S: function W of scripts/s7/b34_gen.py in commit 2fcb67b, without the key wisp_debug_csv that the N = 64
+# lines had (it only wrote a log). paper_lists.py adds wisp_batch_time_ms and wisp_stop, which are new.
+fanout_wisp	--policies wisp --set verification_batching.scheduler=wisp --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.wisp_service_ms=257
+native_wisp	--policies wisp --set verification_batching.scheduler=wisp --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.wisp_service_ms=148
+native_wisp_g200	--policies wisp --set verification_batching.scheduler=wisp --set verification_batching.verify_token_budget=200 --set verification_batching.max_batch_size=128 --set verification_batching.wisp_service_ms=180
+native_wisp_g400	--policies wisp --set verification_batching.scheduler=wisp --set verification_batching.verify_token_budget=400 --set verification_batching.max_batch_size=128 --set verification_batching.wisp_service_ms=341
+
+# Native runs of the comparison arms. LIFT and static depth 4: the N = 64 lines arm_lift and arm_static of
+# arm_lines_2026-12-09.txt. Depth 4 in arrival order: entry "fcfs" of scripts/s7/b35_gen.py in commit 2fcb67b.
+native_lift	--policies capacity_dpp --V 1100 --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.service_weight_v=50 --set verification_batching.age_weights=true --set controller.capacity_dpp.z_weight=500 --set controller.capacity_dpp.z_relative=true --set controller.capacity_dpp.z_load_damping=0.8
+native_static_depth4	--policies fixed_gamma --set controller.fixed_gamma=4 --set verification_batching.scheduler=capacity_knapsack --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.service_weight_v=50 --set verification_batching.age_weights=true
+native_fcfs_depth4	--policies fixed_gamma --set controller.fixed_gamma=4 --set verification_batching.scheduler=fcfs --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32
+
+# Fan-out runs of the comparison arms. REBUILT: the original fan-out lists of these arms are not in this repository.
+# The lines are the native ones; the fan-out launcher adds its own constants. Replace them here if the settings of the
+# original runs turn out to be different, then run paper_lists.py.
+fanout_lift	--policies capacity_dpp --V 1100 --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.service_weight_v=50 --set verification_batching.age_weights=true --set controller.capacity_dpp.z_weight=500 --set controller.capacity_dpp.z_relative=true --set controller.capacity_dpp.z_load_damping=0.8
+fanout_static_depth4	--policies fixed_gamma --set controller.fixed_gamma=4 --set verification_batching.scheduler=capacity_knapsack --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32 --set verification_batching.service_weight_v=50 --set verification_batching.age_weights=true
+fanout_fcfs_depth4	--policies fixed_gamma --set controller.fixed_gamma=4 --set verification_batching.scheduler=fcfs --set verification_batching.verify_token_budget=100 --set verification_batching.max_batch_size=32

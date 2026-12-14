@@ -19,6 +19,7 @@ REPO_ROOT = KIT_DIR.parents[1]
 STAGES_FILE = KIT_DIR / "stages.txt"
 LISTS_DIR = KIT_DIR / "lists"
 REFERENCE_FILE = KIT_DIR / "reference" / "arm_lines_2026-12-09.txt"
+PAPER_REFERENCE_FILE = KIT_DIR / "reference" / "arm_lines_paper_rows.txt"
 RESULTS_DIR = "results/s8"
 # The kit writes its own output (job files, logs, runs) under RESULTS_DIR inside the repository,
 # untracked. The clean-tree check leaves out that path and nothing else, so that a stray change or
@@ -44,13 +45,31 @@ TAILS = (5, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
 TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
 
+# Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
+# each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
+# above belong to the other stages.
+PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest", "wisp_native_budget")
+PAPER_SPLIT = "test"
+PAPER_X = {
+    "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
+    "native": {16: 12.0, 64: 9.0, 128: 5.0},
+}
+PAPER_DEPTH = 4
+PAPER_TAIL = 8
+PAPER_BUDGET = 100
+PAPER_BATCH_LIMIT = {100: 32, 200: 128, 400: 128}   # budget in positions -> requests per batch
+# Constants of scheduler wisp: the batch time c0 + cB * requests + cP * positions in ms, and the time of a
+# full batch by verifier and budget.
+WISP_BATCH_TIME_MS = {"fanout": [42.0, 0.0, 2.15], "native": [20.0, 3.86, 0.03]}
+WISP_FULL_BATCH_MS = {("fanout", 100): 257, ("native", 100): 148, ("native", 200): 180, ("native", 400): 341}
+
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
 AGREEMENT_MAX_TOKENS = 192
 
 TAG_RE = re.compile(
-    r"^(?P<mode>native|fanout)_(?:static_depth(?P<depth>\d+)|(?P<lift>lift))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<wisp>wisp_stop|wisp_nostop))"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_g(?P<budget>\d+))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
 AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
 
@@ -72,6 +91,20 @@ def layout_for_n(n: int) -> dict[str, int]:
     if n <= LAYOUT_LARGE["population_n_max"]:
         return dict(LAYOUT_LARGE)
     raise ValueError(f"no layout for N = {n}")
+
+
+def paper_layout_for_n(n: int) -> dict[str, int]:
+    """Questions per client and catalog size of the rows of the paper."""
+    for largest, questions in ((16, 80), (24, 50), (64, 20), (128, 10)):
+        if n <= largest:
+            return {"questions_per_client": questions, "population_n_max": largest}
+    raise ValueError(f"no layout for N = {n}")
+
+
+def paper_reference_key(mode: str, arm: str, budget: int) -> str:
+    """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line."""
+    key = f"{mode}_{'wisp' if arm in ('wisp_stop', 'wisp_nostop') else arm}"
+    return key if budget == PAPER_BUDGET else f"{key}_g{budget}"
 
 
 def read_stages(path: Path = STAGES_FILE) -> list[Job]:

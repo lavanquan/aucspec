@@ -4,11 +4,14 @@ For every run of the stage (scripts/s8/stages.txt and its lists) found in
 results/s8/<stage>/runs/:
 
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
-  TOKEN_COLUMNS for the native stages in TOKEN_STAGES) and gzipped; sanity.txt
+  TOKEN_COLUMNS for the native stages in TOKEN_STAGES and PAPER_COLUMNS for
+  the stages in PAPER_STAGES) and gzipped, one line per round; sanity.txt
   records the layout of the run (LAYOUT ONLY: exit code, commit, clean tree,
   job, slot, companion runs, tail, split, prompt catalog hash, population
   fingerprint, client parameters, run-out counts, static depth check). It holds
   no rate, goodput, batch size, wait, accepted length or question count.
+* runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
+  without it, or with another number of rows than rounds, is a problem.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
 
 The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
@@ -57,11 +60,15 @@ REDUCED_COLUMNS = [
     # window
     "experiment_warmup_end_ms", "experiment_measurement_end_ms", "in_measurement_window",
 ]
+# The stages in PAPER_STAGES also name the policy and the batch order in every round, so that the rounds of one arm
+# can be read without the run YAML.
+PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight"}
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
 UNREAD_FILES = ("summary.json", "run_config.json")
+DECISION_LOG = "wisp_decisions.csv"
 
 
 def group_of(stage: str, tag: str) -> str:
@@ -72,8 +79,9 @@ def group_of(stage: str, tag: str) -> str:
 
 # --- reduction ---------------------------------------------------------------
 
-def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool) -> tuple[pd.DataFrame, list[str]]:
-    """Fixed column list. N and seed come from the run YAML when the rounds
+def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
+                  paper_stage: bool = False) -> tuple[pd.DataFrame, list[str]]:
+    """Every round, with a fixed column list. N and seed come from the run YAML when the rounds
     file lacks them. Returns the reduced frame and the missing columns."""
     df = df.copy()
     if run_cfg is not None:
@@ -82,7 +90,7 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool) -> 
             df["N"] = int(sim["num_clients"])
         if "seed" not in df.columns:
             df["seed"] = int(sim["seed"])
-    wanted = REDUCED_COLUMNS + (TOKEN_COLUMNS if with_tokens else [])
+    wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else []) + (TOKEN_COLUMNS if with_tokens else [])
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
 
@@ -244,6 +252,18 @@ def _write_sanity(path: Path, fields: dict) -> None:
     path.write_text("".join(f"{k}={v}\n" for k, v in fields.items()), encoding="utf-8")
 
 
+def package_decisions(source: Path, dest: Path, rounds: int) -> tuple[dict[str, object], list[str]]:
+    """Copy the decision log of a wisp run into the package. It has one row per served request, and every
+    served request is one round of the rounds CSV."""
+    if not source.is_file():
+        return {"decision_rows": "missing", "served_requests": rounds}, [f"{DECISION_LOG} missing"]
+    rows = len(pd.read_csv(source))
+    with source.open("rb") as handle, gzip.open(dest / f"{DECISION_LOG}.gz", "wb") as out:
+        shutil.copyfileobj(handle, out)
+    problems = [] if rows == rounds else [f"{DECISION_LOG} has {rows} rows for {rounds} served requests"]
+    return {"decision_rows": rows, "served_requests": rounds}, problems
+
+
 def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, catalog_fn,
                 population: pd.DataFrame | None) -> tuple[dict, list[str]]:
     """Copy and reduce one run into staging/<tag>/; returns its sanity fields
@@ -293,8 +313,13 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 problems.append("run YAML missing")
             else:
                 shutil.copy2(cfg_path, dest / "run.yaml")
+                # a tag is unique within a stage only: a run of another stage must not enter this package
+                written_to = str(cfg["simulation"].get("output_csv") or "")
+                if written_to and f"/{stage}/runs/{tag}/" not in f"/{written_to}":
+                    problems.append(f"the run was not written for stage {stage}")
             df = pd.read_csv(csv_path, low_memory=False)
-            reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES))
+            reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
+                                             paper_stage=stage in kc.PAPER_STAGES)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
@@ -306,6 +331,10 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
             for name in UNREAD_FILES:
                 if (artifacts / name).is_file():
                     shutil.copy2(artifacts / name, dest / name)
+            if cfg is not None and cfg.get("verification_batching", {}).get("scheduler") == "wisp":
+                counts, found = package_decisions(artifacts / DECISION_LOG, dest, len(df))
+                fields.update(counts)
+                problems += found
         if (run_dir / "smoke_summary.json").is_file():
             shutil.copy2(run_dir / "smoke_summary.json", dest / "smoke_summary.json")
     fields["problems"] = "; ".join(problems) or "none"

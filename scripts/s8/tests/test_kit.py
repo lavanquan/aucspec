@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -28,7 +29,9 @@ KIT = Path(__file__).resolve().parents[1]
 REPO = KIT.parents[1]
 sys.path.insert(0, str(KIT))
 
+import compare_run_config as crc  # noqa: E402
 import package_runs as pr  # noqa: E402
+import paper_lists  # noqa: E402
 import preflight as pf  # noqa: E402
 import s8_common as kc  # noqa: E402
 
@@ -49,7 +52,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 def test_preflight_passes_on_every_shipped_list():
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (51 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (180 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -62,7 +65,11 @@ def test_shipped_lists_follow_the_stage_table():
                     kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / name))
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
-        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12}
+        "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12,
+        "wisp_fanout_high_load": 30, "wisp_native_n128": 15, "wisp_fanout_grid": 60, "wisp_native_rest": 12,
+        "wisp_native_budget": 12}
+    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 51
+    assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 129
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -188,6 +195,264 @@ def test_tail_and_depth_set_rules(tmp_path, name, edit, message):
 def test_stage_names_in_the_code_exist():
     stages = {j.stage for j in kc.read_stages()}
     assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
+    assert set(kc.PAPER_STAGES) <= stages and not set(kc.PAPER_STAGES) & pr.TOKEN_STAGES
+
+
+# --- the stages with the settings of the rows of the paper -----------------------
+
+@pytest.mark.parametrize("prefix, mode, cells, five_arms", [
+    ("wisp_fanout_high_load_1", "fanout", [(64, 100)], True),
+    ("wisp_fanout_high_load_2", "fanout", [(48, 100)], True),
+    ("wisp_native_n128_1", "native", [(128, 100)], True),
+    ("wisp_fanout_grid_1", "fanout", [(n, 100) for n in (56, 32, 16, 8, 2)], False),
+    ("wisp_fanout_grid_2", "fanout", [(n, 100) for n in (40, 24, 12, 4, 1)], False),
+    ("wisp_native_rest_1", "native", [(64, 100), (16, 100)], False),
+    ("wisp_native_budget_1", "native", [(128, 400), (128, 200)], False),
+])
+def test_paper_stage_slots(prefix, mode, cells, five_arms):
+    """Every arm and seed of a load once, side by side, with the sides changing from seed to seed."""
+    order = {"A": ["wisp_stop 1", "wisp_nostop 2", "wisp_stop 3"], "B": ["wisp_nostop 1", "wisp_stop 2", "wisp_nostop 3"]}
+    if five_arms:
+        order = {"A": ["wisp_stop 1", "fcfs_depth4 1", "static_depth4 1", "lift 2", "wisp_nostop 2", "wisp_stop 3",
+                       "fcfs_depth4 3", "static_depth4 3"],
+                 "B": ["lift 1", "wisp_nostop 1", "wisp_stop 2", "fcfs_depth4 2", "static_depth4 2", "lift 3", "wisp_nostop 3"]}
+    for slot, runs in order.items():
+        tags = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / f"{prefix}{slot}.txt")]
+        tail = "_tail8" if mode == "native" else ""
+        assert tags == [f"{mode}_{run.split()[0]}_n{n}{tail}{'' if budget == 100 else f'_g{budget}'}_s{run.split()[1]}"
+                        for n, budget in cells for run in runs]
+
+
+def test_paper_lists_come_from_the_reference_file(tmp_path):
+    """The shipped lists are the ones paper_lists.py writes, and one edit of the reference file reaches every list
+    of that arm and verifier, and passes preflight."""
+    assert paper_lists.main(["--check"]) == 0
+    lists, reference = tmp_path / "lists", tmp_path / "reference.txt"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    text = kc.PAPER_REFERENCE_FILE.read_text(encoding="utf-8")
+    head, sep, tail = text.partition("\nfanout_lift\t")
+    reference.write_text(head + sep + tail.replace("--V 1100", "--V 900", 1), encoding="utf-8")
+    options = ["--lists-dir", str(lists), "--reference-file", str(reference)]
+    assert paper_lists.main(["--check", *options]) == 1
+    assert paper_lists.main(options) == 0 and paper_lists.main(["--check", *options]) == 0
+    changed = [line for path in sorted(lists.iterdir()) for line in kc.read_list(path)
+               if line not in kc.read_list(kc.LISTS_DIR / path.name)]
+    assert sorted(kc.tag_of(line.split()) for line in changed) == [f"fanout_lift_n{n}_s{s}" for n in (48, 64) for s in (1, 2, 3)]
+    stage = ["--split-rows", "7473", "--stage", "wisp_fanout_high_load", "--lists-dir", str(lists)]
+    assert run_preflight(*stage, "--paper-reference-file", str(reference)).returncode == 0
+    r = run_preflight(*stage)   # against the shipped reference file, the same lists fail
+    assert r.returncode == 1 and "controller.V = 900" in r.stdout
+
+
+@pytest.fixture
+def run_config(tmp_path):
+    """Writes the run_config.json that a run of a list line leaves, after an edit of its settings."""
+    def write(tag, edit=lambda cfg: None, stage=None):
+        cfg = crc.config_of_line(*crc.line_of_tag(tag, stage)[1:])
+        edit(cfg)
+        path = tmp_path / "run_config.json"
+        sections = ("models", "dataset", "simulation", "controller", "verification_batching", "clients", "experiment")
+        path.write_text(json.dumps({"git_commit": "abc", **{k: cfg[k] for k in sections}}), encoding="utf-8")
+        return path
+    return write
+
+
+def test_compare_run_config(run_config, capsys):
+    tag = "fanout_lift_n48_s1"
+    assert crc.main([str(run_config(tag)), tag]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split(":")[0] for line in out if line.startswith("DIFFERS")] == ["DIFFERS simulation.output_csv"]
+    assert out[-1] == "1 field(s) differ, 0 of them can change a run" and "not compared: the file has no section decoding" in out
+
+    def edit(cfg):
+        cfg["controller"]["V"] = 900.0
+        cfg["verification_batching"]["age_weights"] = False
+        cfg["verification_batching"]["an_old_key"] = 1
+        del cfg["simulation"]["require_full_catalog"]
+        cfg["models"]["target_native_tail"] = 16
+
+    assert crc.main([str(run_config(tag, edit)), tag]) == 1
+    out = capsys.readouterr().out
+    assert "DIFFERS controller.V: file 900.0, line 1100.0\n" in out
+    assert "DIFFERS verification_batching.age_weights: file False, line True\n" in out
+    assert "DIFFERS verification_batching.an_old_key: file 1, line '<absent>'\n" in out
+    assert "DIFFERS models.target_native_tail: file 16, line '<absent>'\n" in out
+    assert "DIFFERS simulation.require_full_catalog" in out
+    assert out.splitlines()[-1] == "6 field(s) differ, 4 of them can change a run"
+
+
+SHARED_TAGS = {   # tags that stand in two stages: in each stage the run has other settings or another companion
+    "native_static_depth4_n64_tail8_s1": ["tailcheck", "tailscan"],
+    "native_static_depth4_n64_tail5_s1": ["tailscan", "depthpair_tight"],
+    "fanout_static_depth4_n64_s1": ["fanout_batchlog", "wisp_fanout_high_load"],
+}
+
+
+def test_tags_shared_by_two_stages():
+    stages: dict[str, list[str]] = {}
+    for job in kc.read_stages():
+        for name in filter(None, (job.list_a, job.list_b)):
+            for line in kc.read_list(kc.LISTS_DIR / name):
+                stages.setdefault(kc.tag_of(kc.split_words(line)), []).append(job.stage)
+    assert {tag: names for tag, names in stages.items() if len(names) > 1} == SHARED_TAGS
+
+
+@pytest.mark.parametrize("tag", sorted(SHARED_TAGS))
+def test_compare_needs_the_stage_of_a_shared_tag(run_config, capsys, tag):
+    path = run_config(tag, stage=SHARED_TAGS[tag][0])
+    r = subprocess.run([sys.executable, str(KIT / "compare_run_config.py"), str(path), tag],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 2 and r.stdout == "" and f"name one with --stage: {', '.join(SHARED_TAGS[tag])}" in r.stderr
+    for stage in SHARED_TAGS[tag]:   # the line of the named stage is the one that is compared
+        assert crc.main([str(run_config(tag, stage=stage)), tag, "--stage", stage]) == 1
+        out = capsys.readouterr().out
+        assert f"line   {tag} of stage {stage}\n" in out and out.endswith("1 field(s) differ, 0 of them can change a run\n")
+
+
+def test_compare_takes_the_line_of_the_named_stage(run_config, capsys):
+    tag = "fanout_static_depth4_n64_s1"
+    paper = run_config(tag, stage="wisp_fanout_high_load")
+    assert crc.main([str(paper), tag, "--stage", "fanout_batchlog"]) == 1
+    out = capsys.readouterr().out
+    assert "DIFFERS dataset.split: file 'test', line 'train'\n" in out
+    assert "DIFFERS simulation.min_interactivity_tps: file 5.1, line 9.0\n" in out
+    assert "DIFFERS simulation.questions_per_client: file 20, line 116\n" in out
+    for stage, message in (("tailscan", f"no list line has the tag {tag} in stage tailscan"), ("no_stage", "unknown stage no_stage")):
+        with pytest.raises(SystemExit, match=message):
+            crc.main([str(paper), tag, "--stage", stage])
+    assert crc.main([str(run_config("fanout_lift_n48_s1")), "fanout_lift_n48_s1"]) == 1   # one stage only: no argument needed
+
+
+def test_compare_run_config_stops_without_input(tmp_path, run_config, capsys):
+    tag = "fanout_lift_n48_s1"
+    assert crc.main([str(tmp_path / "none.json"), tag]) == 2
+    (tmp_path / "empty.json").write_text("{}", encoding="utf-8")
+    assert crc.main([str(tmp_path / "empty.json"), tag]) == 2
+    assert capsys.readouterr().err.count("!! cannot compare") == 2
+    r = subprocess.run([sys.executable, str(KIT / "compare_run_config.py"), str(run_config(tag)), "no_such_tag"],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 2 and "no list line has the tag no_such_tag" in r.stderr
+
+
+def test_tags():
+    m = kc.TAG_RE.match("native_wisp_stop_n128_tail8_g400_s1")
+    assert (m["wisp"], m["fixed"], m["lift"], m["n"], m["tail"], m["budget"], m["seed"]) == \
+        ("wisp_stop", None, None, "128", "8", "400", "1")
+    m = kc.TAG_RE.match("fanout_fcfs_depth4_n64_s2")
+    assert (m["fixed"], m["depth"], m["tail"], m["budget"], m["wisp"]) == ("fcfs", "4", None, None, None)
+    m = kc.TAG_RE.match("native_static_depth4_n64_tail5_s1_repeat")
+    assert (m["fixed"], m["depth"], m["tail"], m["repeat"]) == ("static", "4", "5", "_repeat")
+    for wrong in ("native_wisp_n64_s1", "native_wisp_stop_depth4_n64_s1", "fanout_fcfs_n64_s1", "native_lift_n64_g_s1"):
+        assert kc.TAG_RE.match(wrong) is None
+
+
+def test_paper_layout_by_load():
+    layouts = {n: tuple(kc.paper_layout_for_n(n).values()) for n in (1, 16, 24, 32, 64, 128)}
+    assert layouts == {1: (80, 16), 16: (80, 16), 24: (50, 24), 32: (20, 64), 64: (20, 64), 128: (10, 128)}
+    assert all(questions * clients <= 1319 for questions, clients in layouts.values())   # GSM8K test split
+
+
+V = "verification_batching."
+# The settings of the rows of the paper, written out once more: a wrong value that stands in the kit's table, in the
+# reference file or in a launcher and in the lists alike must still fail a test.
+ROW_X = {
+    "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
+    "native": {16: 12.0, 64: 9.0, 128: 5.0}}
+ROW_QUESTIONS = {1: (80, 16), 2: (80, 16), 4: (80, 16), 8: (80, 16), 12: (80, 16), 16: (80, 16), 24: (50, 24), 32: (20, 64),
+                 40: (20, 64), 48: (20, 64), 56: (20, 64), 64: (20, 64), 128: (10, 128)}
+ROW_VERIFIER = {"fanout": ("prefix_fanout", 2.15, [42.0, 0.0, 2.15]), "native": ("v1_native", 0.03, [20.0, 3.86, 0.03])}
+ROW_FULL_BATCH = {("fanout", 100): 257, ("native", 100): 148, ("native", 200): 180, ("native", 400): 341}
+KNAPSACK = {V + "scheduler": "capacity_knapsack", V + "service_weight_v": 50, V + "age_weights": True}
+ROW_ARM = {
+    "lift": KNAPSACK | {"controller.policy": "capacity_dpp", "controller.V": 1100, "controller.capacity_dpp.z_weight": 500,
+                        "controller.capacity_dpp.z_relative": True, "controller.capacity_dpp.z_load_damping": 0.8},
+    "static": KNAPSACK | {"controller.policy": "fixed_gamma", "controller.fixed_gamma": 4},
+    "fcfs": {"controller.policy": "fixed_gamma", "controller.fixed_gamma": 4, V + "scheduler": "fcfs"},
+    "wisp": {"controller.policy": "wisp", V + "scheduler": "wisp"}}
+
+
+@pytest.mark.parametrize("stage", kc.PAPER_STAGES)
+def test_settings_of_every_run_of_the_paper_stages(stage):
+    for job in (j for j in kc.read_stages() if j.stage == stage):
+        for line in (line for name in (job.list_a, job.list_b) for line in kc.read_list(kc.LISTS_DIR / name)):
+            tag = kc.tag_of(kc.split_words(line))
+            m = kc.TAG_RE.match(tag)
+            n, budget, mode = int(m["n"]), int(m["budget"] or 100), m["mode"]
+            (questions, clients), (verify_mode, theta, batch_time) = ROW_QUESTIONS[n], ROW_VERIFIER[mode]
+            want = {
+                "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": ROW_X[mode][n],
+                "controller.min_interactivity_tps": ROW_X[mode][n], "simulation.questions_per_client": questions,
+                "simulation.population_n_max": clients, "simulation.require_full_catalog": True, "dataset.split": "test",
+                "dataset.max_new_tokens": 96, "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0,
+                "models.target_verify_mode": verify_mode, V + "theta_f_fixed_ms": theta, V + "dispatch_mode": "continuous",
+                V + "verify_token_budget": budget, V + "max_batch_size": 32 if budget == 100 else 128,
+                "controller.gamma_choices": [0, 1, 2, 3, 4],
+            } | ROW_ARM["wisp" if m["wisp"] else m["fixed"] or "lift"]
+            if m["wisp"]:
+                want |= {V + "wisp_stop": m["wisp"] == "wisp_stop", V + "wisp_service_ms": ROW_FULL_BATCH[mode, budget],
+                         V + "wisp_batch_time_ms": batch_time}
+            if mode == "native":
+                want["models.target_native_tail"] = 8
+            have = pf.flatten(crc.config_of_line(mode, line))
+            assert {key: have.get(key) for key in want} == want, tag
+
+
+HIGH, BUDGET, N128 = "wisp_fanout_high_load_1A.txt", "wisp_native_budget_1A.txt", "wisp_native_n128_1A.txt"
+BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
+    "wrong x": (HIGH, 0, lambda s: s.replace("--cells 5.1:64", "--cells 5.2:64"), "simulation.min_interactivity_tps = 5.2"),
+    "old x of another stage": (N128, 0, lambda s: s.replace("--cells 5.0:128", "--cells 7.0:128"), "min_interactivity_tps"),
+    "wrong layout": (HIGH, 0, lambda s: s.replace("per_client=20", "per_client=80"), "questions_per_client = 80, expected 20"),
+    "train split": (HIGH, 0, lambda s: s + " --set dataset.split=train", "dataset.split = 'train', expected 'test'"),
+    "stop against the tag": (HIGH, 0, lambda s: s.replace("wisp_stop=true", "wisp_stop=false"), f"{V}wisp_stop = False"),
+    "stop not a boolean": (HIGH, 0, lambda s: s.replace("wisp_stop=true", "wisp_stop=1"), f"{V}wisp_stop = 1"),
+    "wrong full batch time": (HIGH, 0, lambda s: s.replace("service_ms=257", "service_ms=148"), f"{V}wisp_service_ms = 148"),
+    "wrong batch time": (HIGH, 0, lambda s: s.replace("[42.0,0.0,2.15]", "[20.0,3.86,0.03]"), f"{V}wisp_batch_time_ms"),
+    "missing key": (HIGH, 0, lambda s: s.replace(f" --set {V}wisp_stop=true", ""), f"{V}wisp_stop = '<absent>'"),
+    "wisp key in another arm": (HIGH, 1, lambda s: s + f" --set {V}wisp_stop=true", f"{V}wisp_stop = True"),
+    "budget against the tag": (BUDGET, 0, lambda s: s.replace("token_budget=400", "token_budget=200"), f"{V}verify_token_budget = 200"),
+    "budget without a row": (BUDGET, 0, lambda s: s.replace("_g400_", "_g300_"), "no row of the paper for arm wisp_stop"),
+    "another policy": (HIGH, 1, lambda s: s.replace("fixed_gamma ", "capacity_dpp ", 1), "controller.policy"),
+    "another scheduler": (HIGH, 1, lambda s: s.replace("scheduler=fcfs", "scheduler=vtc"), f"{V}scheduler = 'vtc'"),
+    "depth against the tag": (HIGH, 1, lambda s: s.replace("fixed_gamma=4", "fixed_gamma=3"), "controller.fixed_gamma = 3"),
+    "a load without a row": (HIGH, 0, lambda s: s.replace("_n64_", "_n60_").replace("5.1:64", "5.1:60"), "no row of the paper at N = 60"),
+    "load against the tag": (HIGH, 0, lambda s: s.replace("_n64_", "_n56_"), "simulation.num_clients = 64"),
+    "wrong tail": (N128, 0, lambda s: s.replace("tail=8", "tail=5").replace("tail8", "tail5"), "models.target_native_tail = 5"),
+    "no full-catalog key": (HIGH, 0, lambda s: s.replace("full_catalog=true", "full_catalog=false"), "require_full_catalog = False"),
+    "common flag changed": (HIGH, 3, lambda s: s + f" --set {V}server_queue_work=none", f"{V}server_queue_work"),
+    "window changed": (HIGH, 0, lambda s: s + " --measurement-seconds 60", "experiment.measurement_seconds"),
+    "repeat tag": (HIGH, 0, lambda s: s.replace("_s1 ", "_s1_repeat "), "each once"),
+    "fan-out tag in a native stage": (N128, 0, lambda s: s.replace("native_", "fanout_").replace("_tail8", ""), "tag says fanout"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BROKEN_PAPER))
+def test_broken_paper_line_fails(tmp_path, case):
+    name, number, edit, message = BROKEN_PAPER[case]
+    lists = tmp_path / "lists"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    lines = kc.read_list(lists / name)
+    assert edit(lines[number]) != lines[number]
+    lines[number] = edit(lines[number])
+    (lists / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    r = run_preflight("--split-rows", "train=7473,test=1319", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists))
+    assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stdout
+    assert any(f"{name}:{number + 1}: " in line and message in line for line in r.stdout.splitlines()), r.stdout
+
+
+def test_paper_stage_needs_its_split():
+    r = run_preflight("--split-rows", "train=7473,test=1199", "--stage", "wisp_fanout_grid")
+    assert r.returncode == 1 and "catalog of 1280 prompts, split test has 1199" in r.stdout
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda s: s.replace("scheduler=capacity_knapsack", "scheduler=wisp"), "scheduler wisp runs only in the stages"),
+    (lambda s: s.replace("static_depth4", "wisp_stop"), "this arm or budget belongs to the stages"),
+    (lambda s: s.replace("static_depth4", "fcfs_depth4"), "this arm or budget belongs to the stages"),
+])
+def test_other_stages_still_refuse_wisp(tmp_path, edit, message):
+    lists = _lists_with(tmp_path, "tailcheck_1A.txt", edit)
+    r = run_preflight("--split-rows", "7473", "--stage", "tailcheck", "--lists-dir", str(lists))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
 
 
 # --- the depth set of a static arm ----------------------------------------------
@@ -282,7 +547,7 @@ WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_meas
                       "draft_queue_wait_ms", "verification_batch_measured_service_ms"]
 
 
-def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str) -> pd.DataFrame:
+def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_clock: bool = False) -> pd.DataFrame:
     """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier."""
     import asyncio
 
@@ -296,14 +561,16 @@ def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str) -> pd.Dat
 
     monkeypatch.setattr(sim, "load_samples", lambda ds: [
         PromptSample(f"gsm8k-train-{i}", "gsm8k", f"p{i}", ds["max_new_tokens"]) for i in range(ds["num_questions"])])
-    cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
+    if cfg["models"].get("target_verify_mode") == "v1_native":
+        cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
     cfg["experiment"].update(warmup_seconds=2.0, measurement_seconds=20.0)
     path = tmp_path / f"{label}.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     run = sim.EdgeSpecSimulator(str(path))
     run._write_results = lambda: None
     asyncio.run(run.run())
-    return pd.DataFrame(run.records).drop(columns=WALL_CLOCK_COLUMNS)
+    rounds = pd.DataFrame(run.records)
+    return rounds if wall_clock else rounds.drop(columns=WALL_CLOCK_COLUMNS)
 
 
 @pytest.mark.usefixtures("legacy_path")
@@ -482,7 +749,7 @@ def test_submit_new_stages(tmp_path):
         r = _submit(repo, env, stage, "go")
         assert r.returncode == 0, r.stdout + r.stderr
         assert log.read_text(encoding="utf-8").splitlines() == [
-            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --time={time} "
+            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --dependency=singleton --time={time} "
             f"--job-name=s8_{stage}_{job} --output=results/s8/{stage}/jobs/{stage}_{job}_%j.out "
             f"scripts/s8/seq_slots_s8.sh native results/s8/{stage} "
             f"scripts/s8/lists/{stage}_{job}A.txt scripts/s8/lists/{stage}_{job}B.txt" for job, time in jobs]
@@ -490,6 +757,43 @@ def test_submit_new_stages(tmp_path):
     for stage in ("depthpair", "depthgrid"):  # replaced by the tight stages
         r = _submit(repo, env, stage, "go")
         assert r.returncode == 2 and f"unknown stage {stage}" in r.stderr and not log.exists()
+
+
+def test_submit_paper_stages(tmp_path):
+    repo, env = _submit_repo(tmp_path)
+    log = tmp_path / "sbatch.log"
+    env["AUCSPEC_REPO"] = str(repo)
+    expected = {"wisp_fanout_high_load": ("fanout", [("1", "06:00:00"), ("2", "06:00:00")]),
+                "wisp_native_n128": ("native", [("1", "12:00:00")]),
+                "wisp_fanout_grid": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
+                "wisp_native_rest": ("native", [("1", "08:00:00")]),
+                "wisp_native_budget": ("native", [("1", "10:00:00")])}
+    assert tuple(expected) == kc.PAPER_STAGES
+    for stage, (mode, jobs) in expected.items():
+        r = _submit(repo, env, stage)
+        assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
+        r = _submit(repo, env, stage, "go")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert log.read_text(encoding="utf-8").splitlines() == [
+            f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --dependency=singleton --time={time} "
+            f"--job-name=s8_{stage}_{job} --output=results/s8/{stage}/jobs/{stage}_{job}_%j.out "
+            f"scripts/s8/seq_slots_s8.sh {mode} results/s8/{stage} "
+            f"scripts/s8/lists/{stage}_{job}A.txt scripts/s8/lists/{stage}_{job}B.txt" for job, time in jobs]
+        log.unlink()
+
+
+def test_every_job_has_its_own_name():
+    """submit_s8.sh lets a job wait for earlier jobs of its name, so two different jobs may not share a name."""
+    names = [f"s8_{job.stage}_{job.job}" for job in kc.read_stages()]
+    assert len(set(names)) == len(names)
+
+
+def test_readme_commands_name_every_paper_stage():
+    text = (KIT / "README.md").read_text(encoding="utf-8")
+    for stage in kc.PAPER_STAGES:
+        assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
+        assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
+    assert "must end with: PREFLIGHT OK (180 runs)" in text
 
 
 def test_submit_needs_its_own_worktree(tmp_path):
@@ -562,6 +866,7 @@ def _rounds(tag_depth: int = 4) -> pd.DataFrame:
                     "experiment_warmup_end_ms": 30000.0, "experiment_measurement_end_ms": 150000.0,
                     "in_measurement_window": True, "committed_token_ids": "[1, 2]",
                     "proposed_token_ids": "[1]", "committed_text": "x", "goodput_like_extra": 1,
+                    "controller_policy": "fixed_gamma", "verification_scheduler": "fcfs",
                 })
                 rid += 1
     return pd.DataFrame(rows)
@@ -597,7 +902,7 @@ def _write_raw(run_dir: Path, tag: str, df: pd.DataFrame | None = None) -> None:
            "dataset": {"name": "gsm8k", "split": "train"},
            "models": {"target_verify_mode": "v1_native",
                       "target_native_tail": int(m["tail"]) if m and m["tail"] else 8},
-           "controller": {"policy": "fixed_gamma", "fixed_gamma": int(m["depth"]) if m else 4}}
+           "controller": {"policy": "fixed_gamma", "fixed_gamma": int((m and m["depth"]) or 4)}}
     (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     (df if df is not None else _rounds()).to_csv(raw / "label.csv", index=False)
     (raw / "label_artifacts").mkdir()
@@ -711,6 +1016,151 @@ def test_tailscan_package_keeps_tokens_and_both_runs_of_a_setting(tmp_path):
         assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
         sanity = _sanity(members, tag, "tailscan")
         assert sanity["tag"] == tag and sanity["tail"] == "5" and sanity["static_depth"] == "4"
+
+
+def _package_wisp(tmp_path, log_rows: int | None):
+    """Package one wisp run whose decision log has log_rows rows (None: no log)."""
+    tag, df = "fanout_wisp_stop_n64_s1", _rounds()
+    stages, lists, outdir = _fake_stage(tmp_path, "wisp_fanout_high_load", [tag], df)
+    stages.write_text(stages.read_text().replace(" native ", " fanout "), encoding="utf-8")
+    raw = outdir / "runs" / tag / "raw"
+    cfg = yaml.safe_load((raw / "label.yaml").read_text(encoding="utf-8"))
+    cfg["dataset"]["split"] = "test"
+    cfg["verification_batching"] = {"scheduler": "wisp"}
+    (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    if log_rows is not None:
+        pd.DataFrame({"batch_id": range(log_rows), "client_id": 0}).to_csv(raw / "label_artifacts/wisp_decisions.csv", index=False)
+    splits = []
+
+    def catalog(ds, count):
+        splits.append(ds["split"])
+        return PROMPTS[:count]
+
+    status = pr.package_stage("wisp_fanout_high_load", outdir, tmp_path / "packages", stages_file=stages, lists_dir=lists,
+                              catalog_fn=catalog)
+    assert splits == ["test"]   # the catalog comes from the split of the run, not from the split of the other stages
+    members = _members(tmp_path / "packages/s8_wisp_fanout_high_load_all.tar.gz")
+    return status, members, _sanity(members, tag, "wisp_fanout_high_load"), f"s8_wisp_fanout_high_load_all/{tag}/", len(df)
+
+
+@pytest.mark.usefixtures("legacy_path")
+@pytest.mark.parametrize("arm, scheduler", [("static_depth4", "capacity_knapsack"), ("fcfs_depth4", "fcfs"),
+                                            ("lift", "capacity_knapsack")])
+def test_fanout_package_has_one_line_per_round_with_the_client(_simulator, monkeypatch, tmp_path, arm, scheduler):
+    """Rounds of the real simulator for a shipped fan-out line: the package keeps all of them, with the client, the
+    batch, the window flag, the policy and the batch order, so that the rounds of each client can be counted."""
+    tag = f"fanout_{arm}_n48_s1"
+    cfg = crc.config_of_line(*crc.line_of_tag(tag)[1:])
+    df = _simulate(_simulator, monkeypatch, tmp_path, cfg, "run", wall_clock=True)
+    df["prompt"] = "p"
+    status, dest = _package(tmp_path, "wisp_fanout_high_load", [tag], df=df)
+    assert status == 0   # no column of the package is missing in the rounds of the simulator
+    members = _members(dest / "s8_wisp_fanout_high_load_all.tar.gz")
+    packed = pd.read_csv(gzip.open(io.BytesIO(members[f"s8_wisp_fanout_high_load_all/{tag}/rounds_reduced.csv.gz"])))
+    assert list(packed.columns) == pr.REDUCED_COLUMNS + pr.PAPER_COLUMNS
+    assert len(packed) == len(df) > 500 and not packed.duplicated(["client_id", "sample_id", "round_id"]).any()
+    assert set(packed["client_id"]) == set(range(48)) and not packed["client_id"].isna().any()
+    inside = df[df["in_measurement_window"]].groupby("client_id").size()
+    assert packed[packed["in_measurement_window"]].groupby("client_id").size().to_dict() == inside.to_dict()
+    assert packed.groupby("verification_batch_id").size().eq(packed.groupby("verification_batch_id")["verification_batch_size"].first()).all()
+    assert set(packed["verification_scheduler"]) == {scheduler}
+    assert set(packed["controller_policy"]) == {"capacity_dpp" if arm == "lift" else "fixed_gamma"}
+
+
+@pytest.mark.usefixtures("legacy_path")
+@pytest.mark.parametrize("stage", kc.PAPER_STAGES)
+def test_the_simulator_runs_the_wisp_lines_of_every_stage(_simulator, monkeypatch, tmp_path, stage):
+    """Both wisp arms of the first load of each stage, with the YAML of the shipped list line."""
+    job = next(j for j in kc.read_stages() if j.stage == stage)
+    for name in (job.list_a, job.list_b):
+        line = next(line for line in kc.read_list(kc.LISTS_DIR / name) if "--policies wisp" in line)
+        cfg = crc.config_of_line(job.mode, line)
+        df = _simulate(_simulator, monkeypatch, tmp_path, cfg, "run")
+        assert len(df) > 100 and set(df["controller_policy"]) == set(df["verification_scheduler"]) == {"wisp"}
+        assert set(df["client_id"]) == set(range(cfg["simulation"]["num_clients"]))
+        assert df["verification_batch_token_cost"].max() <= cfg["verification_batching"]["verify_token_budget"]
+
+
+def test_package_holds_the_decision_log(tmp_path, capsys):
+    rows = len(_rounds())
+    status, members, sanity, prefix, rounds = _package_wisp(tmp_path, rows)
+    assert status == 0 and "problems" not in capsys.readouterr().out
+    log = pd.read_csv(gzip.open(io.BytesIO(members[prefix + "wisp_decisions.csv.gz"])))
+    assert len(log) == rows == rounds
+    assert sanity["decision_rows"] == sanity["served_requests"] == str(rows) and sanity["problems"] == "none"
+    assert sanity["split"] == "test" and sanity["rows_prompt_not_in_catalog"] == "0" and sanity["static_depth"] == "n/a"
+    for key in sanity:
+        assert not any(word in key for word in OUTCOME_WORDS), key
+
+
+@pytest.mark.parametrize("rows, problem", [(None, "wisp_decisions.csv missing"), (3, "wisp_decisions.csv has 3 rows for")])
+def test_package_reports_a_bad_decision_log(tmp_path, capsys, rows, problem):
+    status, members, sanity, prefix, _ = _package_wisp(tmp_path, rows)
+    assert status == 1 and "packaged exit=0 problems" in capsys.readouterr().out
+    assert problem in sanity["problems"]
+    assert sanity["decision_rows"] == ("missing" if rows is None else str(rows))
+
+
+def test_sanity_reads_the_run_yaml_and_not_the_tag(tmp_path):
+    stage, tag = "wisp_native_n128", "native_static_depth4_n128_tail8_s1"
+    stages, lists, outdir = _fake_stage(tmp_path, stage, [tag])
+    path = outdir / "runs" / tag / "raw/label.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg["models"]["target_native_tail"], cfg["simulation"]["seed"], cfg["dataset"]["split"] = 5, 7, "test"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    pr.package_stage(stage, outdir, tmp_path / "packages", stages_file=stages, lists_dir=lists,
+                     catalog_fn=lambda ds, count: PROMPTS[:count])
+    sanity = _sanity(_members(tmp_path / f"packages/s8_{stage}_all.tar.gz"), tag, stage)
+    assert (sanity["tail"], sanity["seed"], sanity["split"], sanity["num_clients"]) == ("5", "7", "test", str(N))
+
+
+def test_package_keeps_every_column_by_name():
+    """Written out, so that a column dropped from the lists of package_runs.py shows before a run is packed."""
+    assert pr.PAPER_COLUMNS == ["controller_policy", "verification_scheduler"]
+    assert pr.REDUCED_COLUMNS == [
+        "N", "seed", "client_id", "sample_id", "round_id", "population_fingerprint", "verification_batch_id",
+        "verification_batch_size", "verification_batch_token_cost", "verification_batch_service_ms",
+        "verification_batch_measured_service_ms", "selected_gamma", "gamma", "accepted_length", "acceptance_right_censored",
+        "useful_tokens", "generated_for_sample", "max_new_tokens", "reached_eos", "draft_latency_ms", "upload_ms", "download_ms",
+        "server_arrival_ms", "batch_ready_ms", "batch_start_ms", "verify_finish_ms", "client_receive_ms", "wall_clock_time_ms",
+        "rtt_ms", "draft_tokens_per_second", "draft_fixed_latency_ms", "experiment_warmup_end_ms", "experiment_measurement_end_ms",
+        "in_measurement_window"]
+
+
+def test_package_checks_the_depth_of_the_fcfs_arm(tmp_path):
+    tag = "native_fcfs_depth4_n64_tail8_s1"
+    _, dest = _package(tmp_path, "wisp_native_n128", [tag])
+    sanity = _sanity(_members(dest / "s8_wisp_native_n128_all.tar.gz"), tag, "wisp_native_n128")
+    assert sanity["static_depth"] == "4" and sanity["static_rounds_not_fixed_depth_or_last_round_cut"] == "0"
+    assert "decision_rows" not in sanity
+
+
+def test_stages_with_the_same_tag_stay_apart(tmp_path, capsys):
+    """Every stage has its own output folder and tarball, and a run of another stage with the same tag is reported."""
+    tag, stages = "fanout_static_depth4_n64_s1", ("fanout_batchlog", "wisp_fanout_high_load")
+    for stage in stages:
+        (tmp_path / stage).mkdir()
+        stages_file, lists, outdir = _fake_stage(tmp_path / stage, stage, [tag])
+        stages_file.write_text(stages_file.read_text().replace(" native ", " fanout "), encoding="utf-8")
+        path = outdir / "runs" / tag / "raw/label.yaml"
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cfg["simulation"]["output_csv"] = f"results/s8/{stage}/runs/{tag}/raw/label.csv"
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    def package(stage, outdir_stage, dest):
+        base = tmp_path / stage
+        return pr.package_stage(stage, tmp_path / outdir_stage / "out", tmp_path / dest, stages_file=base / "stages.txt",
+                                lists_dir=base / "lists", catalog_fn=lambda ds, count: PROMPTS[:count])
+
+    assert [package(stage, stage, "packages") for stage in stages] == [0, 0]   # two tarballs side by side in one folder
+    for stage in stages:
+        sanity = _sanity(_members(tmp_path / f"packages/s8_{stage}_all.tar.gz"), tag, stage)
+        assert (sanity["stage"], sanity["tag"], sanity["problems"]) == (stage, tag, "none")
+    capsys.readouterr()
+    assert package(stages[1], stages[0], "mixed") == 1   # the output folder of the other stage
+    assert capsys.readouterr().out.startswith(f"{tag} packaged exit=0 problems")
+    sanity = _sanity(_members(tmp_path / f"mixed/s8_{stages[1]}_all.tar.gz"), tag, stages[1])
+    assert sanity["problems"] == f"the run was not written for stage {stages[1]}"
 
 
 def test_missing_run_and_existing_tarball(tmp_path, capsys):
@@ -833,6 +1283,35 @@ def test_tree_clean_ignores_only_the_kit_output(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert kc.git_tree_clean(plain) == "unknown"            # not a repository: never reported clean
+
+
+def test_tree_stays_clean_while_a_stage_is_checked(tmp_path):
+    """A job may start while submit_s8.sh checks the next stage in the same worktree: at every line that the check or
+    compare_run_config.py builds, the tree must read clean."""
+    repo, _ = _submit_repo(tmp_path)
+    (repo / "results/old.txt").write_text("tracked result\n", encoding="utf-8")
+    shutil.copy2(REPO / ".gitignore", repo)
+    _git_repo(repo)
+    script = '''
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "scripts/s8")
+import compare_run_config as crc, preflight as pf, s8_common as kc
+build, seen = pf.YamlBuilder.build, []
+def watched(self, words):
+    out = build(self, words)
+    seen.append((kc.git_tree_clean(kc.REPO_ROOT), len(list(self.scratch.rglob("*.json"))) > 0))
+    return out
+pf.YamlBuilder.build = watched
+assert pf.main(["--split-rows", "7473", "--stage", "wisp_native_n128"]) == 0
+checked = len(seen)
+crc.config_of_line(*crc.line_of_tag("native_lift_n128_tail8_s1")[1:])
+print(checked >= 15, len(seen) - checked, set(seen))
+'''
+    r = subprocess.run([sys.executable, "-c", script], cwd=str(repo), capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == "True 1 {(True, True)}"
+    assert not list((repo / "results").rglob(".s8-*"))
 
 
 @pytest.mark.parametrize("stray", [False, True])
