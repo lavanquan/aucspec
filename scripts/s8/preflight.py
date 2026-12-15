@@ -351,8 +351,8 @@ class Preflight:
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
-        if m["x"]:    # a wisp arm at its second target rate
-            x = kc.WISP_SECOND_X.get((mode, n), {}).get(m["wisp"])
+        if m["x"]:    # an arm at its second target rate
+            x = kc.second_x(mode, n, arm)
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return

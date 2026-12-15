@@ -3,7 +3,7 @@
 Every setting of these runs is in one of two places:
 
 * reference/arm_lines_paper_rows.txt: the arguments of each arm, one line per verifier and arm;
-* s8_common.py: x by N, the second target rate of the wisp arms, the prompt layout, the tail, and the constants of
+* s8_common.py: x by N, the second target rates of the wisp arms and of lift, the prompt layout, the tail, and the constants of
   scheduler wisp.
 
 To change a setting, edit it there and write the lists again:
@@ -23,9 +23,9 @@ import s8_common as kc  # noqa: E402
 
 STOP, NO_STOP = "wisp_stop", "wisp_nostop"
 LIFT, STATIC, FCFS = "lift", "static_depth4", "fcfs_depth4"
-STOP_X, NO_STOP_X = STOP + " x", NO_STOP + " x"    # the arm at its second target rate
+STOP_X, NO_STOP_X, LIFT_X = STOP + " x", NO_STOP + " x", LIFT + " x"    # the arm at its second target rate
 # (arm, seed) in slot A and slot B. Runs of one row are side by side, and the arms change sides from seed to seed.
-FIRST_HALF, SECOND_HALF = (STOP, FCFS, STATIC, STOP_X), (LIFT, NO_STOP, NO_STOP_X)
+FIRST_HALF, SECOND_HALF = (STOP, FCFS, STATIC, STOP_X), (LIFT, NO_STOP, NO_STOP_X, LIFT_X)
 ALL_ARMS = ([*((arm, 1) for arm in FIRST_HALF), *((arm, 2) for arm in SECOND_HALF), *((arm, 3) for arm in FIRST_HALF)],
             [*((arm, 1) for arm in SECOND_HALF), *((arm, 2) for arm in FIRST_HALF), *((arm, 3) for arm in SECOND_HALF)])
 TWO_ARMS = ([(STOP, 1), (NO_STOP, 2), (STOP, 3)], [(NO_STOP, 1), (STOP, 2), (NO_STOP, 3)])
@@ -42,10 +42,11 @@ JOBS = {
 
 
 def runs_of_slot(mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
-    """The runs of one slot at one load. Loads with two arms also get the second target rates of their arms, each such run in
-    the other slot than the same arm and seed at its first target rate, and LIFT in the slot of the arm with the stop."""
+    """The runs of one slot at one load. With all arms, a run at a second target rate is left out where its arm has none.
+    Loads with two arms also get the second target rates of their arms, each such run in the other slot than the same arm
+    and seed at its first target rate, and LIFT in the slot of the arm with the stop."""
     if order not in TWO_ARMS:
-        return order
+        return [(arm, seed) for arm, seed in order if " " not in arm or kc.second_x(mode, n, arm.split()[0]) is not None]
     second = kc.WISP_SECOND_X.get((mode, n), {})
     runs = []
     for arm, seed in order:
@@ -58,7 +59,7 @@ def runs_of_slot(mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[
 def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, seed: int) -> str:
     """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
     arm, _, second = arm.partition(" ")
-    x = kc.WISP_SECOND_X[mode, n][arm] if second else kc.paper_x(mode, n, arm)
+    x = kc.second_x(mode, n, arm) if second else kc.paper_x(mode, n, arm)
     words, = reference[kc.paper_reference_key(mode, arm)]
     if arm in (STOP, NO_STOP):
         times = ",".join(str(t) for t in kc.WISP_BATCH_TIME_MS[mode])

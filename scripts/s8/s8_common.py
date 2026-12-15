@@ -67,6 +67,8 @@ WISP_SECOND_X = {
     ("fanout", 32): {"wisp_stop": 11.4},
     ("fanout", 24): {"wisp_stop": 9.48},
 }
+# Second target rate of lift, in the tag in the same way. Lift runs there with its own settings otherwise.
+LIFT_SECOND_X = {("fanout", 64): 6.12, ("fanout", 48): 6.96}
 PAPER_DEPTH = 4
 PAPER_TAIL = 8
 PAPER_BUDGET = 100
@@ -118,6 +120,13 @@ def paper_x(mode: str, n: int, arm: str) -> float | None:
     """Target rate x of an arm in the rows of the paper. None if there is no row at this load."""
     fixed = arm.startswith(("static_", "fcfs_"))
     return PAPER_X_FIXED_DEPTH.get((mode, n), PAPER_X[mode].get(n)) if fixed else PAPER_X[mode].get(n)
+
+
+def second_x(mode: str, n: int, arm: str) -> float | None:
+    """Second target rate of an arm at a load. None if the arm has none there."""
+    if arm == "lift":
+        return LIFT_SECOND_X.get((mode, n))
+    return WISP_SECOND_X.get((mode, n), {}).get(arm)
 
 
 def paper_reference_key(mode: str, arm: str) -> str:
