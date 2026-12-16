@@ -3,8 +3,8 @@
 Every setting of these runs is in one of two places:
 
 * reference/arm_lines_paper_rows.txt: the arguments of each arm, one line per verifier and arm;
-* s8_common.py: x by N, the second target rates of the wisp arms and of lift, the prompt layout, the tail, and the constants of
-  scheduler wisp.
+* s8_common.py: x by N, the second target rates of the wisp arms and of lift (also those of lift in one stage only), the
+  prompt layout, the tail, and the constants of scheduler wisp.
 
 To change a setting, edit it there and write the lists again:
 
@@ -29,6 +29,10 @@ FIRST_HALF, SECOND_HALF = (STOP, FCFS, STATIC, STOP_X), (LIFT, NO_STOP, NO_STOP_
 ALL_ARMS = ([*((arm, 1) for arm in FIRST_HALF), *((arm, 2) for arm in SECOND_HALF), *((arm, 3) for arm in FIRST_HALF)],
             [*((arm, 1) for arm in SECOND_HALF), *((arm, 2) for arm in FIRST_HALF), *((arm, 3) for arm in SECOND_HALF)])
 TWO_ARMS = ([(STOP, 1), (NO_STOP, 2), (STOP, 3)], [(NO_STOP, 1), (STOP, 2), (NO_STOP, 3)])
+# lift at its first and at its second target rate, and the arm with the stop at its second. The three runs of a seed are
+# spread over both slots, and the slots change sides from load to load (slot_orders), so that each slot of a job holds
+# the same number of runs of each arm.
+LIFT_TARGETS = ([(LIFT, 1), (STOP_X, 1), (LIFT_X, 2), (LIFT, 3), (STOP_X, 3)], [(LIFT_X, 1), (LIFT, 2), (STOP_X, 2), (LIFT_X, 3)])
 LIFT_TOO = [("fanout", n) for n in (56, 40, 32, 24)]    # loads of TWO_ARMS where LIFT runs as well
 # (stage, job): verifier, loads N in order, slots
 JOBS = {
@@ -38,15 +42,22 @@ JOBS = {
     ("wisp_fanout_grid", 1): ("fanout", [56, 32, 16, 8, 2], TWO_ARMS),
     ("wisp_fanout_grid", 2): ("fanout", [40, 24, 12, 4, 1], TWO_ARMS),
     ("wisp_native_rest", 1): ("native", [64, 16], TWO_ARMS),
+    ("wisp_fanout_mid_load", 1): ("fanout", [56, 32], LIFT_TARGETS),
+    ("wisp_fanout_mid_load", 2): ("fanout", [40, 24], LIFT_TARGETS),
 }
 
 
-def runs_of_slot(mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
+def slot_orders(slots: tuple[list[tuple[str, int]], list[tuple[str, int]]], index: int) -> tuple[list[tuple[str, int]], ...]:
+    """The orders of slots A and B at the load with this index in its job. Only the slots of LIFT_TARGETS change sides."""
+    return slots[::-1] if slots is LIFT_TARGETS and index % 2 else slots
+
+
+def runs_of_slot(stage: str, mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[str, int]]:
     """The runs of one slot at one load. With all arms, a run at a second target rate is left out where its arm has none.
     Loads with two arms also get the second target rates of their arms, each such run in the other slot than the same arm
     and seed at its first target rate, and LIFT in the slot of the arm with the stop."""
     if order not in TWO_ARMS:
-        return [(arm, seed) for arm, seed in order if " " not in arm or kc.second_x(mode, n, arm.split()[0]) is not None]
+        return [(arm, seed) for arm, seed in order if " " not in arm or kc.second_x(mode, n, arm.split()[0], stage) is not None]
     second = kc.WISP_SECOND_X.get((mode, n), {})
     runs = []
     for arm, seed in order:
@@ -56,10 +67,10 @@ def runs_of_slot(mode: str, n: int, order: list[tuple[str, int]]) -> list[tuple[
     return runs
 
 
-def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, seed: int) -> str:
+def list_line(reference: dict[str, list[str]], stage: str, mode: str, arm: str, n: int, seed: int) -> str:
     """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
     arm, _, second = arm.partition(" ")
-    x = kc.second_x(mode, n, arm) if second else kc.paper_x(mode, n, arm)
+    x = kc.second_x(mode, n, arm, stage) if second else kc.paper_x(mode, n, arm)
     words, = reference[kc.paper_reference_key(mode, arm)]
     if arm in (STOP, NO_STOP):
         times = ",".join(str(t) for t in kc.WISP_BATCH_TIME_MS[mode])
@@ -80,9 +91,10 @@ def list_line(reference: dict[str, list[str]], mode: str, arm: str, n: int, seed
 def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
     """File name -> content of every list."""
     reference = kc.read_reference(reference_file)
-    return {f"{stage}_{job}{slot}.txt": "".join(list_line(reference, mode, arm, n, seed) + "\n"
-                                               for n in loads for arm, seed in runs_of_slot(mode, n, order))
-            for (stage, job), (mode, loads, slots) in JOBS.items() for slot, order in zip("AB", slots)}
+    return {f"{stage}_{job}{slot}.txt": "".join(list_line(reference, stage, mode, arm, n, seed) + "\n"
+                                               for index, n in enumerate(loads)
+                                               for arm, seed in runs_of_slot(stage, mode, n, slot_orders(slots, index)[side]))
+            for (stage, job), (mode, loads, slots) in JOBS.items() for side, slot in enumerate("AB")}
 
 
 def main(argv: list[str] | None = None) -> int:

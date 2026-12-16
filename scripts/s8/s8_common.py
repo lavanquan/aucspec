@@ -53,7 +53,7 @@ TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slowe
 # Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
 # each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
 # above belong to the other stages.
-PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest")
+PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest", "wisp_fanout_mid_load")
 PAPER_SPLIT = "test"
 PAPER_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
@@ -74,6 +74,11 @@ WISP_SECOND_X = {
 }
 # Second target rate of lift, in the tag in the same way. Lift runs there with its own settings otherwise.
 LIFT_SECOND_X = {("fanout", 64): 6.12, ("fanout", 48): 6.96}
+# Second target rate of lift in one stage only, by stage and load, in the tag in the same way. In such a stage lift has
+# these and none of LIFT_SECOND_X; the other stages never have them. Each value is the exact decimal of its list line.
+LIFT_STAGE_X = {
+    "wisp_fanout_mid_load": {("fanout", 56): 6.48, ("fanout", 40): 9.45, ("fanout", 32): 9.12, ("fanout", 24): 11.85},
+}
 PAPER_DEPTH = 4
 PAPER_TAIL = 8
 PAPER_BUDGET = 100
@@ -185,10 +190,10 @@ def paper_x(mode: str, n: int, arm: str) -> float | None:
     return PAPER_X_FIXED_DEPTH.get((mode, n), PAPER_X[mode].get(n)) if fixed else PAPER_X[mode].get(n)
 
 
-def second_x(mode: str, n: int, arm: str) -> float | None:
-    """Second target rate of an arm at a load. None if the arm has none there."""
+def second_x(mode: str, n: int, arm: str, stage: str | None = None) -> float | None:
+    """Second target rate of an arm at a load, in the given stage. None if the arm has none there."""
     if arm == "lift":
-        return LIFT_SECOND_X.get((mode, n))
+        return LIFT_STAGE_X[stage].get((mode, n)) if stage in LIFT_STAGE_X else LIFT_SECOND_X.get((mode, n))
     return WISP_SECOND_X.get((mode, n), {}).get(arm)
 
 

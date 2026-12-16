@@ -1,9 +1,10 @@
 # s8 runs: launch kit
 
-This file has two sections for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again, no
-run** is for two stages that ran already: it packs them again and starts no job. **Second model pair, slower devices**
-has four new stages. Part 1 is for the four stages of the branch `s8-runs-5`. Part 2 is the README of the branch
-`s8-runs-2`, kept for its stages and for the steps after a failed run. Part 3 is the README of `s8-runs-4`.
+This file has three sections for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again,
+no run** is for two stages that ran already: it packs them again and starts no job. **Second model pair, slower
+devices** has four new stages. **Fan-out at N = 24 to 56** has one new stage. Part 1 is for the four stages of the
+branch `s8-runs-5`. Part 2 is the README of the branch `s8-runs-2`, kept for its stages and for the steps after a failed
+run. Part 3 is the README of `s8-runs-4`.
 
 ## Pack again, no run
 
@@ -137,6 +138,89 @@ path of a run and in its `sanity.txt` keeps them apart.
 | 2 | `native_static_depth6_n32_tail7_pair2_slow1.5_s2` | `native_static_depth2_n32_tail3_pair2_slow1.5_s2` |
 | 3 | `native_static_depth2_n32_tail3_pair2_slow1.5_s3` | `native_static_depth6_n32_tail7_pair2_slow1.5_s3` |
 
+## Fan-out at N = 24 to 56
+
+One stage, `wisp_fanout_mid_load`, with the settings of the rows of the paper (Part 1): 36 runs in two jobs. It runs
+from the worktree `wt_s8f` of this branch (section Pack again, no run, step 1), and it does not depend on any other run.
+
+### 1. In every new shell, before any other command of this section
+
+```bash
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8f
+cd "$AUCSPEC_REPO"
+```
+
+### 2. Run
+
+```bash
+bash scripts/s8/submit_s8.sh wisp_fanout_mid_load go   # 2 jobs, 36 runs, time limit 10 h each
+```
+
+Submit the stage once. Please do not stop it once it has started. The command first checks the stage, and submits nothing
+if the check fails. It must print `PREFLIGHT OK (36 runs)`.
+
+When a job has ended, the file `results/s8/wisp_fanout_mid_load/jobs/wisp_fanout_mid_load_<job>_<jobid>.out` holds one
+line `<tag> exit=0` per run and `=== SEQ_SLOTS_S8_DONE ===`. When both jobs have ended:
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_mid_load --population <population file>
+```
+
+`<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
+
+### 3. What to send back
+
+* `results/s8/packages/s8_wisp_fanout_mid_load_all.tar.gz` and its `.sha256` file, unopened.
+* The job output files `results/s8/wisp_fanout_mid_load/jobs/*.out`.
+
+Please keep the raw rounds CSVs (`results/s8/wisp_fanout_mid_load/runs/`), and please do not quote numbers from any file
+or log in chat. If a run fails, see section 5 of Part 3 and wait for an answer before rerunning anything.
+
+### 4. The runs
+
+Fan-out verifier, GSM8K test split, a token budget of 100 and at most 32 requests per batch, 30 s warmup and 120 s
+window, seeds 1 to 3, as in `wisp_fanout_grid`. At each load three arms: `lift` at the x of its row, `lift` at a second
+target rate, and `wisp_stop` at its second target rate. A second target rate stands in the tag (for example `_x6.48`).
+
+| N | x of `lift` | Second target rate of `lift` | Second target rate of `wisp_stop` |
+|---|---|---|---|
+| 56 | 5.4 | 6.48 | 9.72 |
+| 40 | 6.3 | 9.45 | 9.45 |
+| 32 | 7.6 | 9.12 | 11.4 |
+| 24 | 7.9 | 11.85 | 9.48 |
+
+The lines of `lift` at the x of its row and of `wisp_stop` are the lines of `wisp_fanout_grid` with the same tags; the
+stage in the path of a run and in its `sanity.txt` keeps them apart. The line of `lift` at a second target rate is the
+line of `lift` at the same load and seed with the tag and the x changed, and nothing else.
+
+Job 1 (N = 56, then N = 32):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `fanout_lift_n56_s1` | `fanout_lift_n56_x6.48_s1` |
+| 2 | `fanout_wisp_stop_n56_x9.72_s1` | `fanout_lift_n56_s2` |
+| 3 | `fanout_lift_n56_x6.48_s2` | `fanout_wisp_stop_n56_x9.72_s2` |
+| 4 | `fanout_lift_n56_s3` | `fanout_lift_n56_x6.48_s3` |
+| 5 | `fanout_wisp_stop_n56_x9.72_s3` | `fanout_lift_n32_s1` |
+| 6 | `fanout_lift_n32_x9.12_s1` | `fanout_wisp_stop_n32_x11.4_s1` |
+| 7 | `fanout_lift_n32_s2` | `fanout_lift_n32_x9.12_s2` |
+| 8 | `fanout_wisp_stop_n32_x11.4_s2` | `fanout_lift_n32_s3` |
+| 9 | `fanout_lift_n32_x9.12_s3` | `fanout_wisp_stop_n32_x11.4_s3` |
+
+Job 2 (N = 40, then N = 24):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `fanout_lift_n40_s1` | `fanout_lift_n40_x9.45_s1` |
+| 2 | `fanout_wisp_stop_n40_x9.45_s1` | `fanout_lift_n40_s2` |
+| 3 | `fanout_lift_n40_x9.45_s2` | `fanout_wisp_stop_n40_x9.45_s2` |
+| 4 | `fanout_lift_n40_s3` | `fanout_lift_n40_x9.45_s3` |
+| 5 | `fanout_wisp_stop_n40_x9.45_s3` | `fanout_lift_n24_s1` |
+| 6 | `fanout_lift_n24_x11.85_s1` | `fanout_wisp_stop_n24_x9.48_s1` |
+| 7 | `fanout_lift_n24_s2` | `fanout_lift_n24_x11.85_s2` |
+| 8 | `fanout_wisp_stop_n24_x9.48_s2` | `fanout_lift_n24_s3` |
+| 9 | `fanout_lift_n24_x11.85_s3` | `fanout_wisp_stop_n24_x9.48_s3` |
+
 ## Part 1: rerun of the WISP-S rows
 
 In this branch the stages `wisp_fanout_grid` and `wisp_native_rest` are only packed again (section Pack again, no run),
@@ -171,7 +255,7 @@ cd "$AUCSPEC_REPO"
 Then check all lists. This starts no job:
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (179 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (215 runs)
 ```
 
 If preflight gives another number, `AUCSPEC_REPO` still names another worktree.

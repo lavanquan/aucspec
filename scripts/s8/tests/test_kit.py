@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (179 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (215 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (179 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (215 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (278 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (314 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -89,9 +89,10 @@ def test_shipped_lists_follow_the_stage_table():
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
         "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12, "pair2_agreement": 1, "pair2_batchtime": 8,
         "slower_devices": 18, "pair2_depths": 12, "pair2_curve_n16": 8, "pair2_depths_n32": 6, "pair2_curve_n32": 6,
-        "wisp_fanout_high_load": 48, "wisp_native_n128": 21, "wisp_fanout_grid": 87, "wisp_native_rest": 12}
+        "wisp_fanout_high_load": 48, "wisp_native_n128": 21, "wisp_fanout_grid": 87, "wisp_native_rest": 12,
+        "wisp_fanout_mid_load": 36}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 110
-    assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 168
+    assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 204
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
     assert "_n56_" in kc.tag_of(kc.split_words(first_b))     # with a busy companion from the start
@@ -273,11 +274,96 @@ def test_paper_lists_come_from_the_reference_file(tmp_path):
                if line not in kc.read_list(kc.LISTS_DIR / path.name)]
     assert sorted(kc.tag_of(line.split()) for line in changed) == sorted(
         [f"fanout_lift_n{n}_s{s}" for n in (24, 32, 40, 48, 56, 64) for s in (1, 2, 3)]
-        + [f"fanout_lift_n{n}_x{x}_s{s}" for n, x in ((48, 6.96), (64, 6.12)) for s in (1, 2, 3)])
+        + [f"fanout_lift_n{n}_x{x}_s{s}" for n, x in ((48, 6.96), (64, 6.12)) for s in (1, 2, 3)]
+        + [f"fanout_lift_n{n}_s{s}" for n in (24, 32, 40, 56) for s in (1, 2, 3)]            # in wisp_fanout_mid_load too
+        + [f"fanout_lift_n{n}_x{x}_s{s}" for n, x in MID_LOAD_LIFT_X.items() for s in (1, 2, 3)])
     stage = ["--split-rows", "7473", "--stage", "wisp_fanout_high_load", "--lists-dir", str(lists)]
     assert run_preflight(*stage, "--paper-reference-file", str(reference)).returncode == 0
     r = run_preflight(*stage)   # against the shipped reference file, the same lists fail
     assert r.returncode == 1 and "controller.V = 900" in r.stdout
+
+
+MID_LOAD = "wisp_fanout_mid_load"
+MID_LOAD_WISP_X = {56: "9.72", 40: "9.45", 32: "11.4", 24: "9.48"}
+
+
+def _lines_by_tag(stage: str) -> dict[str, tuple[str, str, str]]:
+    """tag -> (job, slot, list line as it stands in the file) of every run of a stage."""
+    out = {}
+    for job in (j for j in kc.read_stages() if j.stage == stage):
+        for slot, name in zip("AB", (job.list_a, job.list_b), strict=True):
+            for line in (kc.LISTS_DIR / name).read_text(encoding="utf-8").splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    tag = kc.tag_of(kc.split_words(line))
+                    assert tag not in out, tag
+                    out[tag] = (job.job, slot, line)
+    return out
+
+
+def test_mid_load_jobs_and_slots():
+    """Two fan-out jobs with gate go and the time limit of wisp_fanout_grid. Job 1 holds N = 56 and 32, job 2 N = 40 and 24.
+    At each load and seed: lift at the x of its row, lift at its second target rate and wisp_stop at its second target
+    rate. The three runs of a seed are in both slots, the slots change sides from load to load, and each slot of a job
+    holds three runs of each arm."""
+    jobs = [j for j in kc.read_stages() if j.stage == MID_LOAD]
+    assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in jobs] == [
+        (job, "fanout", "10:00:00", "go", f"{MID_LOAD}_{job}A.txt", f"{MID_LOAD}_{job}B.txt") for job in ("1", "2")]
+    loads = {"1": (56, 32), "2": (40, 24)}
+
+    def tag(arm, n, seed):
+        return {"own": f"fanout_lift_n{n}_s{seed}", "second": f"fanout_lift_n{n}_x{MID_LOAD_LIFT_X[n]}_s{seed}",
+                "wisp": f"fanout_wisp_stop_n{n}_x{MID_LOAD_WISP_X[n]}_s{seed}"}[arm]
+
+    first = ([("own", 1), ("wisp", 1), ("second", 2), ("own", 3), ("wisp", 3)], [("second", 1), ("own", 2), ("wisp", 2), ("second", 3)])
+    runs = _lines_by_tag(MID_LOAD)
+    for job, (one, two) in loads.items():
+        for side, slot in enumerate("AB"):
+            shown = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / f"{MID_LOAD}_{job}{slot}.txt")]
+            assert shown == [tag(arm, one, seed) for arm, seed in first[side]] + [tag(arm, two, seed) for arm, seed in first[1 - side]]
+            assert len(shown) == 9
+            arms = [arm for arm in ("own", "second", "wisp") for n in (one, two) for seed in (1, 2, 3) if tag(arm, n, seed) in shown]
+            assert sorted(arms) == sorted(["own", "second", "wisp"] * 3), (job, slot)
+        for n in (one, two):
+            for seed in (1, 2, 3):
+                assert {runs[tag(arm, n, seed)][:2] for arm in ("own", "second", "wisp")} == {(job, "A"), (job, "B")}
+    assert len(runs) == 36 and {j for j, _, _ in runs.values()} == {"1", "2"}
+    assert sum(j == "1" for j, _, _ in runs.values()) == 18
+
+
+def test_mid_load_lines_are_the_grid_lines_with_the_target_of_lift_changed():
+    """lift at the x of its row and wisp_stop: the line of wisp_fanout_grid with the same tag, byte for byte. lift at its
+    second target rate: the line of lift at that load and seed with --tag and --cells changed and nothing else, the target
+    written as its two-place decimal, which is also the form that preflight compares with the tag."""
+    grid = {tag: line for tag, (_, _, line) in _lines_by_tag("wisp_fanout_grid").items()}
+    second = 0
+    for tag, (_, _, line) in _lines_by_tag(MID_LOAD).items():
+        m = kc.TAG_RE.match(tag)
+        if not (m["lift"] and m["x"]):
+            assert line == grid[tag], tag
+            continue
+        second += 1
+        n, seed, x = int(m["n"]), m["seed"], MID_LOAD_LIFT_X[int(m["n"])]
+        source, words = grid[f"fanout_lift_n{n}_s{seed}"].split(" "), line.split(" ")
+        assert len(words) == len(source)
+        assert [(source[i - 1], a, b) for i, (a, b) in enumerate(zip(source, words, strict=True)) if a != b] == [
+            ("--tag", f"fanout_lift_n{n}_s{seed}", tag), ("--cells", f"{ROW_X['fanout'][n]}:{n}", f"{x}:{n}")]
+        assert m["x"] == x == f"{float(x):g}" == f"{kc.second_x('fanout', n, 'lift', MID_LOAD):g}"
+    assert second == 12
+
+
+def test_lift_target_of_one_stage_only():
+    """The second target rates of lift in wisp_fanout_mid_load are the exact decimals, in that stage only. The other stages
+    keep theirs, and the stage takes none of theirs."""
+    assert kc.LIFT_STAGE_X == ROW_STAGE_LIFT_X and set(kc.LIFT_STAGE_X) <= set(kc.PAPER_STAGES)
+    assert ROW_STAGE_LIFT_X[MID_LOAD]["fanout", 24] != 1.5 * 7.9    # a product in floating point is another number
+    for n, x in MID_LOAD_LIFT_X.items():
+        assert kc.second_x("fanout", n, "lift", MID_LOAD) == float(x)
+        for stage in (None, *(s for s in kc.PAPER_STAGES if s != MID_LOAD)):
+            assert kc.second_x("fanout", n, "lift", stage) is None
+        assert kc.second_x("fanout", n, "wisp_stop", MID_LOAD) == kc.second_x("fanout", n, "wisp_stop") == float(MID_LOAD_WISP_X[n])
+    for n, x in ((48, 6.96), (64, 6.12)):
+        assert kc.second_x("fanout", n, "lift") == x and kc.second_x("fanout", n, "lift", MID_LOAD) is None
+    assert kc.LIFT_SECOND_X == {("fanout", 64): 6.12, ("fanout", 48): 6.96}
 
 
 @pytest.fixture
@@ -323,6 +409,10 @@ SHARED_TAGS = {   # tags that stand in two stages: in each stage the run has oth
     "fanout_static_depth4_n64_s1": ["fanout_batchlog", "wisp_fanout_high_load"],
     "native_static_depth4_n16_tail5_pair2_slow1.5_s1": ["pair2_depths", "pair2_curve_n16"],
     "native_static_depth4_n16_tail5_pair2_slow1.5_s2": ["pair2_depths", "pair2_curve_n16"],
+    # lift at the x of its row and wisp_stop at its second target rate, the same lines in both stages
+    **{f"fanout_{arm}_n{n}{x}_s{seed}": ["wisp_fanout_grid", "wisp_fanout_mid_load"]
+       for n, wisp_x in ((56, "9.72"), (40, "9.45"), (32, "11.4"), (24, "9.48")) for seed in (1, 2, 3)
+       for arm, x in (("lift", ""), ("wisp_stop", f"_x{wisp_x}"))},
 }
 
 
@@ -403,6 +493,9 @@ ROW_SECOND_X = {("fanout", 64): {"wisp_stop": 6.12, "wisp_nostop": 6.12, "lift":
                 ("fanout", 48): {"wisp_stop": 10.44, "wisp_nostop": 6.96, "lift": 6.96},
                 ("native", 128): {"wisp_stop": 10, "wisp_nostop": 10}, ("fanout", 56): {"wisp_stop": 9.72, "wisp_nostop": 9.72},
                 ("fanout", 40): {"wisp_stop": 9.45}, ("fanout", 32): {"wisp_stop": 11.4}, ("fanout", 24): {"wisp_stop": 9.48}}
+# lift at a second target rate in one stage only, by load
+MID_LOAD_LIFT_X = {56: "6.48", 40: "9.45", 32: "9.12", 24: "11.85"}
+ROW_STAGE_LIFT_X = {"wisp_fanout_mid_load": {("fanout", n): float(x) for n, x in MID_LOAD_LIFT_X.items()}}
 ROW_QUESTIONS = {1: (80, 16), 2: (80, 16), 4: (80, 16), 8: (80, 16), 12: (80, 16), 16: (80, 16), 24: (50, 24), 32: (20, 64),
                  40: (20, 64), 48: (20, 64), 56: (20, 64), 64: (20, 64), 128: (10, 128)}
 ROW_VERIFIER = {"fanout": ("prefix_fanout", 2.15, [42.0, 0.0, 2.15]), "native": ("v1_native", 0.03, [20.0, 3.86, 0.03])}
@@ -424,7 +517,10 @@ def test_settings_of_every_run_of_the_paper_stages(stage):
             m = kc.TAG_RE.match(tag)
             n, mode = int(m["n"]), m["mode"]
             (questions, clients), (verify_mode, theta, batch_time) = ROW_QUESTIONS[n], ROW_VERIFIER[mode]
-            x = ROW_SECOND_X[mode, n][m["wisp"] or "lift"] if m["x"] else ROW_X[mode][n]
+            if m["x"] and m["lift"] and stage in ROW_STAGE_LIFT_X:
+                x = ROW_STAGE_LIFT_X[stage][mode, n]
+            else:
+                x = ROW_SECOND_X[mode, n][m["wisp"] or "lift"] if m["x"] else ROW_X[mode][n]
             if m["fixed"]:
                 x = ROW_X_FIXED_DEPTH.get((mode, n), x)
             want = {
@@ -447,6 +543,7 @@ def test_settings_of_every_run_of_the_paper_stages(stage):
 
 HIGH, N48, N128 = "wisp_fanout_high_load_1A.txt", "wisp_fanout_high_load_2A.txt", "wisp_native_n128_1A.txt"
 N48B = "wisp_fanout_high_load_2B.txt"
+MID1A, MID2A = "wisp_fanout_mid_load_1A.txt", "wisp_fanout_mid_load_2A.txt"
 BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
     "wrong x": (HIGH, 0, lambda s: s.replace("--cells 5.1:64", "--cells 5.2:64"), "simulation.min_interactivity_tps = 5.2"),
     "x of another arm": (HIGH, 1, lambda s: s.replace("--cells 4.0:64", "--cells 5.1:64"), "simulation.min_interactivity_tps = 5.1"),
@@ -485,6 +582,13 @@ BROKEN_PAPER = {   # case: (list, line number, edit, part of the message)
     "window changed": (HIGH, 0, lambda s: s + " --measurement-seconds 60", "experiment.measurement_seconds"),
     "repeat tag": (HIGH, 0, lambda s: s.replace("_s1 ", "_s1_repeat "), "each once"),
     "fan-out tag in a native stage": (N128, 0, lambda s: s.replace("native_", "fanout_").replace("_tail8", ""), "tag says fanout"),
+    # lift at the second target rate of wisp_fanout_mid_load: list 1A line 2 is N = 56, seed 2; list 2A line 5 is N = 24, seed 1
+    "the other candidate of lift": (MID1A, 2, lambda s: s.replace("_x6.48_s2 --cells 6.48:", "_x8.1_s2 --cells 8.1:"), "tag says x = 8.1, the second target rate of this arm and load is 6.48"),
+    "target of lift as a product": (MID2A, 5, lambda s: s.replace("--cells 11.85:", "--cells 11.850000000000001:"), "simulation.min_interactivity_tps = 11.850000000000001"),
+    "target of lift in the stage with the x of its row": (MID2A, 5, lambda s: s.replace("--cells 11.85:", "--cells 7.9:"), "min_interactivity_tps = 7.9"),
+    "target of lift in the stage without its tag": (MID2A, 5, lambda s: s.replace("_x11.85_s1", "_s1_repeat"), "min_interactivity_tps = 11.85"),
+    "target of lift of the stage in another stage": ("wisp_fanout_grid_1A.txt", 2, lambda s: s.replace("fanout_lift_n56_s1 --cells 5.4:", "fanout_lift_n56_x6.48_s1 --cells 6.48:"), "this arm and load is None"),
+    "second target of lift of the other stages in the stage": (MID1A, 2, lambda s: s.replace("_n56_x6.48_s2 --cells 6.48:56", "_n48_x6.96_s2 --cells 6.96:48"), "this arm and load is None"),
 }
 
 
@@ -1080,6 +1184,31 @@ def test_readme_second_pair_slower_devices():
     assert "13.333333333333334 to 40.0 tokens/s" in text
 
 
+def test_readme_mid_load():
+    """The command, check, time limit, targets and tables of the section are those of stages.txt, of s8_common and of the
+    lists."""
+    text = _readme_section("## Fan-out at N = 24 to 56")
+    jobs = [j for j in kc.read_stages() if j.stage == MID_LOAD]
+    lines = [line.split("#")[0].strip() for line in text.splitlines()]
+    repack = [line.strip() for line in _readme_section("## Pack again, no run").splitlines()]
+    new = next(line.split()[3] for line in repack if line.startswith("git worktree add "))
+    assert [line for line in lines if line.startswith("export AUCSPEC_REPO=")] == [f"export AUCSPEC_REPO={new}"]
+    assert re.findall(r"^bash scripts/s8/submit_s8.sh (\S+) go +# (\d+) jobs, (\d+) runs, time limit (\d+) h each$", text, re.M) == [
+        (MID_LOAD, str(len(jobs)), "36", "10")]
+    assert {job.time for job in jobs} == {"10:00:00"}
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["36"]
+    package = "bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py"
+    assert [line for line in lines if line.startswith(package)] == [f"{package} {MID_LOAD} --population <population file>"]
+    assert re.findall(r"^\| (\d+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \|$", text, re.M) == [
+        (str(n), f"{ROW_X['fanout'][n]:g}", MID_LOAD_LIFT_X[n], MID_LOAD_WISP_X[n]) for n in (56, 40, 32, 24)]
+    shown = re.findall(r"^\| (\d+) \| `(\S+)` \| `(\S+)` \|$", text, re.M)
+    rows = [row for job in ("1", "2") for row in zip(*([kc.tag_of(kc.split_words(line))
+                                                        for line in kc.read_list(kc.LISTS_DIR / f"{MID_LOAD}_{job}{slot}.txt")]
+                                                       for slot in "AB"), strict=True)]
+    assert [(a, b) for _, a, b in shown] == rows
+    assert [int(i) for i, _, _ in shown] == [*range(1, 10)] * 2
+
+
 # --- tags of the two branches that this kit joins ------------------------------------
 
 # TAG_RE and AGREEMENT_TAG_RE of s8-runs-5 and of s8-runs-4, written out. The joined TAG_RE must read every tag of their
@@ -1491,8 +1620,10 @@ def test_submit_paper_stages(tmp_path):
     log = tmp_path / "sbatch.log"
     env["AUCSPEC_REPO"] = str(repo)
     expected = {"wisp_fanout_high_load": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
-                "wisp_native_n128": ("native", [("1", "16:00:00")])}
-    assert tuple(expected) + PACKED_AGAIN == kc.PAPER_STAGES   # the other two are refused, see the next test
+                "wisp_native_n128": ("native", [("1", "16:00:00")]),
+                "wisp_fanout_mid_load": ("fanout", [("1", "10:00:00"), ("2", "10:00:00")])}
+    # the other two are refused, see the next test
+    assert sorted((*expected, *PACKED_AGAIN)) == sorted(kc.PAPER_STAGES) and len(kc.PAPER_STAGES) == 5
     for stage, (mode, jobs) in expected.items():
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
@@ -1586,7 +1717,7 @@ def test_readme_commands_name_every_paper_stage():
         else:
             assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
             assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
-    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["179", "51"]
+    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["215", "51"]
 
 
 def _readme_section(heading: str) -> str:

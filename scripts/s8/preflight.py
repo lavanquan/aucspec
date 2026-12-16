@@ -409,7 +409,7 @@ class Preflight:
             return
         cfg = built[0]
         if stage in kc.PAPER_STAGES:
-            self.check_paper_run(where, mode, m, cfg, builder)
+            self.check_paper_run(where, stage, mode, m, cfg, builder)
             return
         if m["wisp"] or m["fixed"] == "fcfs" or m["x"]:
             self.problems.add(where, f"tag {tag}: this arm or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
@@ -425,7 +425,7 @@ class Preflight:
         self.check_layout(where, stage, mode, m, cfg)
 
     # --- runs with the settings of the rows of the paper ----------------------
-    def check_paper_run(self, where: str, mode: str, m, cfg: dict, builder: YamlBuilder) -> None:
+    def check_paper_run(self, where: str, stage: str, mode: str, m, cfg: dict, builder: YamlBuilder) -> None:
         p = self.problems
         n = int(m["n"])
         arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
@@ -433,8 +433,8 @@ class Preflight:
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
-        if m["x"]:    # an arm at its second target rate
-            x = kc.second_x(mode, n, arm)
+        if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
+            x = kc.second_x(mode, n, arm, stage)
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return
