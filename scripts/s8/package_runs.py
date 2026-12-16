@@ -8,7 +8,8 @@ results/s8/<stage>/runs/:
   the stages in PAPER_STAGES) and gzipped, one line per round; sanity.txt
   records the layout of the run (LAYOUT ONLY: exit code, commit, clean tree,
   job, slot, companion runs, tail, split, prompt catalog hash, population
-  fingerprint, client parameters, run-out counts, static depth check). It holds
+  fingerprint, client parameters, run-out counts, static depth check, and the
+  models, limits, target x and device speeds of the run YAML). It holds
   no rate, goodput, batch size, wait, accepted length or question count.
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
@@ -31,6 +32,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import shutil
 import sys
 import tarfile
@@ -64,7 +66,8 @@ REDUCED_COLUMNS = [
 # can be read without the run YAML.
 PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
-TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight"}
+TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
+                "slower_devices"}
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
 UNREAD_FILES = ("summary.json", "run_config.json")
@@ -130,18 +133,34 @@ def static_depth_violations(df: pd.DataFrame, depth: int) -> int:
     return int(bad.sum())
 
 
-def population_check(df: pd.DataFrame, population: pd.DataFrame) -> dict[str, int]:
+def device_settings(cfg: dict) -> tuple[tuple[float, float], float | None]:
+    """(range of the drafting speed, factor by which every device is slower than the standard one).
+    The speeds are drawn uniformly from the range, so a range with both ends divided by one factor
+    slows every client by exactly that factor. None if the two ends give different factors."""
+    low, high = map(float, cfg.get("clients", {}).get("draft_tokens_per_second_range", kc.STANDARD_DEVICES))
+    if low <= 0.0 or high <= 0.0:
+        return (low, high), None
+    factor = kc.STANDARD_DEVICES[0] / low
+    same = math.isclose(factor, kc.STANDARD_DEVICES[1] / high, rel_tol=1e-9)
+    return (low, high), round(factor, 9) if same else None
+
+
+def population_check(df: pd.DataFrame, population: pd.DataFrame, device_factor: float | None = 1.0) -> dict[str, int]:
     """Client parameters of the run against a population file with columns
     client_id, rtt, dfix, tau_d (ms): rtt_ms, draft_fixed_latency_ms and
-    1000 / draft_tokens_per_second, per client."""
+    1000 / draft_tokens_per_second, per client. The file holds the standard
+    devices, so the measured time per token is divided by device_factor first.
+    (The file times the factor would also multiply its rounding error.) With no
+    single factor (None) every client counts as different."""
     pop = population.set_index("client_id")
     per = df.groupby("client_id").agg(rtt=("rtt_ms", "first"), dfix=("draft_fixed_latency_ms", "first"),
                                       tps=("draft_tokens_per_second", "first"))
-    per["tau_d"] = 1000.0 / per["tps"]
+    per["tau_d"] = 1000.0 / per["tps"] / (1.0 if device_factor is None else device_factor)
     common = per.index.intersection(pop.index)
     mismatch = 0
     for cid in common:
-        if any(abs(float(per.at[cid, c]) - float(pop.at[cid, c])) > PARAM_TOLERANCE for c in ("rtt", "dfix", "tau_d")):
+        if device_factor is None or any(
+                abs(float(per.at[cid, c]) - float(pop.at[cid, c])) > PARAM_TOLERANCE for c in ("rtt", "dfix", "tau_d")):
             mismatch += 1
     return {"clients_checked": int(len(common)), "clients_param_mismatch": mismatch,
             "clients_not_in_population_file": int(len(per.index.difference(pop.index)))}
@@ -211,6 +230,8 @@ def companions(outdir: Path, meta: dict[str, str]) -> list[str]:
 
 def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.DataFrame | None) -> dict:
     sim, ds, models, ctl = cfg["simulation"], cfg["dataset"], cfg.get("models", {}), cfg["controller"]
+    batching = cfg.get("verification_batching", {})
+    device_range, device_factor = device_settings(cfg)
     n, qpc, n_max = int(sim["num_clients"]), int(sim["questions_per_client"]), int(sim["population_n_max"])
     out: dict[str, object] = {
         "verify_mode": models.get("target_verify_mode"),
@@ -221,6 +242,13 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         "questions_per_client": qpc,
         "population_n_max": n_max,
         "seed": sim.get("seed"),
+        "target_model": models.get("target", "not set"),
+        "draft_model": models.get("draft", "not set"),
+        "max_requests": batching.get("max_batch_size", "not set"),
+        "verify_token_budget": batching.get("verify_token_budget", "not set"),
+        "target_x": sim.get("min_interactivity_tps", "not set"),
+        "device_range": ",".join(map(repr, device_range)),
+        "device_factor": "ends differ" if device_factor is None else f"{device_factor:.9g}",
     }
     try:
         catalog = catalog_fn(ds, n_max * qpc)
@@ -233,7 +261,7 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         if "population_fingerprint" in df.columns else []
     out["population_fingerprint"] = ",".join(prints) if prints else "missing"
     if population is not None:
-        out.update(population_check(df, population))
+        out.update(population_check(df, population, device_factor))
     ran_out, early = run_out_counts(df, n, qpc)
     out["clients_catalog_ran_out"] = ran_out
     out["clients_last_receive_over_5s_before_window_end"] = early

@@ -1,0 +1,1 @@
+--config scripts/s8/configs/pair2.yaml --split train --num-prompts 7424 --max-tokens 192 --draft-device cuda:1 --tag agreement_train_pair2

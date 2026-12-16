@@ -43,7 +43,7 @@ DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
 TAILS = (5, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
-TIGHT_STAGES = ("depthpair_tight", "depthloads_tight")
+TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slower_devices")
 
 # Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
 # each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
@@ -82,11 +82,53 @@ WISP_FULL_BATCH_MS = {"fanout": 257, "native": 148}
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
 AGREEMENT_MAX_TOKENS = 192
 
+# Emulated devices: the drafting speed of a client is drawn uniformly from this range, in tokens/s. It is the range of
+# 9 December and of the population file, and the simulator's default.
+STANDARD_DEVICES = (20.0, 60.0)
+
+
+def slower_devices(factor: float) -> dict[str, object]:
+    """Both ends of the range divided by the factor: every client then drafts slower by exactly this factor."""
+    return {"clients.draft_tokens_per_second_range": [speed / factor for speed in STANDARD_DEVICES]}
+
+
+# The second model pair, Llama-3.1-8B-Instruct with Llama-3.2-1B-Instruct: plain Hugging Face folders on the cluster,
+# which are not in HF_HUB_CACHE. The same two paths are in configs/pair2.yaml.
+PAIR2_FOLDER = "/software/projects/pawsey1257/quanla/specplan-models/huggingface"
+
+# A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
+# those of 9 December. depth is the depth in the tag. No other value passes preflight.
+VARIANTS = {
+    "pair2": lambda depth: {
+        "models.target": f"{PAIR2_FOLDER}/Meta-Llama-3.1-8B-Instruct",
+        "models.draft": f"{PAIR2_FOLDER}/Llama-3.2-1B-Instruct",
+        "verification_batching.max_batch_size": 20,
+        "verification_batching.verify_token_budget": 20 * (depth + 1)},
+    "max128": lambda depth: {"verification_batching.max_batch_size": 128},
+    "slow1.5": lambda depth: slower_devices(1.5),
+    "slow2": lambda depth: slower_devices(2),
+}
+# The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
+# and with it the second model pair, is in every tag of the stages pair2_* and in no other.
+STAGE_TAGS = {
+    "pair2_agreement": {"agreement_train_pair2"},
+    "pair2_batchtime": {f"native_static_{arm}_pair2_s{seed}" for seed in (1, 2) for arm in (
+        "depth4_n8_tail5", "depth4_n48_tail5", "depth4_n96_tail5", "depth8_n96_tail9")},
+    "slower_devices": {f"native_static_{arm}_s{seed}" for seed in (1, 2, 3) for arm in (
+        "depth4_n16_tail5_max128", "depth8_n16_tail9_max128", "depth4_n16_tail5_max128_slow2",
+        "depth8_n16_tail9_max128_slow2", "depth4_n128_tail5_max128_slow2", "depth8_n128_tail9_max128_slow2")},
+}
+# Config file of an agreement run, by the word in its tag
+AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
+
+_WORDS = "|".join(map(re.escape, VARIANTS))
 TAG_RE = re.compile(
     r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<wisp>wisp_stop|wisp_nostop))"
-    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
+    r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + _WORDS + r"))*)"
+    r"(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
-AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)$")
+AGREEMENT_TAG_RE = re.compile(r"^agreement_(?P<split>train|test)(?:_(?P<word>"
+                              + "|".join(re.escape(w) for w in AGREEMENT_CONFIGS if w) + r"))?$")
 
 
 @dataclass(frozen=True)
@@ -98,6 +140,11 @@ class Job:
     gate: str
     list_a: str
     list_b: str | None
+
+
+def tag_words(m: re.Match) -> list[str]:
+    """The VARIANTS words of a TAG_RE match, in order."""
+    return [w for w in m["words"].split("_") if w]
 
 
 def layout_for_n(n: int) -> dict[str, int]:
