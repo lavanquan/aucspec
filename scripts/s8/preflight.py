@@ -20,6 +20,8 @@ For every line of every list in scripts/s8/stages.txt:
 * the weights of both models must be in their folder if the model name is a
   path, else in the cache that the jobs use (HF_HUB_CACHE). Not checked with
   --split-rows.
+* a stage with gate repack ran already and is never run again: --stage with it
+  fails, and a check of all stages leaves it out of the count.
 
 Prints PREFLIGHT OK and exits 0, or lists every problem and exits 1.
 
@@ -252,10 +254,14 @@ class Preflight:
 
     def run(self, stages: list[str] | None) -> None:
         known = {j.stage for j in self.jobs}
+        repack = {j.stage for j in self.jobs if j.gate == kc.REPACK}
         for stage in stages or []:
             if stage not in known:
                 self.problems.add("stages", f"unknown stage {stage!r}")
-        jobs = [j for j in self.jobs if not stages or j.stage in stages]
+            elif stage in repack:
+                self.problems.add("stages", f"stage {stage} is only packed again, from the worktree where it ran; "
+                                            "it is never run")
+        jobs = [j for j in self.jobs if (not stages or j.stage in stages) and j.stage not in repack]
         if not stages:
             listed = {name for j in self.jobs for name in (j.list_a, j.list_b) if name}
             for path in sorted(self.lists_dir.glob("*.txt")):

@@ -5,11 +5,16 @@ results/s8/<stage>/runs/:
 
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES and PAPER_COLUMNS for
-  the stages in PAPER_STAGES) and gzipped, one line per round; sanity.txt
+  the stages in PAPER_STAGES) and gzipped, one line per round. The written
+  file is then read back with the csv module and compared with the raw file,
+  cell by cell: the same text, or the same double bit for bit. If one cell
+  differs, the stage gets no tarball at all (exit 4), and the run and the
+  columns are named, without any value. sanity.txt
   records the layout of the run (LAYOUT ONLY: exit code, commit, clean tree,
   job, slot, companion runs, tail, split, prompt catalog hash, population
   fingerprint, client parameters, run-out counts, static depth check, and the
-  models, limits, target x and device speeds of the run YAML). It holds
+  models, limits, target x and device speeds of the run YAML), and at the
+  end the pandas version and the sha256 of this file. It holds
   no rate, goodput, batch size, wait, accepted length or question count.
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
@@ -18,25 +23,33 @@ results/s8/<stage>/runs/:
 The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
 into the tarball unread. Nothing about the content is printed: the output is
 one line per run (packaged or missing, with its exit code) and one per tarball
-(path and sha256 of the tarball). The raw rounds CSVs stay where they are.
+(path and sha256 of the tarball). Nothing is written into the output folder of
+the stage: the raw rounds CSVs stay where they are, as they are.
 
   bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py STAGE [--population FILE]
+      [--outdir OUTPUT_FOLDER_OF_THE_STAGE] [--dest FOLDER]
 
 Tarballs: results/s8/packages/s8_<stage>_<group>.tar.gz, one group per stage
 except loadsweep, whose *_repeat run is packed alone in its own tarball.
+Exit codes: 0 packed; 1 a run has a problem (in its sanity.txt); 3 a run is
+missing; 4 a written rounds file differs from its raw file, no tarball written.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import hashlib
+import itertools
 import json
 import math
 import shutil
+import struct
 import sys
 import tarfile
 import tempfile
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -68,10 +81,17 @@ PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
                 "slower_devices"}
+DERIVED_COLUMNS = ("N", "seed")   # filled from the run YAML when the rounds file lacks them (reduce_rounds)
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals
 UNREAD_FILES = ("summary.json", "run_config.json")
 DECISION_LOG = "wisp_decisions.csv"
+# The packager as it runs, named in every sanity.txt
+PACKAGER_SHA256 = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+
+
+class RoundsDiffer(Exception):
+    """The written rounds file differs from the raw one. The message holds column names only, never a value."""
 
 
 def group_of(stage: str, tag: str) -> str:
@@ -96,6 +116,68 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else []) + (TOKEN_COLUMNS if with_tokens else [])
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
+
+
+def read_raw_rounds(path: Path) -> pd.DataFrame:
+    """The raw rounds CSV with every float the exact double of its text. The default parser of pandas before 3 can
+    read a number one or two ULP away from what the simulator wrote."""
+    with warnings.catch_warnings():
+        # pandas 3 parses exactly by default and only warns that the argument is no longer needed
+        warnings.filterwarnings("ignore", message=".*float_precision.*deprecated")
+        return pd.read_csv(path, low_memory=False, float_precision="round_trip")
+
+
+def _same_cell(written: str, raw: str) -> bool:
+    """The same text, or two numbers that parse to the same double bit for bit. An empty cell equals only an empty
+    cell, and NaN only NaN."""
+    if written == raw:
+        return True
+    if not written or not raw:
+        return False
+    try:
+        return struct.pack("<d", float(written)) == struct.pack("<d", float(raw))
+    except ValueError:
+        return False
+
+
+def rounds_differences(raw_csv: Path, written_gz: Path, run_cfg: dict | None) -> list[str]:
+    """Columns of the written rounds file in which a cell differs from the raw rounds file, read with the csv module and
+    not with pandas. A derived column is compared with the value of the run YAML. Empty if the two agree."""
+    csv.field_size_limit(2**31 - 1)   # token ids and prompts can be long
+    sim = (run_cfg or {}).get("simulation", {})
+    derived = {"N": sim.get("num_clients"), "seed": sim.get("seed")}
+    differ: dict[str, None] = {}
+    try:
+        with raw_csv.open(newline="", encoding="utf-8") as raw_handle, \
+                gzip.open(written_gz, "rt", newline="", encoding="utf-8") as written_handle:
+            raw_rows = (row for row in csv.reader(raw_handle) if row)
+            written_rows = (row for row in csv.reader(written_handle) if row)
+            raw_header, header = next(raw_rows, []), next(written_rows, [])
+            position = {}
+            for index, name in enumerate(raw_header):
+                position.setdefault(name, index)
+            sources = []
+            for name in header:
+                if name in position:
+                    sources.append((name, position[name], None))
+                elif name in DERIVED_COLUMNS and derived[name] is not None:
+                    sources.append((name, None, str(int(derived[name]))))
+                else:
+                    differ[f"{name} (not in the raw file)"] = None
+            if len(set(header)) != len(header):
+                differ["the header (a column twice)"] = None
+            for raw_row, row in itertools.zip_longest(raw_rows, written_rows):
+                if raw_row is None or row is None:
+                    differ["the number of rows"] = None
+                    break
+                for column, (name, index, fixed) in enumerate(sources):
+                    cell = row[column] if column < len(row) else ""
+                    expected = fixed if index is None else (raw_row[index] if index < len(raw_row) else "")
+                    if not _same_cell(cell, expected):
+                        differ[name] = None
+    except (OSError, UnicodeDecodeError, csv.Error, EOFError) as exc:
+        return [f"the files could not be read for the comparison ({type(exc).__name__})"]
+    return list(differ)
 
 
 # --- layout checks for sanity.txt -----------------------------------------------
@@ -309,6 +391,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
         "node": meta.get("node", "missing"),
         "companion_runs": ",".join(companions(outdir, meta)) or "none",
     }
+    tail = {"pandas_version": pd.__version__, "packager_sha256": PACKAGER_SHA256}   # after every key of the old format
     problems = []
     for name in (f"{tag}.log", f"{tag}.meta"):
         src = outdir / "runs" / name
@@ -345,14 +428,18 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 written_to = str(cfg["simulation"].get("output_csv") or "")
                 if written_to and f"/{stage}/runs/{tag}/" not in f"/{written_to}":
                     problems.append(f"the run was not written for stage {stage}")
-            df = pd.read_csv(csv_path, low_memory=False)
+            df = read_raw_rounds(csv_path)
             reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
                                              paper_stage=stage in kc.PAPER_STAGES)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
-            with gzip.open(dest / "rounds_reduced.csv.gz", "wt", newline="", encoding="utf-8") as handle:
+            written = dest / "rounds_reduced.csv.gz"
+            with gzip.open(written, "wt", newline="", encoding="utf-8") as handle:
                 reduced.to_csv(handle, index=False)
+            differ = rounds_differences(csv_path, written, cfg)
+            if differ:
+                raise RoundsDiffer(", ".join(differ))
             if cfg is not None:
                 fields.update(v2_sanity(df, cfg, tag, catalog_fn, population))
             artifacts = csv_path.parent / f"{csv_path.stem}_artifacts"
@@ -366,7 +453,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
         if (run_dir / "smoke_summary.json").is_file():
             shutil.copy2(run_dir / "smoke_summary.json", dest / "smoke_summary.json")
     fields["problems"] = "; ".join(problems) or "none"
-    _write_sanity(dest / "sanity.txt", fields)
+    _write_sanity(dest / "sanity.txt", {**fields, **tail})
     return fields, problems
 
 
@@ -413,31 +500,42 @@ def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | N
     existing = [str(p) for p in targets.values() if p.exists()]
     if existing:
         raise SystemExit(f"tarball exists, not overwritten: {', '.join(existing)}")
-    status = 0
-    for group, group_tags in groups.items():
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / f"s8_{stage}_{group}"
+    status, differ = 0, 0
+    # every run of every group is staged and compared before the first tarball is written
+    with tempfile.TemporaryDirectory() as tmp:
+        roots = {}
+        for group, group_tags in groups.items():
+            root = roots[group] = Path(tmp) / f"s8_{stage}_{group}"
             root.mkdir()
             for tag in group_tags:
                 if not (outdir / "runs" / f"{tag}.meta").is_file() and not (outdir / "runs" / tag).is_dir():
                     print(f"{tag} missing")
-                    status = 3
+                    status = max(status, 3)
                     continue
-                fields, problems = package_run(stage, mode, tag, outdir, root, cached_catalog, pop)
+                try:
+                    fields, problems = package_run(stage, mode, tag, outdir, root, cached_catalog, pop)
+                except RoundsDiffer as exc:
+                    print(f"{tag} differs from its raw rounds file in: {exc}")
+                    differ += 1
+                    continue
                 print(f"{tag} packaged exit={fields['exit']}" + (" problems" if problems else ""))
                 if problems:
                     status = max(status, 1)
             for sub in ("logs", "jobs"):
                 if (outdir / sub).is_dir():
                     shutil.copytree(outdir / sub, root / sub)
+        if differ:
+            print(f"no tarball written: {differ} run(s) differ from their raw rounds file")
+            return 4
+        for group, root in roots.items():
             partial = targets[group].with_name(targets[group].name + ".partial")
             with tarfile.open(partial, "w:gz") as tar:
                 tar.add(root, arcname=root.name)
             partial.replace(targets[group])
-        digest = _sha256(targets[group])
-        targets[group].with_name(targets[group].name + ".sha256").write_text(
-            f"{digest}  {targets[group].name}\n", encoding="utf-8")
-        print(f"wrote {targets[group]} sha256={digest}")
+            digest = _sha256(targets[group])
+            targets[group].with_name(targets[group].name + ".sha256").write_text(
+                f"{digest}  {targets[group].name}\n", encoding="utf-8")
+            print(f"wrote {targets[group]} sha256={digest}")
     return status
 
 

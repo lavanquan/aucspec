@@ -1,9 +1,52 @@
 # s8 runs: launch kit
 
-This file has three parts. **Part 1** is for the four stages of the branch `s8-runs-5`. Part 2 is the README of the
-branch `s8-runs-2`, kept for its stages and for the steps after a failed run. Part 3 is the README of `s8-runs-4`.
+This file has one section for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again, no
+run** is for two stages that ran already: it packs them again and starts no job. Part 1 is for the four stages of the
+branch `s8-runs-5`. Part 2 is the README of the branch `s8-runs-2`, kept for its stages and for the steps after a failed
+run. Part 3 is the README of `s8-runs-4`.
+
+## Pack again, no run
+
+The stages `wisp_fanout_grid` and `wisp_native_rest` ran in the worktree `wt_s8e` (Part 1). They are not run again.
+Their runs are packed a second time with the packager of this branch, which keeps every number of the rounds file
+exactly as the run wrote it, and writes no tarball if one number differs. `submit_s8.sh` and `preflight.py` refuse both
+stages.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+Leave the other worktrees as they are, and keep the run folders in `wt_s8e`: the packager reads them and writes
+nothing there.
+
+```bash
+cd /software/projects/pawsey1257/quanla/aucspec
+git fetch origin
+git worktree add /scratch/pawsey1257/quanla/wt_s8f origin/s8-runs-6
+```
+
+### 2. Pack, one command per stage
+
+The export comes first, so that the packager of this branch runs; with another worktree in `AUCSPEC_REPO` the scripts
+stop and print the line to run. `<population file>` is the same file as for the first packing.
+
+```bash
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8f
+cd "$AUCSPEC_REPO"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_grid --outdir /scratch/pawsey1257/quanla/wt_s8e/results/s8/wisp_fanout_grid --dest results/s8/packages_repack --population <population file>
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_rest --outdir /scratch/pawsey1257/quanla/wt_s8e/results/s8/wisp_native_rest --dest results/s8/packages_repack --population <population file>
+```
+
+Each run gives one line `<tag> packaged exit=0`. If a line says `<tag> missing`, the folder of that run is gone: please
+say so before sending anything. If a line says `<tag> differs from its raw rounds file`, no tarball was written: please
+send that output.
+
+### 3. What to send back
+
+* `results/s8/packages_repack/s8_<stage>_all.tar.gz` and its `.sha256` file, for both stages, unopened.
 
 ## Part 1: rerun of the WISP-S rows
+
+In this branch the stages `wisp_fanout_grid` and `wisp_native_rest` are only packed again (section Pack again, no run),
+and preflight leaves them out of its count.
 
 **Run only the four `wisp_...` stages from this worktree.** Run all other stages from the worktrees they were
 sent with.
@@ -34,7 +77,7 @@ cd "$AUCSPEC_REPO"
 Then check all lists. This starts no job:
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (219 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (147 runs)
 ```
 
 If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
@@ -48,8 +91,8 @@ number waits until the first has ended, and then skips the runs that exist.
 |---|---|---|
 | `wisp_fanout_high_load` | `bash scripts/s8/submit_s8.sh wisp_fanout_high_load go` | 2 jobs, 48 runs, about 4.5 h each |
 | `wisp_native_n128` | `bash scripts/s8/submit_s8.sh wisp_native_n128 go` | 1 job, 21 runs, about 9 h |
-| `wisp_fanout_grid` | `bash scripts/s8/submit_s8.sh wisp_fanout_grid go` | 2 jobs, 87 runs, about 6 h and 5 h |
-| `wisp_native_rest` | `bash scripts/s8/submit_s8.sh wisp_native_rest go` | 1 job, 12 runs, about 4 h |
+| `wisp_fanout_grid` | packed again only, see Pack again, no run | 2 jobs, 87 runs, ran |
+| `wisp_native_rest` | packed again only, see Pack again, no run | 1 job, 12 runs, ran |
 
 When a job has ended, its file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=0` for
 each run and `=== SEQ_SLOTS_S8_DONE ===`. If a run fails, see section 6 of part 2 and wait for an answer before
@@ -63,9 +106,9 @@ earlier stages.
 ```bash
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_high_load --population <population file>
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_n128 --population <population file>
-bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_grid --population <population file>
-bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_native_rest --population <population file>
 ```
+
+`wisp_fanout_grid` and `wisp_native_rest` are packed as in the section Pack again, no run.
 
 Each run gives one line `<tag> packaged exit=0`. The word `problems` at the end of a line means that a file of the run
 is missing or incomplete.

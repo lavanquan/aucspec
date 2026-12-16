@@ -27,6 +27,10 @@ RESULTS_DIR = "results/s8"
 STATUS_PATHSPEC = ("--", ".", f":(exclude){RESULTS_DIR}")
 
 MODES = ("native", "fanout", "agreement")
+# Gate of a stage in stages.txt. open: submit_s8.sh STAGE; go: submit_s8.sh STAGE go, after a go message;
+# repack: the stage ran already and is only packed again, from the worktree where it ran; it is never submitted.
+GATES = ("open", "go", "repack")
+REPACK = "repack"
 
 # Per-client requirement x by number of clients N, the same for every arm.
 X_BY_N = {8: 12.0, 16: 12.0, 32: 11.0, 48: 10.0, 56: 9.5, 64: 9.0, 96: 7.0, 128: 5.0}
@@ -193,8 +197,8 @@ def read_stages(path: Path = STAGES_FILE) -> list[Job]:
         stage, job, mode, time, gate, list_a, list_b = parts
         if mode not in MODES:
             raise ValueError(f"{path}:{number}: unknown mode {mode!r}")
-        if gate not in ("open", "go"):
-            raise ValueError(f"{path}:{number}: gate must be open or go, got {gate!r}")
+        if gate not in GATES:
+            raise ValueError(f"{path}:{number}: gate must be {', '.join(GATES[:-1])} or {GATES[-1]}, got {gate!r}")
         if not re.fullmatch(r"\d{1,2}:\d{2}:\d{2}", time):
             raise ValueError(f"{path}:{number}: bad time {time!r}")
         jobs.append(Job(stage, job, mode, time, gate, list_a, None if list_b == "-" else list_b))

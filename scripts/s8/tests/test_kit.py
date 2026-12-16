@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import random
 import re
@@ -41,6 +43,8 @@ SHELL_SCRIPTS = ["seq_slots_s8.sh", "submit_s8.sh", "python_env_s8.sh"]
 # words that must never appear as a field of sanity.txt (red line: layout only)
 OUTCOME_WORDS = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepted", "questions_done",
                  "questions_completed", "tokens_per", "throughput", "latency")
+# Stages with gate repack: they ran already, and are only packed again, from the worktree where they ran.
+PACKED_AGAIN = ("wisp_fanout_grid", "wisp_native_rest")
 
 
 def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -50,8 +54,25 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 
 # --- preflight ---------------------------------------------------------------
 
+def _stages_all_go(tmp_path: Path) -> Path:
+    """The shipped stage table with the gate go in place of repack, so that preflight checks those lines too."""
+    path = tmp_path / "stages_all_go.txt"
+    text = (KIT / "stages.txt").read_text(encoding="utf-8")
+    assert text.count("  repack  ") == 3
+    path.write_text(text.replace("  repack  ", "  go  "), encoding="utf-8")
+    return path
+
+
 def test_preflight_passes_on_every_shipped_list():
+    """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (147 runs)"
+
+
+def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
+    """Their lines are those that ran: with the gate go, every check passes on them as before (147 + 87 + 12 runs)."""
+    r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
     assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (246 runs)"
 
@@ -82,7 +103,9 @@ def test_shipped_lists_follow_the_stage_table():
     assert loads == [8, 32, 48, 56, 96]
     assert sorted(int(kc.TAG_RE.match(t)["tail"]) for t in tags["tailcheck"]) == [8, 16]
     assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck")] == ["open"] * 3
-    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck"))
+    assert [(g.stage, g.gate) for g in jobs if g.stage in PACKED_AGAIN] == [
+        ("wisp_fanout_grid", "repack"), ("wisp_fanout_grid", "repack"), ("wisp_native_rest", "repack")]
+    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *PACKED_AGAIN))
 
 
 def test_dropped_common_flag_fails(tmp_path):
@@ -472,13 +495,14 @@ def test_broken_paper_line_fails(tmp_path, case):
     assert edit(lines[number]) != lines[number]
     lines[number] = edit(lines[number])
     (lists / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    r = run_preflight("--split-rows", "train=7473,test=1319", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists))
+    r = run_preflight("--split-rows", "train=7473,test=1319", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists),
+                      "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stdout
     assert any(f"{name}:{number + 1}: " in line and message in line for line in r.stdout.splitlines()), r.stdout
 
 
 def test_paper_stage_needs_its_split():
-    r = run_preflight("--split-rows", "train=7473,test=1199", "--stage", "wisp_fanout_grid")
+    r = run_preflight("--split-rows", "train=7473,test=1199", "--stage", "wisp_fanout_high_load")
     assert r.returncode == 1 and "catalog of 1280 prompts, split test has 1199" in r.stdout
 
 
@@ -1015,8 +1039,10 @@ WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_meas
                       "draft_queue_wait_ms", "verification_batch_measured_service_ms"]
 
 
-def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_clock: bool = False) -> pd.DataFrame:
-    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier."""
+def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_clock: bool = False,
+              write: bool = False) -> pd.DataFrame:
+    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier. With write,
+    the simulator also writes its output files, at simulation.output_csv."""
     import asyncio
 
     async def inline(fn, *args):
@@ -1035,7 +1061,8 @@ def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_cloc
     path = tmp_path / f"{label}.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     run = sim.EdgeSpecSimulator(str(path))
-    run._write_results = lambda: None
+    if not write:
+        run._write_results = lambda: None
     asyncio.run(run.run())
     rounds = pd.DataFrame(run.records)
     return rounds if wall_clock else rounds.drop(columns=WALL_CLOCK_COLUMNS)
@@ -1273,10 +1300,8 @@ def test_submit_paper_stages(tmp_path):
     log = tmp_path / "sbatch.log"
     env["AUCSPEC_REPO"] = str(repo)
     expected = {"wisp_fanout_high_load": ("fanout", [("1", "08:00:00"), ("2", "08:00:00")]),
-                "wisp_native_n128": ("native", [("1", "16:00:00")]),
-                "wisp_fanout_grid": ("fanout", [("1", "10:00:00"), ("2", "10:00:00")]),
-                "wisp_native_rest": ("native", [("1", "08:00:00")])}
-    assert tuple(expected) == kc.PAPER_STAGES
+                "wisp_native_n128": ("native", [("1", "16:00:00")])}
+    assert tuple(expected) + PACKED_AGAIN == kc.PAPER_STAGES   # the other two are refused, see the next test
     for stage, (mode, jobs) in expected.items():
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
@@ -1290,6 +1315,70 @@ def test_submit_paper_stages(tmp_path):
         log.unlink()
 
 
+@pytest.mark.parametrize("stage", PACKED_AGAIN)
+def test_submit_refuses_a_stage_that_is_only_packed_again(tmp_path, stage):
+    """Whatever the word after the stage, nothing reaches sbatch, and preflight is not even started."""
+    repo, env = _submit_repo(tmp_path)
+    env["AUCSPEC_REPO"] = str(repo)
+    for word in ([], ["go"], ["repack"], ["now"]):
+        r = _submit(repo, env, stage, *word)
+        assert r.returncode == 2, (word, r.stdout + r.stderr)
+        assert r.stderr.splitlines() == [f"!! stage {stage} is only packed again, from the worktree where it ran: "
+                                         f"nothing was submitted (README, Pack again, no run)"]
+        assert r.stdout == "" and not (tmp_path / "sbatch.log").exists()
+
+
+def test_preflight_refuses_a_stage_that_is_only_packed_again():
+    for stages in (["wisp_fanout_grid"], ["wisp_native_rest"], ["wisp_native_n128", "wisp_native_rest"]):
+        r = run_preflight("--split-rows", "train=7473,test=1319", *(w for s in stages for w in ("--stage", s)))
+        assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stdout, r.stdout
+        assert f"!! stages: stage {stages[-1]} is only packed again, from the worktree where it ran; " \
+               "it is never run" in r.stdout.splitlines()
+
+
+def test_gate_repack_is_read_and_other_words_are_not(tmp_path):
+    path = tmp_path / "stages.txt"
+    path.write_text("a 1 native 01:00:00 repack a_1A.txt -\n", encoding="utf-8")
+    assert kc.read_stages(path)[0].gate == "repack"
+    path.write_text("a 1 native 01:00:00 rerun a_1A.txt -\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="gate must be open, go or repack, got 'rerun'"):
+        kc.read_stages(path)
+
+
+def _python_env_repo(root: Path) -> Path:
+    """A worktree with python_env_s8.sh and environment lines that run anywhere."""
+    (root / "scripts/s8").mkdir(parents=True)
+    shutil.copy2(KIT / "python_env_s8.sh", root / "scripts/s8/python_env_s8.sh")
+    (root / "scripts/run_v2_smoke.sh").write_text(
+        "module load nothing-here 2>/dev/null\nexport S8_ENV_TEST=1\nsource scripts/setonix_vllm_env.sh\n", encoding="utf-8")
+    (root / "scripts/setonix_vllm_env.sh").write_text("module() { :; }\n", encoding="utf-8")
+    return root
+
+
+def test_python_env_runs_only_in_its_own_worktree(tmp_path):
+    """A shell that still exports another worktree cannot run the scripts of that worktree from this one."""
+    own, other = _python_env_repo(tmp_path / "own"), _python_env_repo(tmp_path / "other")
+    marker = tmp_path / "ran.txt"
+    script = tmp_path / "mark.py"
+    script.write_text(f"import os, pathlib\npathlib.Path({str(marker)!r}).write_text(os.getcwd())\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "AUCSPEC_REPO"}
+
+    def run(repo: Path | None) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(own / "scripts/s8/python_env_s8.sh"), str(script)], capture_output=True,
+                              text=True, env={**env, **({"AUCSPEC_REPO": str(repo)} if repo else {})}, cwd=str(tmp_path),
+                              check=False)
+
+    for repo, message in ((other, f"!! AUCSPEC_REPO is {other} but this script is in "),
+                          (None, "!! AUCSPEC_REPO is not set; run: export AUCSPEC_REPO=")):
+        r = run(repo)
+        assert r.returncode == 2 and not marker.exists(), r.stdout + r.stderr
+        assert len(r.stderr.splitlines()) == 1 and r.stderr.startswith(message)
+        assert r.stderr.rstrip().endswith(f"run: export AUCSPEC_REPO={own.resolve()}")
+    r = run(own)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert Path(marker.read_text()) == own.resolve()
+
+
 def test_every_job_has_its_own_name():
     """submit_s8.sh lets a job wait for earlier jobs of its name, so two different jobs may not share a name."""
     names = [f"s8_{job.stage}_{job.job}" for job in kc.read_stages()]
@@ -1297,11 +1386,42 @@ def test_every_job_has_its_own_name():
 
 
 def test_readme_commands_name_every_paper_stage():
+    """A stage that is only packed again has its packing command and no submit line."""
     text = (KIT / "README.md").read_text(encoding="utf-8")
     for stage in kc.PAPER_STAGES:
-        assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
-        assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
-    assert "must end with: PREFLIGHT OK (219 runs)" in text
+        if stage in PACKED_AGAIN:
+            assert f"submit_s8.sh {stage}" not in text
+            assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --outdir " in text
+        else:
+            assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
+            assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
+    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["147", "51"]
+
+
+def _readme_section(heading: str) -> str:
+    """The text of the section that starts with this heading, up to the next heading of the same level."""
+    level = heading.split()[0]
+    found = re.findall(rf"^{re.escape(heading)}\n(.*?)(?=^{level} |\Z)", (KIT / "README.md").read_text(encoding="utf-8"),
+                       flags=re.M | re.S)
+    assert len(found) == 1, heading
+    return found[0]
+
+
+def test_readme_packs_two_stages_again_from_the_worktree_where_they_ran():
+    """First the export of the new worktree, so that its packager runs; then one command per stage that reads the runs of
+    the old worktree and writes the tarballs into the new one."""
+    lines = [line.split("#")[0].strip() for line in _readme_section("## Pack again, no run").splitlines()]
+    new = next(line.split()[3] for line in lines if line.startswith("git worktree add "))
+    assert next(line for line in lines if line.startswith("git worktree add ")).endswith(" origin/s8-runs-6")
+    old = next(line.split()[3] for line in _readme_part(1).splitlines() if line.startswith("git worktree add "))
+    assert new != old and new.rsplit("/", 1)[0] == old.rsplit("/", 1)[0]
+    commands = [line for line in lines if line.startswith(("export AUCSPEC_REPO=", "bash scripts/s8/"))]
+    assert commands == [f"export AUCSPEC_REPO={new}"] + [
+        f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --outdir {old}/results/s8/{stage} "
+        f"--dest results/s8/packages_repack --population <population file>" for stage in PACKED_AGAIN]
+    assert "results/s8/packages_repack/s8_<stage>_all.tar.gz" in "\n".join(lines)
+    stages = re.findall(r"\| `(\S+)` \| packed again only", (KIT / "README.md").read_text(encoding="utf-8"))
+    assert tuple(stages) == PACKED_AGAIN
 
 
 def test_submit_needs_its_own_worktree(tmp_path):
@@ -1697,9 +1817,9 @@ def test_tailscan_package_keeps_tokens_and_both_runs_of_a_setting(tmp_path):
         assert sanity["tag"] == tag and sanity["tail"] == "5" and sanity["static_depth"] == "4"
 
 
-def _package_wisp(tmp_path, log_rows: int | None):
-    """Package one wisp run whose decision log has log_rows rows (None: no log)."""
-    tag, df = "fanout_wisp_stop_n64_s1", _rounds()
+def _wisp_stage(tmp_path: Path, df: pd.DataFrame, log: str | None) -> tuple[str, Path, Path, Path]:
+    """One wisp run of a fan-out stage with these rounds and this decision log text (None: no log)."""
+    tag = "fanout_wisp_stop_n64_s1"
     stages, lists, outdir = _fake_stage(tmp_path, "wisp_fanout_high_load", [tag], df)
     stages.write_text(stages.read_text().replace(" native ", " fanout "), encoding="utf-8")
     raw = outdir / "runs" / tag / "raw"
@@ -1707,8 +1827,16 @@ def _package_wisp(tmp_path, log_rows: int | None):
     cfg["dataset"]["split"] = "test"
     cfg["verification_batching"] = {"scheduler": "wisp"}
     (raw / "label.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    if log_rows is not None:
-        pd.DataFrame({"batch_id": range(log_rows), "client_id": 0}).to_csv(raw / "label_artifacts/wisp_decisions.csv", index=False)
+    if log is not None:
+        (raw / "label_artifacts/wisp_decisions.csv").write_text(log, encoding="utf-8")
+    return tag, stages, lists, outdir
+
+
+def _package_wisp(tmp_path, log_rows: int | None):
+    """Package one wisp run whose decision log has log_rows rows (None: no log)."""
+    df = _rounds()
+    log = None if log_rows is None else pd.DataFrame({"batch_id": range(log_rows), "client_id": 0}).to_csv(index=False)
+    tag, stages, lists, outdir = _wisp_stage(tmp_path, df, log)
     splits = []
 
     def catalog(ds, count):
@@ -1863,6 +1991,235 @@ def test_missing_column_is_reported(tmp_path):
     assert sanity["missing_columns"] == "batch_ready_ms"
 
 
+# --- the numbers of the rounds file as written -------------------------------------
+
+EXACT = "483.96800585324917"   # a time as the simulator wrote it; the default parser of pandas 2 reads it one ULP higher
+
+
+def _exact_rounds() -> pd.DataFrame:
+    """Rounds whose first request found the verifier idle: it arrived, was ready and was served at the one time EXACT."""
+    df = _rounds()
+    df.loc[0, ["server_arrival_ms", "batch_ready_ms", "batch_start_ms"]] = float(EXACT)
+    return df
+
+
+def _log_for(df: pd.DataFrame) -> str:
+    """A decision log with one row per round; the first request was decided at EXACT."""
+    return "batch_id,client_id,decision_ms\n" + "".join(f"{i},0,{EXACT if i == 0 else '1000.5'}\n" for i in range(len(df)))
+
+
+def _csv_rows(gz: bytes) -> list[dict[str, str]]:
+    """Rows of a gzipped CSV as text, read with the csv module and not with pandas."""
+    return list(csv.DictReader(io.StringIO(gzip.decompress(gz).decode("utf-8"), newline="")))
+
+
+def _pack_exact(tmp_path: Path) -> tuple[str, int, Path]:
+    df = _exact_rounds()
+    tag, stages, lists, outdir = _wisp_stage(tmp_path, df, _log_for(df))
+    with (outdir / "runs" / tag / "raw/label.csv").open(newline="", encoding="utf-8") as handle:
+        assert next(csv.DictReader(handle))["batch_start_ms"] == EXACT   # the raw file holds the text
+    dest = tmp_path / "packages"
+    status = pr.package_stage("wisp_fanout_high_load", outdir, dest, stages_file=stages, lists_dir=lists,
+                              catalog_fn=lambda ds, count: PROMPTS[:count])
+    return tag, status, dest
+
+
+def test_package_keeps_the_numbers_as_written(tmp_path):
+    tag, status, dest = _pack_exact(tmp_path)
+    assert status == 0
+    members = _members(dest / "s8_wisp_fanout_high_load_all.tar.gz")
+    prefix = f"s8_wisp_fanout_high_load_all/{tag}/"
+    first = _csv_rows(members[prefix + "rounds_reduced.csv.gz"])[0]
+    decided = _csv_rows(members[prefix + "wisp_decisions.csv.gz"])[0]["decision_ms"]
+    assert first["server_arrival_ms"] == first["batch_ready_ms"] == first["batch_start_ms"] == decided == EXACT
+    assert float(first["server_arrival_ms"]) == float(decided)   # arrived at the time of the decision, not after it
+
+
+def _no_tarball(dest: Path) -> bool:
+    return not [p.name for p in dest.glob("*") if ".tar.gz" in p.name]
+
+
+def test_package_refuses_a_raw_read_one_ulp_off(tmp_path, monkeypatch, capsys):
+    """A reader that moves one number by one ULP, as the default parser of pandas 2 did: no tarball, and the message names
+    the run and the column and no value."""
+    read_csv = pd.read_csv
+
+    def one_ulp_off(path, *args, **kwargs):
+        df = read_csv(path, *args, **kwargs)
+        if Path(path).name == "label.csv":
+            df.loc[0, "batch_start_ms"] = math.nextafter(float(df.loc[0, "batch_start_ms"]), math.inf)
+        return df
+
+    monkeypatch.setattr(pd, "read_csv", one_ulp_off)
+    tag, status, dest = _pack_exact(tmp_path)
+    out = capsys.readouterr().out
+    assert status == 4 and _no_tarball(dest), out
+    assert f"{tag} differs from its raw rounds file in: batch_start_ms" in out.splitlines()
+    assert "483.968" not in out and "1000.5" not in out
+
+
+@pytest.mark.parametrize("column, change", [
+    ("batch_start_ms", lambda v: math.nextafter(float(v), math.inf)),   # one ULP up
+    ("server_arrival_ms", lambda v: math.nextafter(float(v), -math.inf)),   # one ULP down
+    ("N", lambda v: int(v) + 1),   # not in the raw file: filled from the run YAML
+    ("verification_batch_size", lambda v: int(v) + 1),
+    ("reached_eos", lambda v: not v),
+    ("sample_id", lambda v: v + "0"),
+    ("upload_ms", lambda v: float("nan")),   # an empty cell where the raw file has a number
+])
+def test_package_refuses_a_written_file_that_differs(tmp_path, monkeypatch, capsys, column, change):
+    to_csv = pd.DataFrame.to_csv
+
+    def changed(self, *args, **kwargs):
+        if "prompt" not in self.columns and column in self.columns:   # the reduced rounds, as the packager writes them
+            self = self.copy()
+            self[column] = self[column].astype(object)
+            self.loc[self.index[0], column] = change(self.loc[self.index[0], column])
+        return to_csv(self, *args, **kwargs)
+
+    df = _exact_rounds()
+    tag, stages, lists, outdir = _wisp_stage(tmp_path, df, _log_for(df))
+    monkeypatch.setattr(pd.DataFrame, "to_csv", changed)
+    dest = tmp_path / "packages"
+    status = pr.package_stage("wisp_fanout_high_load", outdir, dest, stages_file=stages, lists_dir=lists,
+                              catalog_fn=lambda ds, count: PROMPTS[:count])
+    out = capsys.readouterr().out
+    assert status == 4 and _no_tarball(dest), out
+    assert f"{tag} differs from its raw rounds file in: {column}" in out.splitlines()
+
+
+def test_package_keeps_empty_cells_and_every_kind_of_column(tmp_path):
+    """Empty cells stay empty, integers stay integers, booleans and token ids keep their text, in a native stage with tokens."""
+    df = _rounds()
+    df["verification_batch_measured_service_ms"] = df["verification_batch_measured_service_ms"].astype(object)
+    df.loc[1, ["verification_batch_measured_service_ms", "population_fingerprint", "committed_token_ids"]] = None
+    df.loc[2, "reached_eos"] = True
+    tag = "native_static_depth4_n64_tail8_s1"
+    status, dest = _package(tmp_path, "tailcheck", [tag], df=df)
+    assert status == 0
+    with (tmp_path / "out/runs" / tag / "raw/label.csv").open(newline="", encoding="utf-8") as handle:
+        raw = list(csv.DictReader(handle))
+    packed = _csv_rows(_members(dest / "s8_tailcheck_all.tar.gz")[f"s8_tailcheck_all/{tag}/rounds_reduced.csv.gz"])
+    assert len(packed) == len(raw)
+    kept = [c for c in pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS if c not in ("N", "seed")]
+    assert [{c: row[c] for c in kept} for row in packed] == [{c: row[c] for c in kept} for row in raw]
+    assert packed[1]["verification_batch_measured_service_ms"] == packed[1]["committed_token_ids"] == ""
+    assert packed[2]["reached_eos"] == "True" and packed[0]["committed_token_ids"] == "[1, 2]"
+    assert {row["N"] for row in packed} == {str(N)} and {row["seed"] for row in packed} == {"1"}
+
+
+OLD_SANITY_KEYS = {   # the keys of sanity.txt as the scripts that read packages know them, in this order
+    "native": ["tag", "stage", "mode", "exit", "commit", "tree_clean", "job", "slot", "node", "companion_runs",
+               "missing_columns", "verify_mode", "tail", "split", "require_full_catalog", "num_clients", "questions_per_client",
+               "population_n_max", "seed", "target_model", "draft_model", "max_requests", "verify_token_budget", "target_x",
+               "device_range", "device_factor", "catalog_prompts", "prompt_catalog_sha256", "rows_prompt_not_in_catalog",
+               "population_fingerprint", "clients_checked", "clients_param_mismatch", "clients_not_in_population_file",
+               "clients_catalog_ran_out", "clients_last_receive_over_5s_before_window_end", "static_depth",
+               "static_rounds_not_fixed_depth_or_last_round_cut", "problems"],
+    "wisp": ["tag", "stage", "mode", "exit", "commit", "tree_clean", "job", "slot", "node", "companion_runs",
+             "missing_columns", "verify_mode", "tail", "split", "require_full_catalog", "num_clients", "questions_per_client",
+             "population_n_max", "seed", "target_model", "draft_model", "max_requests", "verify_token_budget", "target_x",
+             "device_range", "device_factor", "catalog_prompts", "prompt_catalog_sha256", "rows_prompt_not_in_catalog",
+             "population_fingerprint", "clients_catalog_ran_out", "clients_last_receive_over_5s_before_window_end",
+             "static_depth", "decision_rows", "served_requests", "problems"],
+    "agreement": ["tag", "stage", "mode", "exit", "commit", "tree_clean", "job", "slot", "node", "companion_runs", "split",
+                  "num_prompts", "prompt_catalog_sha256", "max_tokens", "problems"],
+}
+
+
+def _sanity_lines(members: dict[str, bytes], tag: str, stage: str) -> list[tuple[str, str]]:
+    return [tuple(line.split("=", 1)) for line in members[f"s8_{stage}_all/{tag}/sanity.txt"].decode().splitlines()]
+
+
+def test_sanity_names_the_pandas_version_and_the_packager(tmp_path):
+    """Two keys after every key of the old format: the pandas that read the rounds and the sha256 of package_runs.py."""
+    tag = "native_static_depth4_n64_tail8_s1"
+    pop = tmp_path / "population.csv"
+    pd.DataFrame({"client_id": [0, 1], "rtt": [20.0, 21.0], "dfix": [10.0, 10.0], "tau_d": [25.0, 25.0]}).to_csv(pop, index=False)
+    for kind in OLD_SANITY_KEYS:
+        (tmp_path / kind).mkdir()
+    _, dest = _package(tmp_path / "native", "tailcheck", [tag], population=pop)
+    found = {"native": _sanity_lines(_members(dest / "s8_tailcheck_all.tar.gz"), tag, "tailcheck")}
+    _, members, _, _, _ = _package_wisp(tmp_path / "wisp", len(_rounds()))
+    found["wisp"] = _sanity_lines(members, "fanout_wisp_stop_n64_s1", "wisp_fanout_high_load")
+    _, dest = _package_agreement(tmp_path / "agreement")
+    found["agreement"] = _sanity_lines(_members(dest / "s8_agreement_all.tar.gz"), "agreement_train", "agreement")
+    packager = hashlib.sha256((KIT / "package_runs.py").read_bytes()).hexdigest()
+    for kind, lines in found.items():
+        assert [key for key, _ in lines] == OLD_SANITY_KEYS[kind] + ["pandas_version", "packager_sha256"], kind
+        assert lines[-2:] == [("pandas_version", pd.__version__), ("packager_sha256", packager)], kind
+
+
+def test_run_meta_is_copied_byte_for_byte(tmp_path):
+    """The scripts that read the packages know a run by the bytes of run.meta, so a second packing keeps them."""
+    tag = "native_static_depth4_n64_tail8_s1"
+    stages, lists, outdir = _fake_stage(tmp_path, "tailcheck", [tag])
+    meta = outdir / "runs" / f"{tag}.meta"
+    meta.write_bytes(meta.read_bytes() + b"note= two  spaces\t\r\nlast line without end")
+    dest = tmp_path / "packages"
+    assert pr.package_stage("tailcheck", outdir, dest, stages_file=stages, lists_dir=lists,
+                            catalog_fn=lambda ds, count: PROMPTS[:count]) == 0
+    assert _members(dest / "s8_tailcheck_all.tar.gz")[f"s8_tailcheck_all/{tag}/run.meta"] == meta.read_bytes()
+
+
+def _listing(folder: Path) -> dict[str, str]:
+    """sha256 of every file under folder, and every folder, by path."""
+    return {str(p.relative_to(folder)): "folder" if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*"))}
+
+
+def test_packing_again_changes_nothing_where_the_stage_ran(tmp_path, capsys):
+    """A stage with gate repack is packed from the output folder of another worktree into a folder of this one."""
+    (tmp_path / "ran").mkdir()
+    df = _exact_rounds()
+    tag, stages, lists, outdir = _wisp_stage(tmp_path / "ran", df, _log_for(df))
+    stages.write_text(stages.read_text().replace(" open ", " repack "), encoding="utf-8")
+    assert [job.gate for job in kc.read_stages(stages)] == ["repack"]
+    before = _listing(tmp_path / "ran")
+    dest = tmp_path / "new worktree/results/s8/packages_repack"
+    assert pr.package_stage("wisp_fanout_high_load", outdir, dest, stages_file=stages, lists_dir=lists,
+                            catalog_fn=lambda ds, count: PROMPTS[:count]) == 0
+    assert _listing(tmp_path / "ran") == before
+    assert sorted(p.name for p in dest.iterdir()) == ["s8_wisp_fanout_high_load_all.tar.gz",
+                                                      "s8_wisp_fanout_high_load_all.tar.gz.sha256"]
+    with pytest.raises(SystemExit, match="not overwritten"):   # a second packing into the same folder
+        pr.package_stage("wisp_fanout_high_load", outdir, dest, stages_file=stages, lists_dir=lists,
+                         catalog_fn=lambda ds, count: PROMPTS[:count])
+    assert _listing(tmp_path / "ran") == before
+
+
+@pytest.mark.usefixtures("legacy_path")
+@pytest.mark.parametrize("stage, tag", [("wisp_fanout_grid", "fanout_wisp_stop_n1_s1"),
+                                        ("wisp_native_rest", "native_wisp_stop_n16_tail8_s1")])
+def test_package_of_the_files_the_simulator_writes(_simulator, monkeypatch, tmp_path, stage, tag):
+    """The rounds CSV and the decision log written by the simulator itself, for a shipped wisp line at a light load, where
+    many requests find the verifier idle: the package passes, every kept cell has the text of the raw file, and in the
+    package no request is served before it arrived."""
+    mode, line = crc.line_of_tag(tag)[1:]
+    stages, lists, outdir = _fake_stage(tmp_path, stage, [tag])
+    stages.write_text(stages.read_text().replace(" native ", f" {mode} "), encoding="utf-8")
+    raw = outdir / "runs" / tag / "raw"
+    cfg = crc.config_of_line(mode, line)
+    cfg["simulation"]["output_csv"] = str(raw / "label.csv")
+    _simulate(_simulator, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
+    (raw / "label.yaml").write_text(yaml.safe_dump(_written_for(cfg, stage, tag)), encoding="utf-8")
+    dest = tmp_path / "packages"
+    assert pr.package_stage(stage, outdir, dest, stages_file=stages, lists_dir=lists,
+                            catalog_fn=lambda ds, count: [f"p{i}" for i in range(count)]) == 0
+    members = _members(dest / f"s8_{stage}_all.tar.gz")
+    packed = _csv_rows(members[f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz"])
+    with (raw / "label.csv").open(newline="", encoding="utf-8") as handle:
+        written = list(csv.DictReader(handle))
+    kept = [c for c in pr.REDUCED_COLUMNS + pr.PAPER_COLUMNS if c not in ("N", "seed")]
+    assert [{c: row[c] for c in kept} for row in packed] == [{c: row[c] for c in kept} for row in written]
+    arrival = {(row["verification_batch_id"], row["client_id"]): float(row["server_arrival_ms"]) for row in packed}
+    decisions = _csv_rows(members[f"s8_{stage}_all/{tag}/wisp_decisions.csv.gz"])
+    assert len(decisions) == len(packed) >= 80
+    at_decision = [arrival[d["batch_id"], d["client_id"]] == float(d["decision_ms"]) for d in decisions]
+    assert all(arrival[d["batch_id"], d["client_id"]] <= float(d["decision_ms"]) for d in decisions)
+    assert sum(at_decision) >= 20, sum(at_decision)   # the case that matters: served at the moment of arrival
+
+
 # --- shared definitions and agreement ------------------------------------------------
 
 def test_prompt_catalog_hash_definition():
@@ -1899,7 +2256,7 @@ def test_draft_argmax_alignment():
     assert draft_argmax(NextIsPlusOne(), "cpu", context, []) == []
 
 
-def test_package_agreement_stage(tmp_path, capsys):
+def _package_agreement(tmp_path: Path) -> tuple[int, Path]:
     lists = tmp_path / "lists"
     lists.mkdir()
     (lists / "a_1A.txt").write_text("--split train --num-prompts 7424 --tag agreement_train\n", encoding="utf-8")
@@ -1914,7 +2271,12 @@ def test_package_agreement_stage(tmp_path, capsys):
     (outdir / "runs/agreement_train.log").write_text("wrote x\n", encoding="utf-8")
     (outdir / "runs/agreement_train.meta").write_text("tag=agreement_train\njob=1\nslot=A\nexit=0\n", encoding="utf-8")
     dest = tmp_path / "packages"
-    assert pr.package_stage("agreement", outdir, dest, stages_file=stages, lists_dir=lists) == 0
+    return pr.package_stage("agreement", outdir, dest, stages_file=stages, lists_dir=lists), dest
+
+
+def test_package_agreement_stage(tmp_path, capsys):
+    status, dest = _package_agreement(tmp_path)
+    assert status == 0
     members = _members(dest / "s8_agreement_all.tar.gz")
     assert "s8_agreement_all/agreement_train/gsm8k_train_agreement_by_position.csv.gz" in members
     sanity = _sanity(members, "agreement_train", "agreement")

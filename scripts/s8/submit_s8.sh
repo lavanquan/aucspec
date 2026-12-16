@@ -2,6 +2,7 @@
 # usage: bash scripts/s8/submit_s8.sh STAGE [go]
 # Submits the jobs of one stage of scripts/s8/stages.txt: one sbatch per row, 8 GCDs, two slots
 # (seq_slots_s8.sh). Stages marked "go" are submitted only with the word go, after a go message.
+# Stages marked "repack" ran already and are only packed again: they are never submitted.
 # Runs preflight.py on the stage first and submits nothing if it fails.
 # --dependency=singleton: a job waits until every earlier job of the same name (stage and job number) has
 # ended, so a stage submitted twice does not share its runs between two jobs that run side by side.
@@ -17,6 +18,9 @@ cd "$AUCSPEC_REPO" || exit 2
 K=scripts/s8
 ROWS=$(awk -v s="$STAGE" '$1 !~ /^#/ && $1 == s' $K/stages.txt)
 [ -n "$ROWS" ] || { echo "!! unknown stage $STAGE; stages: $(awk '$1 !~ /^#/ {print $1}' $K/stages.txt | sort -u | tr '\n' ' ')" >&2; exit 2; }
+if awk '{print $5}' <<<"$ROWS" | grep -qx repack; then
+  echo "!! stage $STAGE is only packed again, from the worktree where it ran: nothing was submitted (README, Pack again, no run)" >&2; exit 2
+fi
 if awk '{print $5}' <<<"$ROWS" | grep -qx go && [ "$GO" != go ]; then
   echo "!! stage $STAGE runs only after a go message: bash $K/submit_s8.sh $STAGE go" >&2; exit 2
 fi
