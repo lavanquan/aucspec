@@ -1599,8 +1599,8 @@ def test_submit_new_stages(tmp_path):
             ("slower_devices", "native", "10:00:00",
              "scripts/s8/lists/slower_devices_1A.txt scripts/s8/lists/slower_devices_1B.txt"),
             *((stage, "native", time, f"scripts/s8/lists/{stage}_1A.txt scripts/s8/lists/{stage}_1B.txt")
-              for stage, time in (("pair2_depths", "10:00:00"), ("pair2_curve_n16", "04:00:00"),
-                                  ("pair2_depths_n32", "05:00:00"), ("pair2_curve_n32", "04:00:00")))):
+              for stage, time in (("pair2_depths", "12:00:00"), ("pair2_curve_n16", "06:00:00"),
+                                  ("pair2_depths_n32", "05:00:00"), ("pair2_curve_n32", "05:00:00")))):
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
         r = _submit(repo, env, stage, "go")
@@ -1717,7 +1717,7 @@ def test_readme_commands_name_every_paper_stage():
         else:
             assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
             assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
-    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["215", "51"]
+    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["215", "219", "51"]
 
 
 def _readme_section(heading: str) -> str:
@@ -1727,6 +1727,26 @@ def _readme_section(heading: str) -> str:
                        flags=re.M | re.S)
     assert len(found) == 1, heading
     return found[0]
+
+
+def test_readme_check_of_this_branch():
+    """The count of this branch is checked from its own worktree, and Part 1 keeps the count of the worktree it sets up. Part 1
+    asks that its two stages with gate go are not submitted from the worktree of this branch, and gives no cut of a stage
+    that is only packed again."""
+    repack = [line.strip() for line in _readme_section("## Pack again, no run").splitlines()]
+    new = next(line.split()[3] for line in repack if line.startswith("git worktree add "))
+    check = [line.strip() for line in _readme_section("## Check of this branch, once").splitlines()]
+    assert [line for line in check if line.startswith(("export AUCSPEC_REPO=", "cd ", "bash "))] == [
+        f"export AUCSPEC_REPO={new}", 'cd "$AUCSPEC_REPO"',
+        "bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (215 runs)"]
+    r = run_preflight("--split-rows", "train=7473,test=1319")
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (215 runs)"
+    part1 = _readme_part(1)
+    old = next(line.split()[3] for line in part1.splitlines() if line.startswith("git worktree add "))
+    assert old != new and re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", part1) == ["219"]
+    assert "Please do not submit `wisp_fanout_high_load` or `wisp_native_n128` from `wt_s8f`." in " ".join(part1.split())
+    assert [job.gate for job in kc.read_stages() if job.stage in ("wisp_fanout_high_load", "wisp_native_n128")] == ["go"] * 3
+    assert "leave out" not in part1 and "Run only the four" not in part1
 
 
 def test_readme_packs_two_stages_again_from_the_worktree_where_they_ran():

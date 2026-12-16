@@ -1,10 +1,10 @@
 # s8 runs: launch kit
 
-This file has three sections for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again,
-no run** is for two stages that ran already: it packs them again and starts no job. **Second model pair, slower
-devices** has four new stages. **Fan-out at N = 24 to 56** has one new stage. Part 1 is for the four stages of the
-branch `s8-runs-5`. Part 2 is the README of the branch `s8-runs-2`, kept for its stages and for the steps after a failed
-run. Part 3 is the README of `s8-runs-4`.
+This file has a check and three sections for this branch, `s8-runs-6`, and three parts kept from earlier branches.
+**Pack again, no run** is for two stages that ran already: it packs them again and starts no job. **Check of this
+branch, once** checks every list of this branch. **Second model pair, slower devices** has four new stages. **Fan-out at
+N = 24 to 56** has one new stage. Part 1 is for the four stages of the branch `s8-runs-5`. Part 2 is the README of the
+branch `s8-runs-2`, kept for its stages and for the steps after a failed run. Part 3 is the README of `s8-runs-4`.
 
 ## Pack again, no run
 
@@ -44,6 +44,19 @@ send that output.
 
 * `results/s8/packages_repack/s8_<stage>_all.tar.gz` and its `.sha256` file, for both stages, unopened.
 
+## Check of this branch, once
+
+After the setup of `wt_s8f` (section Pack again, no run, step 1), and before any other command of this branch. This starts
+no job:
+
+```bash
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8f
+cd "$AUCSPEC_REPO"
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (215 runs)
+```
+
+If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
+
 ## Second model pair, slower devices
 
 Four stages of the second pair of models of Part 3, Llama-3.1-8B-Instruct (target) with Llama-3.2-1B-Instruct (draft),
@@ -62,10 +75,10 @@ cd "$AUCSPEC_REPO"
 Submit the stages in this order, each once. Please do not stop a stage once it has started.
 
 ```bash
-bash scripts/s8/submit_s8.sh pair2_depths go      # 1 job, 12 runs, time limit 10 h
-bash scripts/s8/submit_s8.sh pair2_curve_n16 go   # 1 job, 8 runs, time limit 4 h
+bash scripts/s8/submit_s8.sh pair2_depths go      # 1 job, 12 runs, time limit 12 h
+bash scripts/s8/submit_s8.sh pair2_curve_n16 go   # 1 job, 8 runs, time limit 6 h
 bash scripts/s8/submit_s8.sh pair2_depths_n32 go  # 1 job, 6 runs, time limit 5 h
-bash scripts/s8/submit_s8.sh pair2_curve_n32 go   # 1 job, 6 runs, time limit 4 h
+bash scripts/s8/submit_s8.sh pair2_curve_n32 go   # 1 job, 6 runs, time limit 5 h
 ```
 
 Each command first checks its stage, and submits nothing if the check fails. It must print `PREFLIGHT OK (12 runs)`,
@@ -223,11 +236,9 @@ Job 2 (N = 40, then N = 24):
 
 ## Part 1: rerun of the WISP-S rows
 
-In this branch the stages `wisp_fanout_grid` and `wisp_native_rest` are only packed again (section Pack again, no run),
-and preflight leaves them out of its count.
-
-**Run only the four `wisp_...` stages from this worktree.** Run all other stages from the worktrees they were
-sent with.
+This part is the README of `s8-runs-5` as it was sent, with "this worktree" meaning `wt_s8e`, and with `wisp_fanout_grid`
+and `wisp_native_rest` pointing to the section Pack again, no run. It starts no new run: its four stages ran in `wt_s8e`.
+Please do not submit `wisp_fanout_high_load` or `wisp_native_n128` from `wt_s8f`.
 
 168 runs in six jobs. The settings are those of the rows of the paper: GSM8K test split, 96 new tokens, 30 s warmup
 and 120 s window, seeds 1 to 3, and at each N the same x and the same questions per client. The fan-out runs with a fixed
@@ -255,14 +266,14 @@ cd "$AUCSPEC_REPO"
 Then check all lists. This starts no job:
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (215 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (219 runs)
 ```
 
 If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
 
 ### 2. Submit
 
-In this order. If GPU time is short, leave out the last stage, `wisp_native_rest`. Please do not stop a stage halfway. Submit each stage once. A second job with the same stage and job
+In this order. Please do not stop a stage halfway. Submit each stage once. A second job with the same stage and job
 number waits until the first has ended, and then skips the runs that exist.
 
 | Stage | Submit | Jobs, expected wall time |
