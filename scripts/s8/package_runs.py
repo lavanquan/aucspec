@@ -80,7 +80,7 @@ REDUCED_COLUMNS = [
 PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
-                "slower_devices"}
+                "slower_devices", "pair2_depths", "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32"}
 DERIVED_COLUMNS = ("N", "seed")   # filled from the run YAML when the rounds file lacks them (reduce_rounds)
 RUN_OUT_GAP_MS = 5000.0
 PARAM_TOLERANCE = 0.001  # the population file has three decimals

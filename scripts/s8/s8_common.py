@@ -45,9 +45,10 @@ WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 120.0}
 SMOKE_WINDOW = {"warmup_seconds": 15.0, "measurement_seconds": 60.0}
 DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
-TAILS = (5, 8, 9, 16)
+TAILS = (3, 5, 7, 8, 9, 16)
 # Stages whose every run has the shortest tail its depth set allows, largest depth + 1.
-TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slower_devices")
+TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slower_devices", "pair2_depths",
+                "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32")
 
 # Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
 # each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
@@ -121,6 +122,17 @@ STAGE_TAGS = {
     "slower_devices": {f"native_static_{arm}_s{seed}" for seed in (1, 2, 3) for arm in (
         "depth4_n16_tail5_max128", "depth8_n16_tail9_max128", "depth4_n16_tail5_max128_slow2",
         "depth8_n16_tail9_max128_slow2", "depth4_n128_tail5_max128_slow2", "depth8_n128_tail9_max128_slow2")},
+    # The second pair with devices that draft 1.5 times slower. The two runs of depth 4 at N = 16 with seeds 1 and 2 are
+    # in pair2_depths and in pair2_curve_n16, with the same settings; the stage in their path keeps them apart.
+    "pair2_depths": {f"native_static_depth{depth}_n{n}_tail{depth + 1}_pair2_slow1.5_s{seed}"
+                     for n in (128, 16) for depth in (4, 8) for seed in (1, 2, 3)},
+    "pair2_curve_n16": {f"native_static_depth{depth}_n16_tail{depth + 1}_pair2_slow1.5_s{seed}"
+                        for depth in (2, 6) for seed in (1, 2, 3)}
+                       | {f"native_static_depth4_n16_tail5_pair2_slow1.5_s{seed}" for seed in (1, 2)},
+    "pair2_depths_n32": {f"native_static_depth{depth}_n32_tail{depth + 1}_pair2_slow1.5_s{seed}"
+                         for depth in (4, 8) for seed in (1, 2, 3)},
+    "pair2_curve_n32": {f"native_static_depth{depth}_n32_tail{depth + 1}_pair2_slow1.5_s{seed}"
+                        for depth in (2, 6) for seed in (1, 2, 3)},
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}

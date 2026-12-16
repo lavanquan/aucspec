@@ -1,9 +1,9 @@
 # s8 runs: launch kit
 
-This file has one section for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again, no
-run** is for two stages that ran already: it packs them again and starts no job. Part 1 is for the four stages of the
-branch `s8-runs-5`. Part 2 is the README of the branch `s8-runs-2`, kept for its stages and for the steps after a failed
-run. Part 3 is the README of `s8-runs-4`.
+This file has two sections for this branch, `s8-runs-6`, and three parts kept from earlier branches. **Pack again, no
+run** is for two stages that ran already: it packs them again and starts no job. **Second model pair, slower devices**
+has four new stages. Part 1 is for the four stages of the branch `s8-runs-5`. Part 2 is the README of the branch
+`s8-runs-2`, kept for its stages and for the steps after a failed run. Part 3 is the README of `s8-runs-4`.
 
 ## Pack again, no run
 
@@ -43,6 +43,100 @@ send that output.
 
 * `results/s8/packages_repack/s8_<stage>_all.tar.gz` and its `.sha256` file, for both stages, unopened.
 
+## Second model pair, slower devices
+
+Four stages of the second pair of models of Part 3, Llama-3.1-8B-Instruct (target) with Llama-3.2-1B-Instruct (draft),
+from the same two folders, with emulated devices that draft 1.5 times slower: 32 runs in four jobs. They run from the
+worktree `wt_s8f` of this branch (section Pack again, no run, step 1), and they do not depend on any other run.
+
+### 1. In every new shell, before any other command of this section
+
+```bash
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8f
+cd "$AUCSPEC_REPO"
+```
+
+### 2. Run
+
+Submit the stages in this order, each once. Please do not stop a stage once it has started.
+
+```bash
+bash scripts/s8/submit_s8.sh pair2_depths go      # 1 job, 12 runs, time limit 10 h
+bash scripts/s8/submit_s8.sh pair2_curve_n16 go   # 1 job, 8 runs, time limit 4 h
+bash scripts/s8/submit_s8.sh pair2_depths_n32 go  # 1 job, 6 runs, time limit 5 h
+bash scripts/s8/submit_s8.sh pair2_curve_n32 go   # 1 job, 6 runs, time limit 4 h
+```
+
+Each command first checks its stage, and submits nothing if the check fails. It must print `PREFLIGHT OK (12 runs)`,
+`PREFLIGHT OK (8 runs)`, `PREFLIGHT OK (6 runs)` and `PREFLIGHT OK (6 runs)`. If it says that the weights of a model
+were not found, please do as in section 2 of Part 3.
+
+When a job has ended, the file `results/s8/<stage>/jobs/<stage>_1_<jobid>.out` holds one line `<tag> exit=0` per run and
+`=== SEQ_SLOTS_S8_DONE ===`. Then, one command per stage:
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py pair2_depths --population <population file>
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py pair2_curve_n16 --population <population file>
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py pair2_depths_n32 --population <population file>
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py pair2_curve_n32 --population <population file>
+```
+
+`<population file>` is the CSV of all 128 clients used for the earlier stages, also for these slower devices: the
+packager divides the drafting time of each client by 1.5 before it compares.
+
+### 3. What to send back, for each stage
+
+* `results/s8/packages/s8_<stage>_all.tar.gz` and its `.sha256` file, unopened.
+* The job output files `results/s8/<stage>/jobs/*.out`.
+
+Each stage can be sent as soon as it is packaged. Please keep the raw rounds CSVs (`results/s8/<stage>/runs/`), and
+please do not quote numbers from any file or log in chat. If a run fails, see section 5 of Part 3 and wait for an answer
+before rerunning anything.
+
+### 4. The runs
+
+Native verifier, static depth, at most 20 requests per batch and a token budget of 20 times the depth plus one, GSM8K
+train split, 30 s warmup and 120 s window, as in `pair2_batchtime`. The depth set of depth g is 0 to g and the tail is
+g + 1. The word `slow1.5` in a tag stands for clients that draft at 13.333333333333334 to 40.0 tokens/s in place of 20
+to 60: every client drafts 1.5 times slower, and its links, its fixed times and its questions stay the same.
+
+`pair2_depths` (N = 128, then N = 16):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `native_static_depth4_n128_tail5_pair2_slow1.5_s1` | `native_static_depth8_n128_tail9_pair2_slow1.5_s1` |
+| 2 | `native_static_depth8_n128_tail9_pair2_slow1.5_s2` | `native_static_depth4_n128_tail5_pair2_slow1.5_s2` |
+| 3 | `native_static_depth4_n128_tail5_pair2_slow1.5_s3` | `native_static_depth8_n128_tail9_pair2_slow1.5_s3` |
+| 4 | `native_static_depth8_n16_tail9_pair2_slow1.5_s1` | `native_static_depth4_n16_tail5_pair2_slow1.5_s1` |
+| 5 | `native_static_depth4_n16_tail5_pair2_slow1.5_s2` | `native_static_depth8_n16_tail9_pair2_slow1.5_s2` |
+| 6 | `native_static_depth8_n16_tail9_pair2_slow1.5_s3` | `native_static_depth4_n16_tail5_pair2_slow1.5_s3` |
+
+`pair2_curve_n16` (N = 16). Row 4 has the settings of two runs of `pair2_depths`, with the same tags; the stage in the
+path of a run and in its `sanity.txt` keeps them apart.
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `native_static_depth2_n16_tail3_pair2_slow1.5_s1` | `native_static_depth6_n16_tail7_pair2_slow1.5_s1` |
+| 2 | `native_static_depth6_n16_tail7_pair2_slow1.5_s2` | `native_static_depth2_n16_tail3_pair2_slow1.5_s2` |
+| 3 | `native_static_depth2_n16_tail3_pair2_slow1.5_s3` | `native_static_depth6_n16_tail7_pair2_slow1.5_s3` |
+| 4 | `native_static_depth4_n16_tail5_pair2_slow1.5_s1` | `native_static_depth4_n16_tail5_pair2_slow1.5_s2` |
+
+`pair2_depths_n32` (N = 32):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `native_static_depth8_n32_tail9_pair2_slow1.5_s1` | `native_static_depth4_n32_tail5_pair2_slow1.5_s1` |
+| 2 | `native_static_depth4_n32_tail5_pair2_slow1.5_s2` | `native_static_depth8_n32_tail9_pair2_slow1.5_s2` |
+| 3 | `native_static_depth8_n32_tail9_pair2_slow1.5_s3` | `native_static_depth4_n32_tail5_pair2_slow1.5_s3` |
+
+`pair2_curve_n32` (N = 32):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `native_static_depth2_n32_tail3_pair2_slow1.5_s1` | `native_static_depth6_n32_tail7_pair2_slow1.5_s1` |
+| 2 | `native_static_depth6_n32_tail7_pair2_slow1.5_s2` | `native_static_depth2_n32_tail3_pair2_slow1.5_s2` |
+| 3 | `native_static_depth2_n32_tail3_pair2_slow1.5_s3` | `native_static_depth6_n32_tail7_pair2_slow1.5_s3` |
+
 ## Part 1: rerun of the WISP-S rows
 
 In this branch the stages `wisp_fanout_grid` and `wisp_native_rest` are only packed again (section Pack again, no run),
@@ -77,7 +171,7 @@ cd "$AUCSPEC_REPO"
 Then check all lists. This starts no job:
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (147 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (179 runs)
 ```
 
 If preflight gives another number, `AUCSPEC_REPO` still names another worktree.

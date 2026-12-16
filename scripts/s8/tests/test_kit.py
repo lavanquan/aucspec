@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (147 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (179 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (147 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (179 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (246 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (278 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -88,9 +88,9 @@ def test_shipped_lists_follow_the_stage_table():
     assert {s: len(t) for s, t in tags.items()} == {
         "smoke": 1, "agreement": 2, "tailcheck": 2, "loadsweep": 16, "fanout_batchlog": 6,
         "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12, "pair2_agreement": 1, "pair2_batchtime": 8,
-        "slower_devices": 18,
+        "slower_devices": 18, "pair2_depths": 12, "pair2_curve_n16": 8, "pair2_depths_n32": 6, "pair2_curve_n32": 6,
         "wisp_fanout_high_load": 48, "wisp_native_n128": 21, "wisp_fanout_grid": 87, "wisp_native_rest": 12}
-    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 78
+    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 168
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -206,8 +206,8 @@ WIDE = "--gamma-choices " + ",".join(map(str, kc.DEPTHS_WIDE)) + " "
      "a native static arm of depth 4 has 0 to 4"),
     ("tailscan_1B.txt", lambda s: s.replace("--gamma-choices 0,1,2,3,4 ", WIDE),
      "a native static arm of depth 4 has 0 to 4"),
-    ("tailscan_1A.txt", lambda s: s.replace("target_native_tail=5", "target_native_tail=7").replace("tail5", "tail7"),
-     "target_native_tail 7: (5, 8, 9, 16) only"),
+    ("tailscan_1A.txt", lambda s: s.replace("target_native_tail=5", "target_native_tail=6").replace("tail5", "tail6"),
+     "target_native_tail 6: (3, 5, 7, 8, 9, 16) only"),
     ("smoke_1A.txt", lambda s: s.replace("target_native_tail=16", "target_native_tail=9").replace("tail16", "tail9"),
      "target_native_tail 9 < max depth 12 + 1"),
 ])
@@ -321,6 +321,8 @@ SHARED_TAGS = {   # tags that stand in two stages: in each stage the run has oth
     "native_static_depth4_n64_tail8_s1": ["tailcheck", "tailscan"],
     "native_static_depth4_n64_tail5_s1": ["tailscan", "depthpair_tight"],
     "fanout_static_depth4_n64_s1": ["fanout_batchlog", "wisp_fanout_high_load"],
+    "native_static_depth4_n16_tail5_pair2_slow1.5_s1": ["pair2_depths", "pair2_curve_n16"],
+    "native_static_depth4_n16_tail5_pair2_slow1.5_s2": ["pair2_depths", "pair2_curve_n16"],
 }
 
 
@@ -838,6 +840,10 @@ def test_slower_devices_settings_are_exact(tmp_path, edit, message):
     ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_pair2_slow2_s1") + f" --set {RANGE}=[10.0,30.0]",
      "is not a run of stage pair2_batchtime"),
     ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_max128_s1"), "is not a run of stage pair2_batchtime"),
+    ("pair2_batchtime_1A.txt", lambda s: s.replace("_pair2_s1", "_pair2_slow1.5_s1") + f" --set {RANGE}=[13.333333333333334,40.0]",
+     "is not a run of stage pair2_batchtime"),
+    ("slower_devices_1A.txt", lambda s: s.replace("_max128_slow2_", "_max128_slow1.5_").replace("[10.0,30.0]", "[13.333333333333334,40.0]"),
+     "is not a run of stage slower_devices"),
     ("depthpair_tight_1A.txt", lambda s: s.replace("tail5_s1", "tail5_max128_s1").replace("max_batch_size=32", "max_batch_size=128"),
      "the word max128 is not allowed in stage depthpair_tight"),
     ("depthpair_tight_1A.txt", lambda s: s.replace("tail5_s1", "tail5_slow2_s1") + f" --set {RANGE}=[10.0,30.0]",
@@ -890,6 +896,188 @@ def test_slower_devices_with_the_second_pair(tmp_path, monkeypatch, capsys, word
     assert sanity["device_factor"] == factor and sanity["target_model"] == SECOND_PAIR[0] and sanity["static_depth"] == 8
     (tmp_path / "x_1A.txt").write_text(line.replace("_pair2_", f"_pair2_{word}_") + f" --set {RANGE}=[5.0,15.0]\n", encoding="utf-8")
     assert pf.main(args) == 1 and f"{RANGE} = [5.0, 15.0], the tag stands for" in capsys.readouterr().out
+
+
+# --- stages of the second model pair with devices 1.5 times slower ------------------------
+
+# written out, so that a change in the lists and in s8_common together still shows: rows of each job, (N, depth, seed)
+# in slot A and in slot B, in order
+PAIR2_SLOW_ROWS = {
+    "pair2_depths": [((128, 4, 1), (128, 8, 1)), ((128, 8, 2), (128, 4, 2)), ((128, 4, 3), (128, 8, 3)),
+                     ((16, 8, 1), (16, 4, 1)), ((16, 4, 2), (16, 8, 2)), ((16, 8, 3), (16, 4, 3))],
+    "pair2_curve_n16": [((16, 2, 1), (16, 6, 1)), ((16, 6, 2), (16, 2, 2)), ((16, 2, 3), (16, 6, 3)),
+                        ((16, 4, 1), (16, 4, 2))],
+    "pair2_depths_n32": [((32, 8, 1), (32, 4, 1)), ((32, 4, 2), (32, 8, 2)), ((32, 8, 3), (32, 4, 3))],
+    "pair2_curve_n32": [((32, 2, 1), (32, 6, 1)), ((32, 6, 2), (32, 2, 2)), ((32, 2, 3), (32, 6, 3))],
+}
+SLOW15 = "[13.333333333333334,40.0]"   # 20 / 1.5 and 60 / 1.5 at full precision, as the line writes it
+PAIR2_SLOW_BY_LOAD = {16: (12.0, 116, 64), 32: (11.0, 116, 64), 128: (5.0, 58, 128)}   # N: x, questions per client, largest N
+PAIR2_SLOW_BY_DEPTH = {2: (3, 60), 4: (5, 100), 6: (7, 140), 8: (9, 180)}              # depth: tail, token budget
+
+
+def test_pair2_slow_slot_table():
+    for stage, rows in PAIR2_SLOW_ROWS.items():
+        assert [job.job for job in kc.read_stages() if job.stage == stage] == ["1"]
+        for i, slot in enumerate("AB"):
+            runs = _list_runs(f"{stage}_1{slot}.txt")
+            assert [(r["n"], r["depth"], r["seed"]) for r in runs] == [row[i] for row in rows], (stage, slot)
+            assert not any(r["repeat"] for r in runs)
+        lines = [line for slot in "AB" for line in kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt")]
+        assert sorted(kc.tag_of(kc.split_words(line)) for line in lines) == sorted(kc.STAGE_TAGS[stage])
+    assert [2 * len(rows) for rows in PAIR2_SLOW_ROWS.values()] == [12, 8, 6, 6]
+
+
+def test_every_pair2_slow_line_has_the_range_the_word_the_tail_and_the_budget_of_its_depth():
+    for stage, rows in PAIR2_SLOW_ROWS.items():
+        for i, slot in enumerate("AB"):
+            for (n, depth, seed), line in zip((row[i] for row in rows), kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt")):
+                tail, budget = PAIR2_SLOW_BY_DEPTH[depth]
+                words = kc.split_words(line)
+                assert kc.tag_of(words) == f"native_static_depth{depth}_n{n}_tail{tail}_pair2_slow1.5_s{seed}"
+                assert kc.option_values(words, "--set").count(f"{RANGE}={SLOW15}") == 1, line
+                for setting in (f"models.target_native_tail={tail}", f"verification_batching.verify_token_budget={budget}",
+                                "verification_batching.max_batch_size=20", f"controller.fixed_gamma={depth}"):
+                    assert kc.option_values(words, "--set").count(setting) == 1, (setting, line)
+                assert kc.option_values(words, "--gamma-choices") == [",".join(map(str, range(depth + 1)))]
+                assert kc.option_values(words, "--cells") == [f"{PAIR2_SLOW_BY_LOAD[n][0]}:{n}"]
+                assert kc.option_values(words, "--seeds") == [str(seed)]
+                assert "slow2" not in line and words[:2] == PAIR2_CONFIG.split()
+
+
+def test_settings_of_every_pair2_slow_run():
+    for stage in PAIR2_SLOW_ROWS:
+        for tag, words in _stage_lines(stage).items():
+            m = kc.TAG_RE.match(tag)
+            x, questions, largest = PAIR2_SLOW_BY_LOAD[int(m["n"])]
+            tail, budget = PAIR2_SLOW_BY_DEPTH[int(m["depth"])]
+            want = {**PAIR2_SAME, RANGE: [13.333333333333334, 40.0], "simulation.num_clients": int(m["n"]),
+                    "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
+                    "controller.min_interactivity_tps": x, "simulation.questions_per_client": questions,
+                    "simulation.population_n_max": largest, "controller.fixed_gamma": int(m["depth"]),
+                    "controller.gamma_choices": list(range(int(m["depth"]) + 1)), "models.target_native_tail": tail,
+                    "verification_batching.verify_token_budget": budget}
+            flat = pf.flatten(_native_yaml(words))
+            assert {key: flat.get(key) for key in want} == want, (stage, tag)
+            assert [speed * 1.5 for speed in flat[RANGE]] == [20.0, 60.0]
+
+
+@pytest.mark.parametrize("name, edit, message", [
+    ("pair2_depths_1A.txt", lambda s: s.replace("_slow1.5_", "_slow2_").replace(SLOW15, "[10.0,30.0]"),
+     "native_static_depth4_n128_tail5_pair2_slow2_s1 is not a run of stage pair2_depths"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("_slow1.5_", "_slow2_"), "is not a run of stage pair2_depths"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("_slow1.5_", "_"),
+     "native_static_depth4_n128_tail5_pair2_s1 is not a run of stage pair2_depths"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("_slow1.5_", "_").replace(f" --set {RANGE}={SLOW15}", ""),
+     "native_static_depth4_n128_tail5_pair2_s1 is not a run of stage pair2_depths"),
+    ("pair2_depths_1A.txt", lambda s: s.replace(f" --set {RANGE}={SLOW15}", ""),
+     f"{RANGE} = [20.0, 60.0], the tag stands for [13.333333333333334, 40.0]"),
+    ("pair2_depths_1A.txt", lambda s: s.replace(SLOW15, "[10.0,30.0]"),
+     f"{RANGE} = [10.0, 30.0], the tag stands for [13.333333333333334, 40.0]"),
+    ("pair2_depths_1A.txt", lambda s: s.replace(SLOW15, "[13.33,40.0]"),
+     f"{RANGE} = [13.33, 40.0], the tag stands for [13.333333333333334, 40.0]"),
+    ("pair2_depths_1A.txt", lambda s: s.replace(SLOW15, "[13.333333333333332,40.0]"),
+     f"{RANGE} = [13.333333333333332, 40.0], the tag stands for [13.333333333333334, 40.0]"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("native_tail=5", "native_tail=7").replace("_tail5_", "_tail7_"),
+     "is not a run of stage pair2_depths"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("native_tail=5", "native_tail=7"), "target_native_tail 7, tag says 5"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("token_budget=100", "token_budget=140"),
+     "verification_batching.verify_token_budget = 140, the tag stands for 100"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("--cells 5.0:128", "--cells 7.0:128"), "x = 7.0 at N = 128, layout says 5.0"),
+    ("pair2_depths_1A.txt", lambda s: s.replace("questions_per_client=58", "questions_per_client=116"),
+     "questions_per_client = 116 at N = 128, layout says 58"),
+    ("pair2_depths_1A.txt", lambda s: s.replace(PAIR2_CONFIG, ""),
+     f"models.target = 'Qwen/Qwen2.5-7B-Instruct', the tag stands for '{LLAMA_8B}'"),
+    ("pair2_curve_n16_1A.txt", lambda s: s.replace("native_tail=3", "native_tail=5"), "target_native_tail 5, tag says 3"),
+    ("pair2_curve_n16_1A.txt", lambda s: s.replace("native_tail=3", "native_tail=5").replace("_tail3_", "_tail5_"),
+     "is not a run of stage pair2_curve_n16"),
+    ("pair2_curve_n16_1A.txt", lambda s: s.replace("token_budget=60", "token_budget=100"),
+     "verification_batching.verify_token_budget = 100, the tag stands for 60"),
+    ("pair2_curve_n16_1B.txt", lambda s: s.replace("token_budget=140", "token_budget=180"),
+     "verification_batching.verify_token_budget = 180, the tag stands for 140"),
+    ("pair2_curve_n16_1B.txt", lambda s: s.replace(SLOW15, "[10.0,30.0]"), "the tag stands for [13.333333333333334, 40.0]"),
+    ("pair2_depths_n32_1A.txt", lambda s: s.replace("_n32_", "_n16_").replace("--cells 11.0:32", "--cells 12.0:16"),
+     "native_static_depth8_n16_tail9_pair2_slow1.5_s1 is not a run of stage pair2_depths_n32"),
+    ("pair2_depths_n32_1A.txt", lambda s: s.replace("--cells 11.0:32", "--cells 12.0:32"), "x = 12.0 at N = 32, layout says 11.0"),
+    ("pair2_curve_n32_1A.txt", lambda s: s.replace("_slow1.5_", "_slow2_").replace(SLOW15, "[10.0,30.0]"),
+     "is not a run of stage pair2_curve_n32"),
+    ("pair2_curve_n32_1A.txt", lambda s: s.replace(f" --set {RANGE}={SLOW15}", ""),
+     f"{RANGE} = [20.0, 60.0], the tag stands for [13.333333333333334, 40.0]"),
+])
+def test_pair2_slow_settings_are_exact(tmp_path, name, edit, message):
+    """A line with the word slow2, without the word slow1.5, or with another range, tail, budget or x is refused."""
+    line = kc.read_list(kc.LISTS_DIR / name)[0]
+    assert edit(line) != line
+    lists = _lists_with(tmp_path, name, edit)
+    r = run_preflight("--split-rows", "7473", "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(lists))
+    assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stdout and message in r.stdout, r.stdout
+
+
+def test_shift_runs_stay_in_their_stage(tmp_path, capsys):
+    """The two runs of depth 4 at N = 16 with seeds 1 and 2 have the same tags in pair2_depths and pair2_curve_n16. Each
+    stage packs its own run, and a run written for the other stage is reported as such."""
+    tags = [f"native_static_depth4_n16_tail5_pair2_slow1.5_s{seed}" for seed in (1, 2)]
+    stages = ("pair2_depths", "pair2_curve_n16")
+    pop = tmp_path / "population.csv"   # the rounds have clients of 40 tokens/s: 60 tokens/s, 16.667 ms, on standard devices
+    pd.DataFrame({"client_id": [0, 1], "rtt": [20.0, 21.0], "dfix": [10.0, 10.0], "tau_d": [16.667, 16.667]}).to_csv(pop, index=False)
+    for stage in stages:
+        assert set(tags) <= kc.STAGE_TAGS[stage] and set(tags) <= set(_stage_lines(stage))
+        (tmp_path / stage).mkdir()
+        _, _, outdir = _fake_stage(tmp_path / stage, stage, tags, _rounds(4))
+        for tag in tags:
+            cfg = _native_yaml(_stage_lines(stage)[tag])
+            (outdir / "runs" / tag / "raw/label.yaml").write_text(yaml.safe_dump(_written_for(cfg, stage, tag)),
+                                                                  encoding="utf-8")
+
+    def package(stage, outdir_stage, dest):
+        base = tmp_path / stage
+        return pr.package_stage(stage, tmp_path / outdir_stage / "out", tmp_path / dest, pop,
+                                stages_file=base / "stages.txt", lists_dir=base / "lists", catalog_fn=lambda ds, count: PROMPTS)
+
+    assert [package(stage, stage, "packages") for stage in stages] == [0, 0]
+    for stage in stages:
+        members = _members(tmp_path / f"packages/s8_{stage}_all.tar.gz")
+        assert sorted({name.split("/")[1] for name in members} - {"logs"}) == sorted(tags)
+        for tag in tags:
+            sanity = _sanity(members, tag, stage)
+            assert {k: sanity[k] for k in ("stage", "tag", "problems", "device_range", "device_factor", "max_requests",
+                                           "verify_token_budget", "target_x", "tail", "static_depth",
+                                           "clients_param_mismatch")} == {
+                "stage": stage, "tag": tag, "problems": "none", "device_range": "13.333333333333334,40.0",
+                "device_factor": "1.5", "max_requests": "20", "verify_token_budget": "100", "target_x": "12.0", "tail": "5",
+                "static_depth": "4", "clients_param_mismatch": "0"}
+            reduced = pd.read_csv(gzip.open(io.BytesIO(members[f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz"])))
+            assert list(reduced.columns) == pr.REDUCED_COLUMNS + pr.TOKEN_COLUMNS
+    capsys.readouterr()
+    for stage, other in (stages, stages[::-1]):   # each stage given the output folder of the other
+        assert package(stage, other, f"mixed_{stage}") == 1
+        members = _members(tmp_path / f"mixed_{stage}/s8_{stage}_all.tar.gz")
+        for tag in tags:
+            assert _sanity(members, tag, stage)["problems"] == f"the run was not written for stage {stage}"
+
+
+def test_readme_second_pair_slower_devices():
+    """The commands, checks, time limits and tables of the section are those of stages.txt and of the lists."""
+    text = _readme_section("## Second model pair, slower devices")
+    stages = list(PAIR2_SLOW_ROWS)
+    jobs = {job.stage: job for job in kc.read_stages() if job.stage in stages}
+    lines = [line.split("#")[0].strip() for line in text.splitlines()]
+    repack = [line.strip() for line in _readme_section("## Pack again, no run").splitlines()]
+    new = next(line.split()[3] for line in repack if line.startswith("git worktree add "))   # the worktree of this branch
+    assert [line for line in lines if line.startswith("export AUCSPEC_REPO=")] == [f"export AUCSPEC_REPO={new}"]
+    assert re.findall(r"^bash scripts/s8/submit_s8.sh (\S+) go +# 1 job, (\d+) runs, time limit (\d+) h$", text, re.M) == [
+        (stage, str(2 * len(PAIR2_SLOW_ROWS[stage])), str(int(jobs[stage].time.split(":")[0]))) for stage in stages]
+    assert all(jobs[stage].time.endswith(":00:00") for stage in stages)
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["12", "8", "6", "6"]
+    package = "bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py"
+    assert [line for line in lines if line.startswith(package)] == [
+        f"{package} {stage} --population <population file>" for stage in stages]
+    shown = re.findall(r"^\| (\d+) \| `(\S+)` \| `(\S+)` \|$", text, re.M)
+    rows = [row for stage in stages for row in zip(*([kc.tag_of(kc.split_words(line))
+                                                       for line in kc.read_list(kc.LISTS_DIR / f"{stage}_1{slot}.txt")]
+                                                      for slot in "AB"))]
+    assert [(a, b) for _, a, b in shown] == rows
+    assert [int(i) for i, _, _ in shown] == [i for rows in PAIR2_SLOW_ROWS.values() for i in range(1, len(rows) + 1)]
+    assert "13.333333333333334 to 40.0 tokens/s" in text
 
 
 # --- tags of the two branches that this kit joins ------------------------------------
@@ -1280,7 +1468,10 @@ def test_submit_new_stages(tmp_path):
             ("pair2_batchtime", "native", "06:00:00",
              "scripts/s8/lists/pair2_batchtime_1A.txt scripts/s8/lists/pair2_batchtime_1B.txt"),
             ("slower_devices", "native", "10:00:00",
-             "scripts/s8/lists/slower_devices_1A.txt scripts/s8/lists/slower_devices_1B.txt")):
+             "scripts/s8/lists/slower_devices_1A.txt scripts/s8/lists/slower_devices_1B.txt"),
+            *((stage, "native", time, f"scripts/s8/lists/{stage}_1A.txt scripts/s8/lists/{stage}_1B.txt")
+              for stage, time in (("pair2_depths", "10:00:00"), ("pair2_curve_n16", "04:00:00"),
+                                  ("pair2_depths_n32", "05:00:00"), ("pair2_curve_n32", "04:00:00")))):
         r = _submit(repo, env, stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr and not log.exists()
         r = _submit(repo, env, stage, "go")
@@ -1395,7 +1586,7 @@ def test_readme_commands_name_every_paper_stage():
         else:
             assert f"bash scripts/s8/submit_s8.sh {stage} go" in text
             assert f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {stage} --population <population file>" in text
-    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["147", "51"]
+    assert re.findall(r"must end with: PREFLIGHT OK \((\d+) runs\)", text) == ["179", "51"]
 
 
 def _readme_section(heading: str) -> str:

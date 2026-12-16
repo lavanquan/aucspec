@@ -15,6 +15,11 @@ depthloads_tight  2    native     09:00:00  go    depthloads_tight_2A.txt  depth
 pair2_agreement   1    agreement  01:00:00  go    pair2_agreement_1A.txt  -
 pair2_batchtime   1    native     06:00:00  go    pair2_batchtime_1A.txt  pair2_batchtime_1B.txt
 slower_devices    1    native     10:00:00  go    slower_devices_1A.txt   slower_devices_1B.txt
+# The second model pair with devices that draft 1.5 times slower, in this order.
+pair2_depths      1    native     10:00:00  go    pair2_depths_1A.txt     pair2_depths_1B.txt
+pair2_curve_n16   1    native     04:00:00  go    pair2_curve_n16_1A.txt  pair2_curve_n16_1B.txt
+pair2_depths_n32  1    native     05:00:00  go    pair2_depths_n32_1A.txt  pair2_depths_n32_1B.txt
+pair2_curve_n32   1    native     04:00:00  go    pair2_curve_n32_1A.txt  pair2_curve_n32_1B.txt
 # The stages below have the settings of the rows of the paper (PAPER_STAGES in s8_common.py).
 wisp_fanout_high_load  1  fanout  08:00:00  go  wisp_fanout_high_load_1A.txt  wisp_fanout_high_load_1B.txt
 wisp_fanout_high_load  2  fanout  08:00:00  go  wisp_fanout_high_load_2A.txt  wisp_fanout_high_load_2B.txt
