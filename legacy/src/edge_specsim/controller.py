@@ -1003,10 +1003,11 @@ class OnlineController:
         elif self.policy == "capacity_dpp":
             if self.lag_rule is not None:
                 gamma = self._lag_rule_gamma(client)
-            else:
-                gamma = self._capacity_dpp_gamma(
-                    client, use_ucb=self.capacity_dpp_acceptance_estimate == "ucb"
-                )
+                client.last_selected_gamma = gamma
+                return gamma  # R4 has no forced exploration
+            gamma = self._capacity_dpp_gamma(
+                client, use_ucb=self.capacity_dpp_acceptance_estimate == "ucb"
+            )
         elif self.policy == "capacity_dpp_known_alpha":
             gamma = self._capacity_dpp_gamma(client, use_ucb=False)
         elif self.policy == "wisp":

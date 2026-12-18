@@ -524,6 +524,18 @@ class VerificationBatcher:
                 float(signal.theta_f_ms_per_token) / float(self.target_replication_factor)
             )
             compute_bound_batch_service_ms = theta_f_ms_per_token * batch_token_cost
+        verify_finish_ms = batch_metadata.batch_start_ms + modeled_batch_service_ms
+        lag_tbar = None
+        lag_pbar = None
+        lag_kbar = None
+        if self.server_queue.lag_rule is not None:
+            lag_tbar, lag_pbar, lag_kbar = self.server_queue.lag_rule.on_batch_end(
+                batch_id=batch_metadata.batch_id,
+                k=batch_metadata.batch_size,
+                positions=batch_metadata.batch_token_cost,
+                start_ms=batch_metadata.batch_start_ms,
+                end_ms=verify_finish_ms,
+            )
         batch_metadata = VerificationBatchMetadata(
             batch_id=batch_metadata.batch_id,
             batch_size=batch_metadata.batch_size,
@@ -536,7 +548,7 @@ class VerificationBatcher:
             theta_f_ms_per_token=theta_f_ms_per_token,
             batch_ready_ms=batch_metadata.batch_ready_ms,
             batch_start_ms=batch_metadata.batch_start_ms,
-            verify_finish_ms=batch_metadata.batch_start_ms + modeled_batch_service_ms,
+            verify_finish_ms=verify_finish_ms,
             forced_service=batch_metadata.forced_service,
             sum_capacity_value=batch_metadata.sum_capacity_value,
             backlog_token_cost=batch_metadata.backlog_token_cost,
@@ -546,16 +558,11 @@ class VerificationBatcher:
             lag_rule_active_set_size=batch_metadata.lag_rule_active_set_size,
             lag_rule_overdue_placed=batch_metadata.lag_rule_overdue_placed,
             lag_rule_skipped_by_client=batch_metadata.lag_rule_skipped_by_client,
+            lag_rule_tbar=lag_tbar,
+            lag_rule_pbar=lag_pbar,
+            lag_rule_kbar=lag_kbar,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
-        if self.server_queue.lag_rule is not None:
-            self.server_queue.lag_rule.on_batch_end(
-                batch_id=batch_metadata.batch_id,
-                k=batch_metadata.batch_size,
-                positions=batch_metadata.batch_token_cost,
-                start_ms=batch_metadata.batch_start_ms,
-                end_ms=batch_metadata.verify_finish_ms,
-            )
         if self.scheduler_name == "wisp":
             # the selection that produced `batch`: no pop between the two (see _loop)
             self.wisp_decisions.extend(

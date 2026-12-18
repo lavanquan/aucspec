@@ -440,7 +440,8 @@ class EdgeSpecSimulator:
             info = self._lag_rule.startup_info()
             print(
                 f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
-                f"K0={info['K0']} n_i_timing_mode={info['n_i_timing_mode']}"
+                f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
+                f"n_i_timing_mode={info['n_i_timing_mode']}"
             )
 
     @staticmethod
@@ -1174,8 +1175,9 @@ class EdgeSpecSimulator:
                 verifier_token_cost=batch_metadata.batch_token_cost,
             )
         lag_rule = getattr(self, "_lag_rule", None)
+        lag_obs_n = None
         if lag_rule is not None:
-            lag_rule.on_receipt(
+            lag_obs_n = lag_rule.on_receipt(
                 client_id=client.client_id,
                 n_tok=useful,
                 rec_t=virtual_timing["client_receive_ms"],
@@ -1324,6 +1326,11 @@ class EdgeSpecSimulator:
             record["lag_guard_fired"] = batch_metadata.lag_rule_guard_fired
             record["lag_guard_overdue_placed"] = batch_metadata.lag_rule_overdue_placed
             record["lag_batch_active_set_size"] = batch_metadata.lag_rule_active_set_size
+            record["lag_Tbar"] = batch_metadata.lag_rule_tbar
+            record["lag_Pbar"] = batch_metadata.lag_rule_pbar
+            record["lag_kbar"] = batch_metadata.lag_rule_kbar
+            record["lag_obs_n"] = lag_obs_n
+            record["lag_batch_complete_time_ms"] = float(batch_metadata.verify_finish_ms)
         client_receive_ms = float(record["client_receive_ms"])
         in_measurement_window = client_receive_ms >= self.measurement_start_ms
         if self.measurement_end_ms is not None:

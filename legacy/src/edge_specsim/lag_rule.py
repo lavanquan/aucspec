@@ -45,8 +45,8 @@ RATE_WINDOW_MS = 10000.0
 T_OUT_MS = 2000.0
 TIE_TOL = 1e-12
 
-N_I_TIMING_MODE_VIRTUAL_CLOCK = "virtual_clock"
-N_I_TIMING_MODE_SERVER_ARRIVAL = "server_arrival"
+N_I_TIMING_MODE_VIRTUAL_CLOCK = "virtual_clock_r4"
+N_I_TIMING_MODE_SERVER_ARRIVAL = "server_arrival_wall_clock"
 
 
 def lag_rule_setting(
@@ -77,6 +77,12 @@ def lag_rule_setting(
             raise ValueError(
                 "controller.lag_rule: true requires "
                 f"verification_batching.scheduler: capacity_knapsack, got {scheduler!r}"
+            )
+        dispatch_mode = str(batching_cfg.get("dispatch_mode", "window")).lower()
+        if dispatch_mode != "continuous":
+            raise ValueError(
+                "controller.lag_rule: true requires "
+                f"verification_batching.dispatch_mode: continuous, got {dispatch_mode!r}"
             )
         signal = str(batching_cfg.get("theta_f_signal", "none")).lower()
         if signal != "fixed":
@@ -237,6 +243,7 @@ class LagBatchPlan:
     overdue_placed: int
     had_overdue: bool
     warnings: tuple[str, ...]
+    state_version: int
 
 
 def select_batch_core(
@@ -369,6 +376,7 @@ class LagRuleState:
         self.pbar: float | None = None
         self.kbar: float | None = None
         self._seen_batch_ids: set[int] = set()
+        self._state_version: int = 0
         self.recent: list[tuple[float, int, float]] = []
         self.skipped: dict[int, int] = {}
 
@@ -395,7 +403,7 @@ class LagRuleState:
             "w_z": W_Z_CONST,
             "V_s": V_S_CONST,
             "W": W_CONST,
-            "c_w": C_W,
+            "m_guard_cw": C_W,
             "rate_window_ms": RATE_WINDOW_MS,
             "t_out_ms": T_OUT_MS,
         }
@@ -498,16 +506,25 @@ class LagRuleState:
                 else:
                     self.hold_no += 1
 
+        fill_used = 1.0 if fill is None else float(fill)
+        pi_i = 1.0
+        for a in profile_up[: self.gmax]:
+            pi_i *= max(0.0, min(1.0, float(a)))
         terms: dict[str, Any] = {
             "lag_pre_trunc_depth": int(g),
             "lag_active_set_size": int(n_act),
             "lag_hold_evaluated": bool(evaluated),
             "lag_hold_applied": bool(evaluated and g0 is not None and g < g0),
+            "lag_hold_chosen_g": int(g) if evaluated else None,
             "lag_g1": int(g1),
             "lag_g0": int(g0) if g0 is not None else None,
             "lag_z": float(z),
             "lag_L_i": float(lag_i),
             "lag_d": float(d),
+            "lag_n_i": self.n_i.get(c),
+            "lag_fill": fill_used,
+            "lag_Pi_i": float(pi_i),
+            "lag_decision_time_ms": float(now),
         }
         return int(g), terms
 
@@ -560,6 +577,7 @@ class LagRuleState:
                 overdue_placed=0,
                 had_overdue=False,
                 warnings=(),
+                state_version=self._state_version,
             )
 
         local_warnings: list[str] = []
@@ -586,6 +604,7 @@ class LagRuleState:
             overdue_placed=od_placed,
             had_overdue=had_od,
             warnings=tuple(local_warnings),
+            state_version=self._state_version,
         )
 
     def commit_batch(
@@ -595,6 +614,10 @@ class LagRuleState:
         actual_selected: Sequence[Any],
     ) -> dict[str, Any]:
         """Commit a planned batch once (right before timed verification)."""
+        assert plan.state_version == self._state_version, (
+            f"stale LagBatchPlan: plan.state_version={plan.state_version} "
+            f"!= state._state_version={self._state_version}"
+        )
         for c in plan.expired_ids:
             if c in self.active:
                 self.active.discard(c)
@@ -633,6 +656,7 @@ class LagRuleState:
                 if new_cnt > self.max_skipped:
                     self.max_skipped = new_cnt
 
+        self._state_version += 1
         return {
             "guard_fired": bool(plan.had_overdue),
             "overdue_placed": int(plan.overdue_placed),
@@ -660,10 +684,10 @@ class LagRuleState:
         positions: int,
         start_ms: float,
         end_ms: float,
-    ) -> None:
+    ) -> tuple[float | None, float | None, float | None]:
         """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05)."""
         if batch_id in self._seen_batch_ids:
-            return
+            return self.tbar, self.pbar, self.kbar
         self._seen_batch_ids.add(int(batch_id))
         t_ms = float(end_ms) - float(start_ms)
         if self.tbar is None:
@@ -674,6 +698,8 @@ class LagRuleState:
             self.tbar = (1.0 - BATCH_EMA_W) * self.tbar + BATCH_EMA_W * t_ms
             self.pbar = (1.0 - BATCH_EMA_W) * self.pbar + BATCH_EMA_W * float(positions)
             self.kbar = (1.0 - BATCH_EMA_W) * self.kbar + BATCH_EMA_W * float(k)
+        self._state_version += 1
+        return self.tbar, self.pbar, self.kbar
 
     def on_receipt(
         self,
@@ -682,7 +708,7 @@ class LagRuleState:
         rec_t: float,
         arrival_ms: float,
         uplink_ms: float,
-    ) -> None:
+    ) -> float:
         """R4: update S_i, last_receipt_time, recent, n_i, and mark idle until next send."""
         c = int(client_id)
         self.in_flight[c] = False
@@ -698,6 +724,8 @@ class LagRuleState:
             self.n_i[c] = obs_n
         else:
             self.n_i[c] = (1.0 - NI_EMA_W) * prev + NI_EMA_W * obs_n
+        self._state_version += 1
+        return obs_n
 
     def stays(self, client_id: int, rec_t: float) -> bool:
         """R4 leave: stop sending on first rec_t >= t_leave; remain in A until expire_idle."""

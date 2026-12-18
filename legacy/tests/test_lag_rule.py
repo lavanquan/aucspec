@@ -26,6 +26,7 @@ from edge_specsim.lag_rule import (
     DAMP_FLOOR,
     FILL_EMA_W,
     NI_EMA_W,
+    N_I_TIMING_MODE_SERVER_ARRIVAL,
     N_I_TIMING_MODE_VIRTUAL_CLOCK,
     RATE_WINDOW_MS,
     TIE_TOL,
@@ -119,25 +120,32 @@ def test_lag_rule_setting_defaults_and_validation():
     with pytest.raises(ValueError, match="capacity_knapsack"):
         lag_rule_setting(
             {"lag_rule": True, "policy": "capacity_dpp"},
-            {"scheduler": "fcfs", "theta_f_signal": "fixed", "theta_f_fixed_ms": 2.15},
+            {"scheduler": "fcfs", "dispatch_mode": "continuous", "theta_f_signal": "fixed", "theta_f_fixed_ms": 2.15},
         )
+
+    for bad_dispatch in (None, "window", "batch"):
+        batching = {"scheduler": "capacity_knapsack", "theta_f_signal": "fixed", "theta_f_fixed_ms": 2.15}
+        if bad_dispatch is not None:
+            batching["dispatch_mode"] = bad_dispatch
+        with pytest.raises(ValueError, match="dispatch_mode: continuous"):
+            lag_rule_setting({"lag_rule": True, "policy": "capacity_dpp"}, batching)
 
     with pytest.raises(ValueError, match="theta_f_signal: fixed"):
         lag_rule_setting(
             {"lag_rule": True, "policy": "capacity_dpp"},
-            {"scheduler": "capacity_knapsack", "theta_f_signal": "measured", "theta_f_fixed_ms": 2.15},
+            {"scheduler": "capacity_knapsack", "dispatch_mode": "continuous", "theta_f_signal": "measured", "theta_f_fixed_ms": 2.15},
         )
 
     for bad_theta in (None, True, -0.1, float("nan"), float("inf"), "2.15"):
         with pytest.raises(ValueError, match="theta_f_fixed_ms"):
             lag_rule_setting(
                 {"lag_rule": True, "policy": "capacity_dpp"},
-                {"scheduler": "capacity_knapsack", "theta_f_signal": "fixed", "theta_f_fixed_ms": bad_theta},
+                {"scheduler": "capacity_knapsack", "dispatch_mode": "continuous", "theta_f_signal": "fixed", "theta_f_fixed_ms": bad_theta},
             )
 
     assert lag_rule_setting(
         {"lag_rule": True, "policy": "capacity_dpp"},
-        {"scheduler": "capacity_knapsack", "theta_f_signal": "fixed", "theta_f_fixed_ms": 2.15},
+        {"scheduler": "capacity_knapsack", "dispatch_mode": "continuous", "theta_f_signal": "fixed", "theta_f_fixed_ms": 2.15},
     ) is True
 
 
@@ -387,31 +395,37 @@ def test_event_updates_and_startup_info():
     assert info["lag_rule"] is True
     assert info["theta"] == 2.15 and info["b"] == 2.15
     assert info["K0"] == 20
-    assert info["n_i_timing_mode"] == N_I_TIMING_MODE_VIRTUAL_CLOCK
+    assert info["m_guard_cw"] == 3 and "c_w" not in info
+    assert info["n_i_timing_mode"] == "virtual_clock_r4" == N_I_TIMING_MODE_VIRTUAL_CLOCK
+    assert N_I_TIMING_MODE_SERVER_ARRIVAL == "server_arrival_wall_clock"
 
-    st.on_receipt(0, n_tok=3, rec_t=120.0, arrival_ms=80.0, uplink_ms=10.0)
+    obs1 = st.on_receipt(0, n_tok=3, rec_t=120.0, arrival_ms=80.0, uplink_ms=10.0)
+    assert math.isclose(obs1, 50.0, abs_tol=1e-15)
     assert st.S[0] == 3.0
     assert math.isclose(st.n_i[0], 50.0, abs_tol=1e-15)
-    st.on_receipt(0, n_tok=2, rec_t=200.0, arrival_ms=140.0, uplink_ms=10.0)
+    obs2 = st.on_receipt(0, n_tok=2, rec_t=200.0, arrival_ms=140.0, uplink_ms=10.0)
+    assert math.isclose(obs2, 70.0, abs_tol=1e-15)
     assert st.S[0] == 5.0
     assert math.isclose(st.n_i[0], 0.8 * 50.0 + 0.2 * 70.0, abs_tol=1e-15)
     assert len(st.recent) == 2
 
-    st.on_batch_end(0, k=4, positions=16, start_ms=100.0, end_ms=180.0)
-    assert (st.tbar, st.pbar, st.kbar) == (80.0, 16.0, 4.0)
+    assert st.on_batch_end(0, k=4, positions=16, start_ms=100.0, end_ms=180.0) == (80.0, 16.0, 4.0)
     # Duplicate batch_id ignored
-    st.on_batch_end(0, k=99, positions=99, start_ms=0.0, end_ms=999.0)
-    assert (st.tbar, st.pbar, st.kbar) == (80.0, 16.0, 4.0)
-    st.on_batch_end(1, k=8, positions=20, start_ms=180.0, end_ms=280.0)
-    assert math.isclose(st.tbar, 0.95 * 80.0 + 0.05 * 100.0, abs_tol=1e-15)
-    assert math.isclose(st.pbar, 0.95 * 16.0 + 0.05 * 20.0, abs_tol=1e-15)
-    assert math.isclose(st.kbar, 0.95 * 4.0 + 0.05 * 8.0, abs_tol=1e-15)
+    assert st.on_batch_end(0, k=99, positions=99, start_ms=0.0, end_ms=999.0) == (80.0, 16.0, 4.0)
+    tbar, pbar, kbar = st.on_batch_end(1, k=8, positions=20, start_ms=180.0, end_ms=280.0)
+    assert math.isclose(tbar, 0.95 * 80.0 + 0.05 * 100.0, abs_tol=1e-15)
+    assert math.isclose(pbar, 0.95 * 16.0 + 0.05 * 20.0, abs_tol=1e-15)
+    assert math.isclose(kbar, 0.95 * 4.0 + 0.05 * 8.0, abs_tol=1e-15)
 
     # None of the diagnostic keys may contain forbidden s8 OUTCOME_WORDS
     outcome_words = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepted",
                      "questions_done", "questions_completed", "tokens_per", "throughput", "latency")
     _, terms = st.choose_depth(0, 210.0, [0.9, 0.9, 0.9, 0.9], 0.5, 0.0)
-    all_keys = set(terms) | {"lag_skipped_batches", "lag_guard_fired", "lag_guard_overdue_placed", "lag_batch_active_set_size"}
+    all_keys = set(terms) | {
+        "lag_skipped_batches", "lag_guard_fired", "lag_guard_overdue_placed",
+        "lag_batch_active_set_size", "lag_Tbar", "lag_Pbar", "lag_kbar",
+        "lag_obs_n", "lag_batch_complete_time_ms",
+    }
     for key in all_keys:
         assert not any(w in key for w in outcome_words), key
 
@@ -641,3 +655,121 @@ def test_bit_identity_when_lag_rule_disabled():
         return gammas, terms, picked
 
     assert run_once(False) == run_once(True)
+
+
+# ---------------------------------------------------------------------------
+# 11. Review-fix regressions: forced service, join+expire, exploration bypass,
+#     state_version guard, and G8.3 diagnostics
+# ---------------------------------------------------------------------------
+
+def test_forced_service_fallback_through_commit_batch():
+    st = LagRuleState([0, 1], theta=2.0, gmax=4, budget=2, bmax=32, client_draft_profiles={0: (5, 1), 1: (5, 1)})
+    r0 = _make_queue_req(0, 10.0, gamma=4)  # cost 5 > budget 2
+    r1 = _make_queue_req(1, 20.0, gamma=4)  # cost 5 > budget 2
+    q = VerificationQueue()
+    q.lag_rule = st
+    q.wisp_server_free_ms = 20.0
+    q.push(r0)
+    q.push(r1)
+    picked = q.pop_batch("capacity_knapsack", max_batch_size=32, batch_wait_ms=10.0, verify_token_budget=2, utility_lambda=0.0)
+    assert q.last_batch_forced_service is True
+    assert [r.client_id for r in picked] == [0]
+    plan, planned_eligible = q._lag_rule_last_plan
+    assert plan.selected == ()
+    diag = st.commit_batch(plan, planned_eligible, picked)
+    assert diag["selected_skipped"] == {0: 0}
+    assert id(r0) not in st.skipped
+    assert st.skipped[id(r1)] == 1
+
+
+def test_plan_and_commit_batch_with_joiner_and_idle_expiry():
+    profs = {i: (5.0, 1.0) for i in range(3)}
+    st = LagRuleState([0, 1, 2], theta=2.0, gmax=4, budget=100, bmax=32, client_draft_profiles=profs, join_at={2: 60000.0})
+    st.S = {0: 100.0, 1: 200.0}
+    st.in_flight[0] = False
+    st.idle_since[0] = 58000.0  # expires at 60000.0
+    r1 = _StubReq(1, 60000.0, 2)
+    r2 = _StubReq(2, 60000.0, 2)
+
+    plan = st.plan_batch([r1, r2], 60000.0, 100, 32, VerificationQueue._select_knapsack)
+    # plan_batch must NOT mutate state
+    assert st.active == {0, 1}
+    assert 2 not in st.present
+    assert plan.expired_ids == (0,)
+    # After 0 expires, only 1 (S=200) remains, so joiner 2 is lifted to 200.0
+    assert plan.admitted_ids == ((2, 200.0),)
+
+    diag = st.commit_batch(plan, [r1, r2], plan.selected)
+    assert st.active == {1, 2}
+    assert 0 not in st.S
+    assert math.isclose(st.S[2], 200.0, abs_tol=1e-15)
+    assert diag["active_set_size"] == 2
+
+
+def test_stale_plan_raises_on_state_version_mismatch():
+    st = LagRuleState([0, 1], theta=2.0, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (5, 1), 1: (5, 1)})
+    r0 = _StubReq(0, 10.0, 1)
+    plan = st.plan_batch([r0], 10.0, 100, 32, VerificationQueue._select_knapsack)
+    st.on_receipt(1, 2, 12.0, 8.0, 2.0)
+    with pytest.raises(AssertionError, match="stale LagBatchPlan"):
+        st.commit_batch(plan, [r0], plan.selected)
+
+
+def test_lag_rule_bypasses_apply_exploration():
+    c = _make_client(0, f_i=5.0, tps=50.0)
+    c.speculative_rounds = 0
+    c.alpha_position_ucb = {k: 1e-6 for k in range(1, 5)}
+    c.alpha_position_hat = {k: 1e-6 for k in range(1, 5)}
+    ctrl = OnlineController(
+        [0, 1, 2, 3, 4], V=1100.0, min_tps=5.0, server_price_scale=0.02,
+        policy="capacity_dpp", min_exploration_rounds=5, exploration_gamma=2, exploration_epsilon=1.0,
+    )
+    ctrl.capacity_dpp_exploration = True
+    ctrl.server_queue = 1e6  # forces lag_rule to choose gamma = 0
+    ctrl.lag_rule = LagRuleState([0], theta=2.15, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (5, 20)})
+    g = ctrl.choose_gamma(c, 1)
+    assert g == 0
+    assert c.last_selected_gamma == 0
+    assert c.last_forced_exploration is False
+
+
+def test_g83_diagnostics_on_and_off():
+    # On: verify choose_depth terms (lag_n_i, lag_fill, lag_Pi_i, lag_decision_time_ms, lag_hold_chosen_g)
+    st = LagRuleState([0, 1], theta=2.0, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (50.0, 1.0), 1: (50.0, 1.0)})
+    st.S = {0: 100.0, 1: 0.0}
+    g_before, t_before = st.choose_depth(0, 50.0, [1.2, 0.5, 0.5, -0.1], None, 0.0)
+    assert t_before["lag_n_i"] is None
+    assert t_before["lag_fill"] == 1.0
+    assert t_before["lag_Pi_i"] == 0.0  # -0.1 clipped to 0.0
+    assert t_before["lag_decision_time_ms"] == 50.0
+    assert t_before["lag_hold_evaluated"] is False
+    assert t_before["lag_hold_chosen_g"] is None
+
+    st.on_batch_end(0, k=10, positions=40, start_ms=0.0, end_ms=100.0)
+    obs = st.on_receipt(0, n_tok=0, rec_t=10.0, arrival_ms=5.0, uplink_ms=5.0)
+    assert obs == 10.0
+    g_after, t_after = st.choose_depth(0, 123.5, [0.9, 0.8, 0.5, 0.5], 0.4, 0.0)
+    assert t_after["lag_n_i"] == 10.0
+    assert t_after["lag_fill"] == 0.4
+    assert math.isclose(t_after["lag_Pi_i"], 0.9 * 0.8 * 0.5 * 0.5, abs_tol=1e-15)
+    assert t_after["lag_decision_time_ms"] == 123.5
+    assert t_after["lag_hold_evaluated"] is True
+    assert t_after["lag_hold_chosen_g"] == g_after
+
+    # Batcher snapshot: lag_rule_tbar/pbar/kbar populated when on, None when off
+    async def run_batcher(enable: bool):
+        b = VerificationBatcher(_FakeTarget(), max_batch_size=32, batch_wait_ms=0.0, verify_token_budget=100,
+                                scheduler_name="capacity_knapsack", service_time_model="batch_wall")
+        b.dispatch_mode = "continuous"
+        if enable:
+            b.server_queue.lag_rule = LagRuleState([0], theta=2.15, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (5, 20)})
+        await b.start()
+        meta, _ = await b.submit(0, [0], DraftResult(0, [1], [0.0], "", 0.0, 0), 20, server_arrival_ms=5.0)
+        await b.close()
+        return meta
+
+    m_on = asyncio.run(run_batcher(True))
+    m_off = asyncio.run(run_batcher(False))
+    assert m_on.lag_rule_tbar == 10.0 and m_on.lag_rule_pbar == 2.0 and m_on.lag_rule_kbar == 1.0
+    assert m_off.lag_rule_tbar is None and m_off.lag_rule_pbar is None and m_off.lag_rule_kbar is None
+

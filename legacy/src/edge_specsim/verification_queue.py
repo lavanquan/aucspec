@@ -156,6 +156,9 @@ class VerificationBatchMetadata:
     lag_rule_active_set_size: int | None = None
     lag_rule_overdue_placed: int | None = None
     lag_rule_skipped_by_client: tuple[tuple[int, int], ...] = ()
+    lag_rule_tbar: float | None = None
+    lag_rule_pbar: float | None = None
+    lag_rule_kbar: float | None = None
 
 
 @dataclass
