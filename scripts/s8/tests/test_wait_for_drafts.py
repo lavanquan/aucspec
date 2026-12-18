@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import gzip
-import io
 import re
 import zlib
 from pathlib import Path
@@ -262,83 +261,215 @@ def test_package_and_check(_simulator, monkeypatch, tmp_path, capsys, arm, word)
         assert {int(row["verification_batch_id"]): int(row["verification_batch_eligible"]) for row in rows} == seen
     capsys.readouterr()
     code = cdo.main([str(packed)])
-    shown = capsys.readouterr().out
-    assert cdo.main([str(run_dir)]) == code == 0 and capsys.readouterr().out == shown   # the raw run folder gives the same
-    counts = re.search(r"whole run: batches \d+, before commits (\d+), drafting (\d+), missed (\d+) requests", shown).groups()
+    shown = capsys.readouterr()
+    assert (code, shown.err) == (0, "")
+    assert shown.out == f"{tag}: setting {'on, pass' if word == 'waiton' else 'off, files read'}\n"
+    assert cdo.main([str(run_dir)]) == 0 and capsys.readouterr() == shown   # the raw run folder gives the same
+    decisions = pd.read_csv(packed / "wisp_decisions.csv.gz") if arm == "wisp" else None
+    faults = cdo.faults_by_batch(pd.read_csv(packed / "rounds_reduced.csv.gz"), decisions)
     if word == "waiton":
-        assert counts == ("0", "0", "0")
-    else:
-        assert int(counts[1]) > 0 and (int(counts[2]) > 0 or arm != "wisp")   # these lift runs overlap and miss no arrival
-    _assert_fails_closed(packed, capsys, arm == "wisp")
+        assert not faults.any().any()
+    else:   # the check finds the faults in these runs, although it prints none; these lift runs miss no arrival
+        assert faults["drafting"].any() and faults["before commits"].any() and (faults["missed"].any() or arm != "wisp")
 
 
-def _assert_fails_closed(packed: Path, capsys, wisp: bool) -> None:
-    """Without one of the columns, with other numbers in it, and with rounds missing, the check does not pass."""
-    path = packed / "rounds_reduced.csv.gz"
-    rounds = pd.read_csv(path)
+# --- the log check on runs made by hand -------------------------------------------------
 
-    def check(changed: pd.DataFrame) -> str:
-        with gzip.open(path, "wt", encoding="utf-8") as handle:
-            changed.to_csv(handle, index=False)
-        assert cdo.main([str(packed)]) == 2
-        return capsys.readouterr().out
-
-    shown = check(rounds.drop(columns="verification_batch_eligible"))
-    assert "incomplete: no column verification_batch_eligible in" in shown
-    assert ("(from wisp_decisions.csv)" if wisp else "missed not recorded") in shown
-    assert "drafting not recorded" in check(rounds.drop(columns="verification_batch_clients_drafting"))
-    assert "does not hold every request" in check(rounds.drop(index=rounds.index[rounds["verification_batch_size"] > 1][0]))
-    assert "more eligible requests" in check(rounds.assign(verification_batch_eligible=999)) or wisp
-    half = rounds.assign(verification_batch_eligible=rounds["verification_batch_eligible"].astype(float).where(rounds["verification_batch_id"] != 3))
-    assert "is empty in some batches" in check(half)
-    if wisp:
-        assert "differs from eligible in the decision log" in check(rounds.assign(verification_batch_eligible=rounds["verification_batch_eligible"] - 1))
-        (packed / "wisp_decisions.csv.gz").unlink()
-        assert "wisp_decisions.csv.gz is missing" in check(rounds)
+ON, OFF = _tag("own", 56, "waiton", 1), _tag("own", 56, "waitoff", 1)
+WISP_ON = _tag("wisp", 56, "waiton", 1)
 
 
-def _hand_rounds() -> pd.DataFrame:
-    """Three batches by hand. Batch 1 is called at 500 - 100 = 400 ms or before, while client 1 of batch 0 commits at 450: before
-    commits. At its start, 200, the requests of batches 1 and 2 with arrivals 150, 160 and 170 have arrived, and 2 were in the
-    queue: 1 missed. Batch 2 is called at 900 - 100 = 800, after every commit."""
+def _hand_rounds(**edits) -> pd.DataFrame:
+    """Five batches without a fault. Warmup ends at 100 ms and the window at 400 ms, so batch 0 starts before the window and
+    batch 4 after it. Every verify call takes 100 ms and starts 100 ms before the first end of a round of its batch, after the
+    last end of a round of the batches before. At the start of batch 2, at 250 ms, the two requests of the batch and the one of
+    batch 3 have arrived. edits: column -> {row: value}."""
     rows = [  # batch, size, arrival, start, end of the round in wall time, eligible, clients drafting
-        (0, 2, 10.0, 20.0, 300.0, 2, 0), (0, 2, 20.0, 20.0, 450.0, 2, 0),
-        (1, 2, 150.0, 200.0, 500.0, 2, 1), (1, 2, 160.0, 200.0, 510.0, 2, 1),
-        (2, 1, 170.0, 300.0, 900.0, 1, 0)]
-    return pd.DataFrame([{
+        (0, 2, 10.0, 20.0, 300.0, 2, 0), (0, 2, 20.0, 20.0, 350.0, 2, 0),
+        (1, 2, 150.0, 200.0, 500.0, 2, 0), (1, 2, 160.0, 200.0, 510.0, 2, 0),
+        (2, 2, 210.0, 250.0, 700.0, 3, 0), (2, 2, 220.0, 250.0, 710.0, 3, 0),
+        (3, 1, 230.0, 300.0, 900.0, 1, 0),
+        (4, 2, 410.0, 450.0, 1100.0, 2, 0), (4, 2, 420.0, 450.0, 1110.0, 2, 0)]
+    out = pd.DataFrame([{
         "verification_batch_id": b, "verification_batch_size": size, "server_arrival_ms": arrival, "batch_start_ms": start,
         "wall_clock_time_ms": wall, "verification_batch_eligible": eligible, "verification_batch_clients_drafting": drafting,
-        "verification_batch_measured_service_ms": 100.0, "experiment_warmup_end_ms": 100.0, "experiment_measurement_end_ms": 300.0}
+        "verification_batch_measured_service_ms": 100.0, "experiment_warmup_end_ms": 100.0, "experiment_measurement_end_ms": 400.0}
         for b, size, arrival, start, wall, eligible, drafting in rows])
+    for column, cells in edits.items():
+        for row, value in cells.items():
+            out.loc[row, column] = value
+    return out
 
 
-def _hand_folder(tmp_path: Path, rounds: pd.DataFrame, waits) -> Path:
-    folder = tmp_path / "stage" / "run"
+WALL, SEEN, DRAFTING = "wall_clock_time_ms", "verification_batch_eligible", "verification_batch_clients_drafting"
+ONE_FAULT = {   # case: (edits of the rounds, batches with the fault: before commits, drafting, missed)
+    "started before a commit": ({WALL: {3: 601.0}}, (1, 0, 0)),
+    "a client drafts": ({DRAFTING: {6: 1}}, (0, 1, 0)),
+    "a request is missed": ({SEEN: {4: 2, 5: 2}}, (0, 0, 1)),
+    "two batches, a client drafts": ({DRAFTING: {4: 3, 5: 3, 6: 1}}, (0, 2, 0)),
+    "before the window, a client drafts": ({DRAFTING: {0: 1, 1: 1}}, (0, 1, 0)),
+    "before the window, a request is missed": ({SEEN: {0: 1, 1: 1}}, (0, 0, 1)),
+    "after the window, started before a commit": ({WALL: {6: 1001.0}}, (1, 0, 0)),
+    "after the window, a client drafts": ({DRAFTING: {7: 1, 8: 1}}, (0, 1, 0)),
+    "after the window, a request is missed": ({SEEN: {7: 1, 8: 1}}, (0, 0, 1)),
+}
+
+
+def _hand_run(stage_dir: Path, tag: str, rounds: pd.DataFrame | None = None, in_yaml="as the tag", in_json="as the tag") -> Path:
+    """An unpacked run folder. in_yaml and in_json: the setting in the two files, or None for no such key."""
+    folder = stage_dir / tag
     folder.mkdir(parents=True, exist_ok=True)
+    rounds = _hand_rounds() if rounds is None else rounds
     with gzip.open(folder / "rounds_reduced.csv.gz", "wt", encoding="utf-8") as handle:
         rounds.to_csv(handle, index=False)
-    (folder / "run.yaml").write_text(yaml.safe_dump({"verification_batching": {"scheduler": "fcfs", "wait_for_all_drafts": waits}}), encoding="utf-8")
+    for name, value, write in (("run.yaml", in_yaml, yaml.safe_dump), ("run_config.json", in_json, tk.json.dumps)):
+        batching = {"scheduler": "wisp" if "wisp" in tag else "fcfs"}
+        if value is not None:
+            batching["wait_for_all_drafts"] = "_waiton_" in tag if value == "as the tag" else value
+        (folder / name).write_text(write({"verification_batching": batching}), encoding="utf-8")
+    if "wisp" in tag:
+        seen = rounds[["verification_batch_id", SEEN]].set_axis(["batch_id", "eligible"], axis=1)
+        seen.to_csv(folder / "wisp_decisions.csv.gz", index=False)
     return folder
 
 
-def test_check_by_hand(tmp_path, capsys):
-    table = cdo.batch_table(_hand_rounds(), None)
-    assert table[["before_commits", "drafting", "missed"]].astype(int).to_numpy().tolist() == [[0, 0, 0], [1, 1, 1], [0, 0, 0]]
-    assert table["in_window"].tolist() == [False, True, False]
-    folder = _hand_folder(tmp_path, _hand_rounds(), False)
-    assert cdo.main([str(folder.parent)]) == 0    # the folder that holds the run folders
-    assert capsys.readouterr().out.splitlines() == [
-        "run  wait_for_all_drafts=False",
-        "  whole run: batches 3, before commits 1, drafting 1, missed 1 requests in 1 batches",
-        "  window: batches 1, before commits 1, drafting 1, missed 1 requests in 1 batches"]
-    _hand_folder(tmp_path, _hand_rounds(), True)
-    assert cdo.main([str(folder)]) == 1 and "wait_for_all_drafts is true, and a batch is counted" in capsys.readouterr().out
+def _stage(tmp_path: Path) -> Path:
+    for tag in kc.STAGE_TAGS[STAGE]:
+        _hand_run(tmp_path / "runs", tag)
+    return tmp_path / "runs"
 
 
-def test_check_needs_a_run(tmp_path, capsys):
-    (tmp_path / "stage/run_without_rounds").mkdir(parents=True)
-    assert cdo.main([str(tmp_path / "stage")]) == 2 and "no rounds file" in capsys.readouterr().out
-    assert cdo.main([str(tmp_path / "no such folder")]) == 2
+def _check(capsys, *folders: Path) -> tuple[int, list[str]]:
+    """(exit code, lines of the output). Nothing may go to stderr."""
+    capsys.readouterr()
+    code = cdo.main([str(folder) for folder in folders])
+    shown = capsys.readouterr()
+    assert shown.err == ""
+    return code, shown.out.splitlines()
+
+
+@pytest.mark.parametrize("tag", [ON, WISP_ON])
+@pytest.mark.parametrize("case", ONE_FAULT)
+def test_one_fault_fails_a_run_with_the_setting_on(tmp_path, capsys, case, tag):
+    """The complete output of a faulty run: the number of batches with each fault and nothing else."""
+    edits, (commits, drafting, missed) = ONE_FAULT[case]
+    folder = _hand_run(tmp_path, tag, _hand_rounds(**edits))
+    assert _check(capsys, folder) == (1, [
+        f"{tag}: setting on, FAIL, batches with a fault: before commits {commits}, drafting {drafting}, missed {missed}"])
+
+
+def test_a_clean_run_shows_pass_and_no_number(tmp_path, capsys):
+    assert _check(capsys, _hand_run(tmp_path, ON)) == (0, [f"{ON}: setting on, pass"])
+    # a commit that ends exactly when the call starts at the latest is no fault
+    assert _check(capsys, _hand_run(tmp_path, ON, _hand_rounds(**{WALL: {3: 600.0}})))[0] == 0
+
+
+@pytest.mark.parametrize("case", [None, *ONE_FAULT])
+def test_a_run_with_the_setting_off_shows_no_fault_and_no_number(tmp_path, capsys, case):
+    rounds = _hand_rounds(**(ONE_FAULT[case][0] if case else {}))
+    assert _check(capsys, _hand_run(tmp_path, OFF, rounds)) == (0, [f"{OFF}: setting off, files read"])
+
+
+def test_the_whole_stage(tmp_path, capsys):
+    """All 36 runs, the complete output. Then one bad run, first and last in the order: its exit code stays."""
+    runs = _stage(tmp_path)
+    (runs / "logs").mkdir()
+    clean = [f"{tag}: setting {'on, pass' if '_waiton_' in tag else 'off, files read'}" for tag in sorted(kc.STAGE_TAGS[STAGE])]
+    assert len(clean) == 36 and _check(capsys, runs) == (0, clean)
+    on = [tag for tag in sorted(kc.STAGE_TAGS[STAGE]) if "_waiton_" in tag]
+    bad = _hand_rounds(**ONE_FAULT["a client drafts"][0])
+    for tag in (on[0], on[-1]):
+        _hand_run(runs, tag, bad)
+        code, lines = _check(capsys, runs)
+        assert code == 1 and [a for a, b in zip(lines, clean, strict=True) if a != b] == [
+            f"{tag}: setting on, FAIL, batches with a fault: before commits 0, drafting 1, missed 0"]
+        _hand_run(runs, tag)
+    good, faulty = runs / on[0], _hand_run(tmp_path / "other", on[1], bad)
+    assert _check(capsys, faulty, good)[0] == _check(capsys, good, faulty)[0] == 1
+    unread = _hand_run(tmp_path / "third", on[2], in_yaml=False)
+    assert _check(capsys, unread, faulty, good)[0] == _check(capsys, good, faulty, unread)[0] == 2
+
+
+@pytest.mark.parametrize("tag", [ON, OFF, _tag("wisp", 64, "waitoff", 3)])
+def test_an_absent_run_is_named(tmp_path, capsys, tag):
+    runs = _stage(tmp_path)
+    tk.shutil.rmtree(runs / tag)
+    code, lines = _check(capsys, runs)
+    assert code == 2 and len(lines) == 36 and [line for line in lines if line.endswith("absent")] == [f"{tag}: absent"]
+    (runs / tag).mkdir()     # the folder alone is not a run
+    code, lines = _check(capsys, runs)
+    assert code == 2 and f"{tag}: cannot be checked: no rounds file" in lines
+
+
+def test_an_empty_stage_and_a_folder_that_is_not_there(tmp_path, capsys):
+    (tmp_path / "runs").mkdir()
+    for folder in (tmp_path / "runs", tmp_path / "no such folder"):
+        assert _check(capsys, folder) == (2, [f"{tag}: absent" for tag in sorted(kc.STAGE_TAGS[STAGE])])
+
+
+@pytest.mark.parametrize("tag, other", [(ON, False), (OFF, True)])
+@pytest.mark.parametrize("name", ["yaml", "json"])
+def test_the_setting_must_be_the_one_of_the_tag(tmp_path, capsys, tag, other, name):
+    for value in (other, None, str(not other).lower(), int(not other)):
+        folder = _hand_run(tmp_path, tag, **{f"in_{name}": value})
+        assert _check(capsys, folder) == (2, [f"{tag}: cannot be checked: wait_for_all_drafts in the .{name} file is not the one of the tag"])
+    path = folder / ("run.yaml" if name == "yaml" else "run_config.json")
+    path.unlink()
+    assert _check(capsys, folder) == (2, [f"{tag}: cannot be checked: no .{name} file with the settings of the run"])
+    path.write_text("{}", encoding="utf-8")
+    assert _check(capsys, folder)[0] == 2
+
+
+def test_a_folder_name_without_the_setting(tmp_path, capsys):
+    for tag in ("fanout_lift_n56_s1", "fanout_lift_n56_waiton_waitoff_s1", "run"):
+        code, lines = _check(capsys, _hand_run(tmp_path, tag))
+        assert code == 2 and len(lines) == 1 and lines[0].startswith(f"{tag}: cannot be checked: the folder name is not a tag")
+
+
+UNREADABLE = {   # case: (edit of the rounds, the reason that is shown)
+    "no eligible": (lambda df: df.drop(columns=SEEN), f"no column {SEEN} in the rounds file"),
+    "no drafting": (lambda df: df.drop(columns=DRAFTING), f"no column {DRAFTING} in the rounds file"),
+    "no wall clock": (lambda df: df.drop(columns=WALL), f"no column {WALL} in the rounds file"),
+    "an empty cell": (lambda df: df.assign(**{SEEN: df[SEEN].astype(float).where(df.index != 6)}), f"a cell without a number in {SEEN}"),
+    "a word in a cell": (lambda df: df.assign(**{DRAFTING: ["x" if i == 6 else 0 for i in df.index]}), f"a cell without a number in {DRAFTING}"),
+    "no round": (lambda df: df.iloc[:0], "the rounds file is empty"),
+    "a cut batch": (lambda df: df.drop(index=3), "the rounds file does not hold every request of every batch"),
+    "an absent batch": (lambda df: df.drop(index=6), "the rounds file does not hold every request of every batch"),
+    "two values in a batch": (lambda df: df.assign(**{DRAFTING: [int(i == 3) for i in df.index]}), "the rounds of one batch have different values of the batch"),
+    "more eligible than arrived": (lambda df: df.assign(**{SEEN: 9}), "more eligible requests than requests that had arrived"),
+}
+
+
+@pytest.mark.parametrize("tag", [ON, OFF])
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_a_run_that_cannot_be_checked(tmp_path, capsys, case, tag):
+    """The complete output: the reason, without a number of the run, with the setting on and off."""
+    edit, reason = UNREADABLE[case]
+    assert _check(capsys, _hand_run(tmp_path, tag, edit(_hand_rounds()))) == (2, [f"{tag}: cannot be checked: {reason}"])
+
+
+def test_the_decision_log_must_agree(tmp_path, capsys):
+    folder = _hand_run(tmp_path, WISP_ON)
+    path = folder / "wisp_decisions.csv.gz"
+    log = pd.read_csv(path)
+    for changed in (log.assign(eligible=log["eligible"] - 1), log[log["batch_id"] != 3]):
+        changed.to_csv(path, index=False)
+        assert _check(capsys, folder) == (2, [f"{WISP_ON}: cannot be checked: {SEEN} differs from eligible in the decision log"])
+    path.unlink()
+    assert _check(capsys, folder) == (2, [f"{WISP_ON}: cannot be checked: no decision log"])
+
+
+def test_an_unexpected_error_does_not_quote_the_file(tmp_path, capsys):
+    """pandas names the line of a broken row, and the YAML reader the line of the error; the output has neither."""
+    folder = _hand_run(tmp_path, ON)
+    path = folder / "rounds_reduced.csv.gz"
+    text = gzip.decompress(path.read_bytes()).decode()
+    path.write_bytes(gzip.compress((text + "1,2,3,4,5,6,7,8,9,10,11,12,13\n").encode()))
+    assert _check(capsys, folder) == (2, [f"{ON}: cannot be checked: ParserError"])
+    path.write_bytes(b"not a gzip file")
+    assert _check(capsys, folder) == (2, [f"{ON}: cannot be checked: BadGzipFile"])
+    (folder / "run.yaml").write_text("a: [1, 2\nb: }", encoding="utf-8")
+    assert _check(capsys, folder) == (2, [f"{ON}: cannot be checked: ParserError"])
 
 
 # --- README --------------------------------------------------------------------
@@ -352,7 +483,9 @@ def test_readme_section():
     assert re.findall(r"^bash scripts/s8/submit_s8.sh (\S+) go +# (\d+) jobs, (\d+) runs, time limit (\d+) h each$", text, re.M) == [(STAGE, "2", "36", "8")]
     assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["251", "36"]
     run = "bash scripts/s8/python_env_s8.sh scripts/s8/"
-    assert f"{run}check_draft_overlap.py results/s8/{STAGE}/runs > results/s8/{STAGE}/draft_overlap.txt; echo \"exit=$?\"" in lines
+    name = "draft_overlap_$(date +%Y%m%d_%H%M%S).txt"    # a repeated check writes a file of its own
+    assert f"{run}check_draft_overlap.py results/s8/{STAGE}/runs > results/s8/{STAGE}/{name}; echo \"exit=$?\"" in lines
+    assert f"`results/s8/{STAGE}/draft_overlap_*.txt`, every such file" in text
     assert f"{run}package_runs.py {STAGE} --population <population file>" in lines
     assert " ".join(text.split()).count("`verification_batch_eligible` is the number of requests in the server queue") == 1
     assert re.findall(r"^\| (\d+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \|$", text, re.M) == [(str(n), *LOADS[n][1:]) for n in LOADS]

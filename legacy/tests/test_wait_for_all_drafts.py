@@ -91,16 +91,18 @@ def test_gate_by_queue_length(wait, count):
     assert batcher._causally_blocked() is False
 
 
-def test_gate_is_not_opened_by_rounding():
-    """In floating point, arrival + (free - arrival) can be below free, the bound of the clients of the last batch."""
+@pytest.mark.parametrize("wait", [False, True])
+def test_gate_is_not_opened_by_rounding(wait):
+    """In floating point, arrival + (free - arrival) can be below free, the bound of the clients of the last batch. The guard
+    against it belongs to the setting: with false the gate opens here, as it did before the setting existed."""
     arrival, free = 612.3582673871225, 2045.9179513327915
     assert arrival + (free - arrival) < free
-    batcher = _batcher(True)
+    batcher = _batcher(wait)
     batcher.arrival_lower_bound = lambda: float("inf")
     batcher.server_available_at_ms = free
     _waiting(batcher, 1, arrival)
     batcher._released_bound[99] = free
-    assert batcher._causally_blocked() is True
+    assert batcher._causally_blocked() is wait
 
 
 # --- whole batches: no deadlock, no change of the virtual time ---------------------
@@ -194,6 +196,16 @@ def test_the_log_is_not_part_of_the_timed_call():
     meta = asyncio.run(go())
     assert (meta.eligible_requests, meta.clients_drafting) == (1, 2)
     assert meta.measured_batch_service_ms < 80.0
+
+
+def test_drafting_counts_released_clients_before_they_run_again():
+    """A client of the last batch counts from the end of the batch on, also while its coroutine has not resumed, and once."""
+    batcher = _batcher(False)
+    batcher.clients_at_work = lambda: [4, 5]
+    batcher._released_bound.update({3: 100.0, 4: 100.0})
+    assert batcher._clients_drafting() == 3
+    batcher.causal_release_bound = False    # released clients are not tracked: no number instead of a wrong one
+    assert batcher._clients_drafting() is None
 
 
 def test_eligible_counts_the_queue_before_the_batch_is_taken():

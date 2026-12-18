@@ -51,17 +51,22 @@ When a job has ended, the file `results/s8/wisp_fanout_wait/jobs/wisp_fanout_wai
 The first command reads the logs of the runs and needs no GPU. The second one packs the runs.
 
 ```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py results/s8/wisp_fanout_wait/runs > results/s8/wisp_fanout_wait/draft_overlap.txt; echo "exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py results/s8/wisp_fanout_wait/runs > results/s8/wisp_fanout_wait/draft_overlap_$(date +%Y%m%d_%H%M%S).txt; echo "exit=$?"
 bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_wait --population <population file>
 ```
 
 `<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages. Please run the second command
 whatever the exit code of the first one is.
 
+The first command writes one line per run. For a run with the setting on it says pass, or FAIL with the number of batches that
+have a fault; for a run with the setting off it says only that the files were read. `exit=0`: every run was read and every run
+with the setting on passes. `exit=1`: a run with the setting on fails. `exit=2`: a run is absent or cannot be checked. The
+date and time in the file name keep the file of an earlier check when the command is repeated.
+
 ### 5. What to send back
 
 * `results/s8/packages/s8_wisp_fanout_wait_all.tar.gz` and its `.sha256` file, unopened.
-* `results/s8/wisp_fanout_wait/draft_overlap.txt`, and the line `exit=` of the first command.
+* `results/s8/wisp_fanout_wait/draft_overlap_*.txt`, every such file, and the line `exit=` of the first command.
 * The job output files `results/s8/wisp_fanout_wait/jobs/*.out`.
 
 Please keep the raw rounds CSVs (`results/s8/wisp_fanout_wait/runs/`), and please do not quote numbers from any file or log in
@@ -73,10 +78,12 @@ The drafts of all clients run in the same process as the verifier. `verification
 batch may start:
 
 * `false`, the default: a batch starts as soon as 32 requests (`max_batch_size`) can be served, also while other clients
-  still commit or draft. With fewer requests it waits for the clients whose next request can still arrive in time. This is
-  how every earlier run worked.
+  still commit or draft. With fewer requests it waits for the clients whose next request can still arrive in time.
+  Every earlier run of this kit at these loads worked like this.
 * `true`: the batch waits for these clients at every queue length. The wait takes wall time only: in virtual time a batch
-  starts when the verifier is free and its requests have arrived, as before.
+  starts when the verifier is free and its requests have arrived, as before. The wait covers all drafting code of the
+  process. It does not cover work that this code has already handed to a drafting GPU: one short forward pass per drafting
+  GPU can still end there after the verify call has started. No log shows such a pass.
 
 The value stands in the run YAML, in `run_config.json` and, as `all_drafts_first`, in `sanity.txt`. Any value other than
 `true` or `false` stops the run. `true` also needs `causal_batching`, `causal_release_bound` and continuous dispatch, which
