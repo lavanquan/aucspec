@@ -34,6 +34,7 @@ from .network import (
     estimate_uplink_bytes_from_gamma,
     paper_square_root_allocation_weight,
 )
+from .lag_rule import FILL_EMA_W, LagRuleState, lag_rule_setting
 from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
@@ -178,6 +179,7 @@ class EdgeSpecSimulator:
         native_tail = resolve_native_tail(model_cfg, verify_mode, gamma_choices)
         wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
         wait_for_all_drafts = wait_for_all_drafts_setting(self.cfg.get("verification_batching", {}))
+        lag_rule_enabled = lag_rule_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -415,6 +417,31 @@ class EdgeSpecSimulator:
         self.clients = self._make_clients(self.samples, num_clients=num_clients)
         self._clients_by_id = {int(c.client_id): c for c in self.clients}
         self.controller.capacity_dpp_clients = list(self.clients)
+        self._lag_rule: LagRuleState | None = None
+        if lag_rule_enabled:
+            self._lag_rule = LagRuleState(
+                client_ids=[c.client_id for c in self.clients],
+                theta=float(self.verifier.theta_f_fixed_ms),
+                gmax=max(gamma_choices),
+                budget=verify_token_budget,
+                bmax=int(batching.get("max_batch_size", 16)),
+                client_draft_profiles={
+                    c.client_id: (
+                        max(0.0, float(c.draft_fixed_latency_ms)),
+                        1000.0 / max(1e-6, float(c.draft_tokens_per_second)),
+                    )
+                    for c in self.clients
+                },
+            )
+            self.controller.lag_rule = self._lag_rule
+            self.controller.capacity_dpp_load_ema = FILL_EMA_W
+            self.verifier.server_queue.lag_rule = self._lag_rule
+            self.verifier.weight_refresh = None
+            info = self._lag_rule.startup_info()
+            print(
+                f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
+                f"K0={info['K0']} n_i_timing_mode={info['n_i_timing_mode']}"
+            )
 
     @staticmethod
     def _prefix_hash(token_ids: list[int]) -> int:
@@ -1146,6 +1173,15 @@ class EdgeSpecSimulator:
                 ),
                 verifier_token_cost=batch_metadata.batch_token_cost,
             )
+        lag_rule = getattr(self, "_lag_rule", None)
+        if lag_rule is not None:
+            lag_rule.on_receipt(
+                client_id=client.client_id,
+                n_tok=useful,
+                rec_t=virtual_timing["client_receive_ms"],
+                arrival_ms=server_arrival_ms,
+                uplink_ms=client.rtt_ms / 2.0 + upload_ms,
+            )
         round_latency_ms = virtual_timing["virtual_round_latency_ms"]
         edge_finish_ms = virtual_timing["uplink_start_ms"] + upload_ms
         tau_d_ms = self.controller._draft_time_ms_per_token(client)
@@ -1282,6 +1318,12 @@ class EdgeSpecSimulator:
             "committed_text": verification.committed_text,
         }
         record.update(virtual_timing)
+        if lag_rule is not None:
+            skipped_map = dict(batch_metadata.lag_rule_skipped_by_client)
+            record["lag_skipped_batches"] = skipped_map.get(int(client.client_id), 0)
+            record["lag_guard_fired"] = batch_metadata.lag_rule_guard_fired
+            record["lag_guard_overdue_placed"] = batch_metadata.lag_rule_overdue_placed
+            record["lag_batch_active_set_size"] = batch_metadata.lag_rule_active_set_size
         client_receive_ms = float(record["client_receive_ms"])
         in_measurement_window = client_receive_ms >= self.measurement_start_ms
         if self.measurement_end_ms is not None:
@@ -1445,6 +1487,8 @@ class EdgeSpecSimulator:
                 "triton": self._triton_version(),
             },
         }
+        if getattr(self, "_lag_rule", None) is not None:
+            payload["lag_rule_startup"] = self._lag_rule.startup_info()
         with path.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
 
@@ -1558,5 +1602,7 @@ class EdgeSpecSimulator:
                 "per_sample_rows": len(per_sample) if isinstance(per_sample, pd.DataFrame) else 0,
             }
         )
+        if getattr(self, "_lag_rule", None) is not None:
+            summary["lag_rule"] = self._lag_rule.summary()
         with path.open("w", encoding="utf-8") as handle:
             json.dump(summary, handle, indent=2)

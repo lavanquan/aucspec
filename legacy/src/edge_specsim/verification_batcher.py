@@ -436,6 +436,21 @@ class VerificationBatcher:
             for request in (*batch, *self.server_queue.waiting)
         )
         clients_drafting = self._clients_drafting()
+        lag_guard_fired = None
+        lag_active_set_size = None
+        lag_overdue_placed = None
+        lag_skipped_by_client: tuple[tuple[int, int], ...] = ()
+        if (
+            self.server_queue.lag_rule is not None
+            and self.server_queue._lag_rule_last_plan is not None
+        ):
+            plan, planned_eligible = self.server_queue._lag_rule_last_plan
+            self.server_queue._lag_rule_last_plan = None
+            lag_diag = self.server_queue.lag_rule.commit_batch(plan, planned_eligible, batch)
+            lag_guard_fired = lag_diag["guard_fired"]
+            lag_active_set_size = lag_diag["active_set_size"]
+            lag_overdue_placed = lag_diag["overdue_placed"]
+            lag_skipped_by_client = tuple(sorted(lag_diag["selected_skipped"].items()))
         batch_metadata = VerificationBatchMetadata(
             batch_id=self.batch_counter,
             batch_size=len(batch),
@@ -454,6 +469,10 @@ class VerificationBatcher:
             backlog_token_cost=backlog_token_cost,
             eligible_requests=eligible_requests,
             clients_drafting=clients_drafting,
+            lag_rule_guard_fired=lag_guard_fired,
+            lag_rule_active_set_size=lag_active_set_size,
+            lag_rule_overdue_placed=lag_overdue_placed,
+            lag_rule_skipped_by_client=lag_skipped_by_client,
         )
         self.batch_counter += 1
         payload = [
@@ -523,8 +542,20 @@ class VerificationBatcher:
             backlog_token_cost=batch_metadata.backlog_token_cost,
             eligible_requests=batch_metadata.eligible_requests,
             clients_drafting=batch_metadata.clients_drafting,
+            lag_rule_guard_fired=batch_metadata.lag_rule_guard_fired,
+            lag_rule_active_set_size=batch_metadata.lag_rule_active_set_size,
+            lag_rule_overdue_placed=batch_metadata.lag_rule_overdue_placed,
+            lag_rule_skipped_by_client=batch_metadata.lag_rule_skipped_by_client,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
+        if self.server_queue.lag_rule is not None:
+            self.server_queue.lag_rule.on_batch_end(
+                batch_id=batch_metadata.batch_id,
+                k=batch_metadata.batch_size,
+                positions=batch_metadata.batch_token_cost,
+                start_ms=batch_metadata.batch_start_ms,
+                end_ms=batch_metadata.verify_finish_ms,
+            )
         if self.scheduler_name == "wisp":
             # the selection that produced `batch`: no pop between the two (see _loop)
             self.wisp_decisions.extend(

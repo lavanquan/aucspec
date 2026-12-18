@@ -1,0 +1,724 @@
+"""Target-free lag rule controller (verbatim R4 specification).
+
+Reference: docs/notes/ideas/2026-12-18_lag-rule-test-rules.md (Section R4) in the
+auc-spec repository.
+
+Timing note (n_i update):
+    EdgeSpecSimulator drives all clients and the verifier on a single virtual
+    clock inside one asyncio process, so client_receive_ms (rec_t),
+    server_arrival_ms (arrival_at_verifier_ms), and uplink_ms are directly
+    observable and the exact R4 formula applies:
+
+        obs_n = rec_t - arrival_at_verifier_ms + uplink_ms
+
+    In a real distributed deployment without synchronized clocks, the server
+    cannot observe rec_t or uplink_ms directly and should instead compute:
+
+        obs_n = server_arrival_ms(r) - server_arrival_ms(r - 1) - draft_time(r)
+
+    with draft_time(r) carried in the request header and S_i updated at
+    verify_finish_ms.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+from .expectations import expected_useful_tokens_from_profile
+
+# Published constants (R4)
+V_CONST = 1100.0
+W_Z_CONST = 500.0
+V_S_CONST = 50.0
+W_CONST = 1.0
+DAMP_FACTOR = 0.8
+DAMP_FLOOR = 0.2
+FILL_EMA_W = 0.05
+
+# New R4 constants
+BATCH_EMA_W = 0.05
+NI_EMA_W = 0.2
+C_W = 3
+RATE_WINDOW_MS = 10000.0
+T_OUT_MS = 2000.0
+TIE_TOL = 1e-12
+
+N_I_TIMING_MODE_VIRTUAL_CLOCK = "virtual_clock"
+N_I_TIMING_MODE_SERVER_ARRIVAL = "server_arrival"
+
+
+def lag_rule_setting(
+    controller_cfg: dict[str, Any],
+    batching_cfg: dict[str, Any] | None = None,
+) -> bool:
+    """controller.lag_rule of a run, false if absent.
+
+    Must be true or false (never a string or int). When true, requires
+    controller.policy == capacity_dpp and, when batching_cfg is provided,
+    verification_batching.scheduler == capacity_knapsack with a fixed finite
+    non-negative theta_f_fixed_ms (so the switch is never silently ignored and
+    b = theta uses the published fixed per-position verifier price).
+    """
+    value = (controller_cfg or {}).get("lag_rule", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"controller.lag_rule must be true or false, got {value!r}")
+    if not value:
+        return False
+    policy = str(controller_cfg.get("policy", "adaptive_ucb")).lower()
+    if policy != "capacity_dpp":
+        raise ValueError(
+            f"controller.lag_rule: true requires controller.policy: capacity_dpp, got {policy!r}"
+        )
+    if batching_cfg is not None:
+        scheduler = str(batching_cfg.get("scheduler", "fcfs")).lower()
+        if scheduler != "capacity_knapsack":
+            raise ValueError(
+                "controller.lag_rule: true requires "
+                f"verification_batching.scheduler: capacity_knapsack, got {scheduler!r}"
+            )
+        signal = str(batching_cfg.get("theta_f_signal", "none")).lower()
+        if signal != "fixed":
+            raise ValueError(
+                "controller.lag_rule: true requires "
+                f"verification_batching.theta_f_signal: fixed, got {signal!r}"
+            )
+        raw_theta = batching_cfg.get("theta_f_fixed_ms", None)
+        if (
+            raw_theta is None
+            or isinstance(raw_theta, bool)
+            or not isinstance(raw_theta, (int, float))
+            or not math.isfinite(float(raw_theta))
+            or float(raw_theta) < 0.0
+        ):
+            raise ValueError(
+                "controller.lag_rule: true requires a finite "
+                f"verification_batching.theta_f_fixed_ms >= 0, got {raw_theta!r}"
+            )
+    return True
+
+
+def capacity_floor_k0(budget: int, bmax: int, gmax: int) -> int:
+    """R4: K0 = max(1, min(B_max, floor(G / (g_max + 1))))."""
+    return max(1, min(int(bmax), int(budget) // (int(gmax) + 1)))
+
+
+def damp_of(fill: float | None) -> float:
+    """R4: fill = 1.0 before the first batch completes; d = max(0.2, 1.0 - 0.8 * fill)."""
+    f = 1.0 if fill is None else float(fill)
+    return max(DAMP_FLOOR, 1.0 - DAMP_FACTOR * f)
+
+
+def score_depth(
+    profile_up: Sequence[float],
+    gmax: int,
+    z_val: float,
+    q_s: float,
+    theta: float,
+    n_act: int,
+    tie_tol: float = TIE_TOL,
+    gamma_choices: Sequence[int] | None = None,
+) -> tuple[int, float]:
+    """R4 step 4: argmax_g score(g; z_val) over {0..gmax}, tie-break to smaller g.
+
+    score(g; z_val) = max(0.0, V + z_val) * phi_i^up(g)
+                      - Q_s * theta * (g + 1)
+                      - 0.5 * W * max(1, |A|) * (theta * (g + 1))^2
+
+    profile_up is 0-indexed [alpha_1, ..., alpha_gmax] (matching
+    ClientProfile.positional_acceptance_profile).
+    Returns (best_g, best_score).
+    """
+    n_eff = max(1, int(n_act))
+    pos_w = max(0.0, V_CONST + float(z_val))
+    candidates = sorted({int(g) for g in gamma_choices}) if gamma_choices is not None else list(range(int(gmax) + 1))
+    if not candidates:
+        return 0, pos_w - float(q_s) * float(theta) - 0.5 * W_CONST * n_eff * float(theta) ** 2
+
+    best_g = candidates[0]
+    phi0 = 1.0 if best_g == 0 else expected_useful_tokens_from_profile(list(profile_up[:best_g]))
+    w0 = float(theta) * (best_g + 1)
+    best_s = pos_w * phi0 - float(q_s) * w0 - 0.5 * W_CONST * n_eff * w0 * w0
+    for g in candidates[1:]:
+        phi = expected_useful_tokens_from_profile(list(profile_up[:g]))
+        wg = float(theta) * (g + 1)
+        s = pos_w * phi - float(q_s) * wg - 0.5 * W_CONST * n_eff * wg * wg
+        if s > best_s + tie_tol:
+            best_g = g
+            best_s = s
+    return best_g, best_s
+
+
+def hold_switch_u(
+    g: int,
+    e: float,
+    theta: float,
+    n_i: float,
+    f_i: float,
+    tau_i: float,
+) -> float:
+    """R4 step 7: u_i(g) = (e + theta * (g + 1)) / (n_i + (f_i if g > 0 else 0) + g * tau_i)."""
+    denom = float(n_i) + (float(f_i) + float(g) * float(tau_i) if g > 0 else 0.0)
+    if denom <= 0.0:
+        return float("inf")
+    return (float(e) + float(theta) * (g + 1)) / denom
+
+
+def hold_switch_choose(
+    g1: int,
+    g0: int,
+    tbar: float | None,
+    pbar: float | None,
+    kbar: float | None,
+    n_i: float | None,
+    theta: float,
+    f_i: float,
+    tau_i: float,
+    tie_tol: float = TIE_TOL,
+) -> tuple[int, bool]:
+    """R4 step 7: choose g in {g1..g0} minimizing u_i(g), tie-break to smaller g.
+
+    Uses b = theta (no online regression). Returns (chosen_g, evaluated_hold).
+    """
+    if g1 >= g0:
+        return int(g1), False
+    if tbar is None or pbar is None or kbar is None or n_i is None:
+        return int(g0), False
+    e = max(0.0, float(tbar) - float(theta) * float(pbar)) / float(kbar)
+    best_g = int(g1)
+    best_u = hold_switch_u(best_g, e, theta, n_i, f_i, tau_i)
+    for g in range(int(g1) + 1, int(g0) + 1):
+        u = hold_switch_u(g, e, theta, n_i, f_i, tau_i)
+        if u < best_u - tie_tol:
+            best_g = g
+            best_u = u
+    return best_g, True
+
+
+def compute_mhat(
+    recent: Sequence[tuple[float, int, float]],
+    active_set: set[int] | frozenset[int],
+    now: float,
+    rate_window_ms: float = RATE_WINDOW_MS,
+) -> tuple[float, list[tuple[float, int, float]]]:
+    """R4 step 3: full-scan eviction of receipt_time_ms < now - 10000.0;
+    sum tokens over remaining entries with client_id in A and receipt_time_ms <= now;
+    divide by max(1.0, min(now / 1000.0, 10.0)) * max(1, |A|).
+
+    Does not assume `recent` is sorted by receipt_time_ms.
+    Returns (mhat, pruned_recent).
+    """
+    cutoff = float(now) - float(rate_window_ms)
+    kept: list[tuple[float, int, float]] = []
+    tok_active = 0.0
+    for entry in recent:
+        rec_t, cid, tokens = entry
+        if rec_t < cutoff:
+            continue
+        kept.append((float(rec_t), int(cid), float(tokens)))
+        if cid in active_set and rec_t <= now:
+            tok_active += float(tokens)
+    win_s = max(1.0, min(float(now) / 1000.0, float(rate_window_ms) / 1000.0))
+    mhat = tok_active / (win_s * max(1, len(active_set)))
+    return mhat, kept
+
+
+@dataclass(frozen=True)
+class LagBatchPlan:
+    """Side-effect-free batch selection plan, committed once per executed batch."""
+
+    now: float
+    expired_ids: tuple[int, ...]
+    admitted_ids: tuple[tuple[int, float], ...]
+    pruned_recent: list[tuple[float, int, float]]
+    mhat: float
+    selected: tuple[Any, ...]
+    overdue_placed: int
+    had_overdue: bool
+    warnings: tuple[str, ...]
+
+
+def select_batch_core(
+    requests: Sequence[Any],
+    now: float,
+    budget: int,
+    bmax: int,
+    gmax: int,
+    active_set: set[int] | frozenset[int],
+    sig_map: dict[int, float],
+    skipped_map: dict[int, int],
+    mhat: float,
+    knapsack_fn: Callable[[list[Any], int, int, Callable[[Any], float]], list[Any]],
+    c_w: int = C_W,
+    warn_list: list[str] | None = None,
+) -> tuple[list[Any], int, bool]:
+    """R4 steps 4 to 5 (pure batch selection).
+
+    Each item in `requests` exposes `.client_id`, `.arrival_time`,
+    `.verifier_token_cost` (= gamma + 1), and `.expected_useful_tokens`.
+    `knapsack_fn(eligible, max_batch_size, verify_token_budget, value_fn)`
+    is VerificationQueue._select_knapsack.
+
+    Returns (selected_requests_in_queue_order, overdue_placed_count, had_overdue).
+    """
+    if not requests:
+        return [], 0, False
+
+    k0 = capacity_floor_k0(budget, bmax, gmax)
+    batch_limit = int(c_w) * math.ceil(max(1, len(active_set)) / k0)
+
+    costs = [int(req.verifier_token_cost) for req in requests]
+    overdue = [i for i, req in enumerate(requests) if skipped_map.get(id(req), 0) >= batch_limit]
+    had_overdue = bool(overdue)
+
+    # Sort overdue by descending wait (now - arrival_time[r]), tie-break smaller client ID.
+    overdue.sort(key=lambda i: (-(float(now) - float(requests[i].arrival_time)), int(requests[i].client_id)))
+    rem_g = int(budget)
+    rem_b = int(bmax)
+    selected_idx: list[int] = []
+    selected_set: set[int] = set()
+    for i in overdue:
+        if costs[i] <= rem_g and rem_b >= 1:
+            selected_idx.append(i)
+            selected_set.add(i)
+            rem_g -= costs[i]
+            rem_b -= 1
+        else:
+            # Strict oldest-first placement: stop immediately at first non-fitting overdue.
+            break
+    overdue_placed = len(selected_idx)
+
+    # Step 5: knapsack on rest (all waiting requests not in selected).
+    rest = [i for i in range(len(requests)) if i not in selected_set]
+    if rest and rem_b >= 1 and rem_g >= 1:
+        rest_aged: dict[int, float] = {}
+        for i in rest:
+            req = requests[i]
+            cid = int(req.client_id)
+            if cid not in active_set:
+                if warn_list is not None:
+                    warn_list.append(f"client {cid} in rest not in A at now={now}")
+                s_j = 0.0
+            else:
+                s_j = float(sig_map[cid])
+            w_r = max(0.0, float(now) - float(req.arrival_time)) / 1000.0
+            rest_aged[i] = -s_j + float(mhat) * w_r
+
+        # A_min is computed over rest ONLY, after removing placed overdue requests.
+        a_min = min(rest_aged.values())
+
+        # Sort rest by ascending client_id so lexicographic index ties prefer smaller client ID.
+        rest_sorted = sorted(rest, key=lambda i: int(requests[i].client_id))
+        rest_reqs = [requests[i] for i in rest_sorted]
+        val_by_req_id = {
+            id(requests[i]): (V_S_CONST + W_Z_CONST * (rest_aged[i] - a_min))
+            * float(requests[i].expected_useful_tokens)
+            for i in rest_sorted
+        }
+        chosen_rest = knapsack_fn(rest_reqs, rem_b, rem_g, lambda req: val_by_req_id[id(req)])
+        chosen_rest_ids = {id(req) for req in chosen_rest}
+        for i in rest_sorted:
+            if id(requests[i]) in chosen_rest_ids:
+                selected_idx.append(i)
+
+    selected_idx.sort()
+    return [requests[i] for i in selected_idx], overdue_placed, had_overdue
+
+
+class LagRuleState:
+    """Stateful verbatim R4 lag rule controller shared between OnlineController
+    and VerificationQueue / VerificationBatcher."""
+
+    def __init__(
+        self,
+        client_ids: Sequence[int],
+        theta: float,
+        gmax: int,
+        budget: int,
+        bmax: int,
+        client_draft_profiles: dict[int, tuple[float, float]],
+        join_at: dict[int, float] | None = None,
+        leave_at: dict[int, float] | None = None,
+        n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
+    ) -> None:
+        self.theta = float(theta)
+        self.b = float(theta)  # R4: b = theta, no online regression
+        self.gmax = int(gmax)
+        self.budget = int(budget)
+        self.bmax = int(bmax)
+        self.k0 = capacity_floor_k0(self.budget, self.bmax, self.gmax)
+        self.n_i_timing_mode = str(n_i_timing_mode)
+        self.client_draft_profiles = {
+            int(cid): (float(prof[0]), float(prof[1]))
+            for cid, prof in client_draft_profiles.items()
+        }
+        self.join_at = {int(c): float(t) for c, t in (join_at or {}).items()}
+        self.leave_at = {int(c): float(t) for c, t in (leave_at or {}).items()}
+
+        all_ids = [int(c) for c in client_ids]
+        self.active: set[int] = {c for c in all_ids if c not in self.join_at}
+        self.present: set[int] = set(self.active)
+        self.in_flight: dict[int, bool] = {c: (c not in self.join_at) for c in all_ids}
+        self.S: dict[int, float] = {c: 0.0 for c in self.active}
+        self.n_i: dict[int, float | None] = {c: None for c in all_ids}
+        self.last_receipt_time: dict[int, float] = {c: 0.0 for c in all_ids}
+        self.idle_since: dict[int, float | None] = {c: None for c in all_ids}
+
+        self.tbar: float | None = None
+        self.pbar: float | None = None
+        self.kbar: float | None = None
+        self._seen_batch_ids: set[int] = set()
+        self.recent: list[tuple[float, int, float]] = []
+        self.skipped: dict[int, int] = {}
+
+        # Diagnostics
+        self.hold_yes = 0
+        self.hold_no = 0
+        self.guard_batches = 0
+        self.guard_overdue_placed = 0
+        self.max_skipped = 0
+        self.expired_events: list[list[float]] = []
+        self.warnings: list[str] = []
+
+    def startup_info(self) -> dict[str, Any]:
+        return {
+            "lag_rule": True,
+            "theta": self.theta,
+            "b": self.b,
+            "K0": self.k0,
+            "n_i_timing_mode": self.n_i_timing_mode,
+            "g_max": self.gmax,
+            "G": self.budget,
+            "B_max": self.bmax,
+            "V": V_CONST,
+            "w_z": W_Z_CONST,
+            "V_s": V_S_CONST,
+            "W": W_CONST,
+            "c_w": C_W,
+            "rate_window_ms": RATE_WINDOW_MS,
+            "t_out_ms": T_OUT_MS,
+        }
+
+    def mean_S(self, active: set[int] | None = None, sig: dict[int, float] | None = None) -> float:
+        act = self.active if active is None else active
+        s_map = self.S if sig is None else sig
+        if not act:
+            return 0.0
+        return math.fsum(s_map[c] for c in sorted(act)) / len(act)
+
+    def _find_expired(self, now: float) -> list[int]:
+        expired: list[int] = []
+        for c in sorted(self.active):
+            if not self.in_flight.get(c, False):
+                idle_t = self.idle_since.get(c)
+                if idle_t is not None and float(now) - float(idle_t) >= T_OUT_MS:
+                    expired.append(c)
+        return expired
+
+    def expire_idle(self, now: float) -> list[int]:
+        """R4: remove c in A with no request in flight and now - idle_since[c] >= 2000.0 ms.
+
+        Dropping S_c from A shifts every remaining client's lag L_j = mean_S - S_j
+        by L_c / (|A| - 1) whenever |A| > 1.
+        """
+        expired = self._find_expired(now)
+        for c in expired:
+            self.active.discard(c)
+            self.S.pop(c, None)
+            self.expired_events.append([c, float(now)])
+        return expired
+
+    def admit_joiners(self, queue: Sequence[Any], now: float) -> list[int]:
+        """R4 batch step 1: admit joiners whose first request is waiting with
+        arrival_time <= now, in ascending arrival_time order, tie-break smaller client ID."""
+        joiners = sorted(
+            (
+                (float(req.arrival_time), int(req.client_id))
+                for req in queue
+                if int(req.client_id) not in self.present and float(req.arrival_time) <= float(now)
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        admitted: list[int] = []
+        for _t_arr, c in joiners:
+            if c in self.present:
+                continue
+            self.S[c] = self.mean_S()
+            self.n_i[c] = None
+            self.idle_since[c] = None
+            self.present.add(c)
+            self.in_flight[c] = True
+            self.active.add(c)
+            admitted.append(c)
+        return admitted
+
+    def choose_depth(
+        self,
+        client_id: int,
+        now: float,
+        profile_up: Sequence[float],
+        fill: float | None,
+        q_s: float,
+        gamma_choices: Sequence[int] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """R4 depth selection for client_id at time now (returns pre-truncation depth)."""
+        c = int(client_id)
+        self.expire_idle(now)
+        self.idle_since[c] = None
+        self.in_flight[c] = True
+
+        n_act = len(self.active)
+        if c not in self.active or n_act == 0:
+            lag_i = 0.0
+        else:
+            lag_i = self.mean_S() - self.S[c]
+
+        d = damp_of(fill)
+        z = W_Z_CONST * d * lag_i
+        g1, _ = score_depth(
+            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+        )
+        g0: int | None = None
+        evaluated = False
+        if z >= 0.0:
+            g = g1
+        else:
+            g0, _ = score_depth(
+                profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+            )
+            f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
+            g, evaluated = hold_switch_choose(
+                g1, g0, self.tbar, self.pbar, self.kbar,
+                self.n_i.get(c), self.theta, f_i, tau_i,
+            )
+            if evaluated:
+                if g < g0:
+                    self.hold_yes += 1
+                else:
+                    self.hold_no += 1
+
+        terms: dict[str, Any] = {
+            "lag_pre_trunc_depth": int(g),
+            "lag_active_set_size": int(n_act),
+            "lag_hold_evaluated": bool(evaluated),
+            "lag_hold_applied": bool(evaluated and g0 is not None and g < g0),
+            "lag_g1": int(g1),
+            "lag_g0": int(g0) if g0 is not None else None,
+            "lag_z": float(z),
+            "lag_L_i": float(lag_i),
+            "lag_d": float(d),
+        }
+        return int(g), terms
+
+    def plan_batch(
+        self,
+        eligible: Sequence[Any],
+        now: float,
+        budget: int,
+        bmax: int,
+        knapsack_fn: Callable[[list[Any], int, int, Callable[[Any], float]], list[Any]],
+    ) -> LagBatchPlan:
+        """Pure (side-effect-free) R4 batch formation steps 1 to 5.
+
+        Separated from commit_batch so VerificationBatcher._loop's speculative
+        re-pop never double-increments skipped_batches or mutates state twice
+        for the same batch.
+        """
+        expired = self._find_expired(now)
+        sim_active = set(self.active) - set(expired)
+        sim_present = set(self.present)
+        sim_S = {c: v for c, v in self.S.items() if c in sim_active}
+
+        joiners = sorted(
+            (
+                (float(req.arrival_time), int(req.client_id))
+                for req in eligible
+                if int(req.client_id) not in sim_present and float(req.arrival_time) <= float(now)
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        admitted: list[tuple[int, float]] = []
+        for _t_arr, c in joiners:
+            if c in sim_present:
+                continue
+            lifted_s = self.mean_S(sim_active, sim_S)
+            sim_S[c] = lifted_s
+            sim_present.add(c)
+            sim_active.add(c)
+            admitted.append((c, lifted_s))
+
+        mhat, pruned_recent = compute_mhat(self.recent, sim_active, now)
+        if not eligible:
+            return LagBatchPlan(
+                now=float(now),
+                expired_ids=tuple(expired),
+                admitted_ids=tuple(admitted),
+                pruned_recent=pruned_recent,
+                mhat=mhat,
+                selected=(),
+                overdue_placed=0,
+                had_overdue=False,
+                warnings=(),
+            )
+
+        local_warnings: list[str] = []
+        selected, od_placed, had_od = select_batch_core(
+            eligible,
+            now,
+            budget,
+            bmax,
+            self.gmax,
+            sim_active,
+            sim_S,
+            self.skipped,
+            mhat,
+            knapsack_fn,
+            warn_list=local_warnings,
+        )
+        return LagBatchPlan(
+            now=float(now),
+            expired_ids=tuple(expired),
+            admitted_ids=tuple(admitted),
+            pruned_recent=pruned_recent,
+            mhat=mhat,
+            selected=tuple(selected),
+            overdue_placed=od_placed,
+            had_overdue=had_od,
+            warnings=tuple(local_warnings),
+        )
+
+    def commit_batch(
+        self,
+        plan: LagBatchPlan,
+        eligible: Sequence[Any],
+        actual_selected: Sequence[Any],
+    ) -> dict[str, Any]:
+        """Commit a planned batch once (right before timed verification)."""
+        for c in plan.expired_ids:
+            if c in self.active:
+                self.active.discard(c)
+                self.S.pop(c, None)
+                self.expired_events.append([c, plan.now])
+        for c, lifted_s in plan.admitted_ids:
+            if c not in self.present:
+                self.S[c] = lifted_s
+                self.n_i[c] = None
+                self.idle_since[c] = None
+                self.present.add(c)
+                self.in_flight[c] = True
+                self.active.add(c)
+
+        self.recent = list(plan.pruned_recent)
+        if plan.warnings:
+            self.warnings.extend(plan.warnings)
+        if plan.had_overdue:
+            self.guard_batches += 1
+            self.guard_overdue_placed += plan.overdue_placed
+
+        for req in eligible:
+            rid = id(req)
+            if rid not in self.skipped:
+                self.skipped[rid] = 0
+
+        selected_ids = {id(req) for req in actual_selected}
+        selected_skipped: dict[int, int] = {}
+        for req in eligible:
+            rid = id(req)
+            if rid in selected_ids:
+                selected_skipped[int(req.client_id)] = int(self.skipped.pop(rid, 0))
+            else:
+                new_cnt = self.skipped[rid] + 1
+                self.skipped[rid] = new_cnt
+                if new_cnt > self.max_skipped:
+                    self.max_skipped = new_cnt
+
+        return {
+            "guard_fired": bool(plan.had_overdue),
+            "overdue_placed": int(plan.overdue_placed),
+            "active_set_size": int(len(self.active)),
+            "selected_skipped": selected_skipped,
+        }
+
+    def select_batch(
+        self,
+        eligible: Sequence[Any],
+        now: float,
+        budget: int,
+        bmax: int,
+        knapsack_fn: Callable[[list[Any], int, int, Callable[[Any], float]], list[Any]],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Plan and immediately commit one batch (convenience wrapper)."""
+        plan = self.plan_batch(eligible, now, budget, bmax, knapsack_fn)
+        diag = self.commit_batch(plan, eligible, plan.selected)
+        return list(plan.selected), diag
+
+    def on_batch_end(
+        self,
+        batch_id: int,
+        k: int,
+        positions: int,
+        start_ms: float,
+        end_ms: float,
+    ) -> None:
+        """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05)."""
+        if batch_id in self._seen_batch_ids:
+            return
+        self._seen_batch_ids.add(int(batch_id))
+        t_ms = float(end_ms) - float(start_ms)
+        if self.tbar is None:
+            self.tbar = t_ms
+            self.pbar = float(positions)
+            self.kbar = float(k)
+        else:
+            self.tbar = (1.0 - BATCH_EMA_W) * self.tbar + BATCH_EMA_W * t_ms
+            self.pbar = (1.0 - BATCH_EMA_W) * self.pbar + BATCH_EMA_W * float(positions)
+            self.kbar = (1.0 - BATCH_EMA_W) * self.kbar + BATCH_EMA_W * float(k)
+
+    def on_receipt(
+        self,
+        client_id: int,
+        n_tok: int | float,
+        rec_t: float,
+        arrival_ms: float,
+        uplink_ms: float,
+    ) -> None:
+        """R4: update S_i, last_receipt_time, recent, n_i, and mark idle until next send."""
+        c = int(client_id)
+        self.in_flight[c] = False
+        self.idle_since[c] = float(rec_t)
+        self.last_receipt_time[c] = float(rec_t)
+        if c in self.S:
+            self.S[c] += float(n_tok)
+        self.recent.append((float(rec_t), c, float(n_tok)))
+        # Exact R4 virtual-clock formula (see module docstring for distributed note).
+        obs_n = float(rec_t) - float(arrival_ms) + float(uplink_ms)
+        prev = self.n_i.get(c)
+        if prev is None:
+            self.n_i[c] = obs_n
+        else:
+            self.n_i[c] = (1.0 - NI_EMA_W) * prev + NI_EMA_W * obs_n
+
+    def stays(self, client_id: int, rec_t: float) -> bool:
+        """R4 leave: stop sending on first rec_t >= t_leave; remain in A until expire_idle."""
+        c = int(client_id)
+        if float(rec_t) >= self.leave_at.get(c, float("inf")):
+            self.in_flight[c] = False
+            self.idle_since[c] = float(rec_t)
+            return False
+        self.idle_since[c] = None
+        self.in_flight[c] = True
+        return True
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            **self.startup_info(),
+            "hold_yes": self.hold_yes,
+            "hold_no": self.hold_no,
+            "guard_batches": self.guard_batches,
+            "guard_overdue_placed": self.guard_overdue_placed,
+            "max_skipped": self.max_skipped,
+            "expired_events": list(self.expired_events),
+            "warnings": list(self.warnings),
+            "final_active_set_size": len(self.active),
+        }

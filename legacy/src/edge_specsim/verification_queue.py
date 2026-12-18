@@ -151,6 +151,11 @@ class VerificationBatchMetadata:
     eligible_requests: int = 0
     # Log only. Clients whose next request was still to come at that moment.
     clients_drafting: int | None = None
+    # Log only (controller.lag_rule=true). None/empty when lag_rule is off.
+    lag_rule_guard_fired: bool | None = None
+    lag_rule_active_set_size: int | None = None
+    lag_rule_overdue_placed: int | None = None
+    lag_rule_skipped_by_client: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -182,6 +187,9 @@ class VerificationQueue:
     wisp: WispSettings | None = None
     wisp_server_free_ms: float = 0.0
     wisp_last_selection: list[dict] = field(default_factory=list, init=False, repr=False)
+    # controller.lag_rule: optional LagRuleState (None when off).
+    lag_rule: object | None = None
+    _lag_rule_last_plan: object | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.random_seed)
@@ -293,29 +301,41 @@ class VerificationQueue:
                 value_fn=lambda request: self._weighted_utility_value(request, utility_lambda),
             )
         elif scheduler_name == "capacity_knapsack":
-            # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
-            # capacity_dpp-specific value v_i = (V+Z_i) phi_i - Q_s theta_f
-            # c_i^v, which MAY be negative -- the exact DP already prefers
-            # the empty selection (value 0.0) over any negative-value pick,
-            # so "allow an empty batch when every value is non-positive"
-            # falls out of the existing DP structure with no extra code.
-            if self.capacity_scheduler_theta_f:
-                value_fn = lambda request: request.capacity_dpp_value
-            else:
-                value_fn = lambda request: (
-                    request.service_weight * request.expected_useful_tokens
-                )
-            if self.capacity_work_conserving:
-                selected = self._select_ranked_by_value(
-                    eligible, max_batch_size, verify_token_budget, value_fn
-                )
-            else:
-                selected = self._select_knapsack(
+            if self.lag_rule is not None:
+                now_ms = max(self.wisp_server_free_ms, max(request.arrival_time for request in eligible))
+                plan = self.lag_rule.plan_batch(
                     eligible,
-                    max_batch_size,
+                    now_ms,
                     verify_token_budget,
-                    value_fn=value_fn,
+                    max_batch_size,
+                    self._select_knapsack,
                 )
+                self._lag_rule_last_plan = (plan, list(eligible))
+                selected = list(plan.selected)
+            else:
+                # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
+                # capacity_dpp-specific value v_i = (V+Z_i) phi_i - Q_s theta_f
+                # c_i^v, which MAY be negative -- the exact DP already prefers
+                # the empty selection (value 0.0) over any negative-value pick,
+                # so "allow an empty batch when every value is non-positive"
+                # falls out of the existing DP structure with no extra code.
+                if self.capacity_scheduler_theta_f:
+                    value_fn = lambda request: request.capacity_dpp_value
+                else:
+                    value_fn = lambda request: (
+                        request.service_weight * request.expected_useful_tokens
+                    )
+                if self.capacity_work_conserving:
+                    selected = self._select_ranked_by_value(
+                        eligible, max_batch_size, verify_token_budget, value_fn
+                    )
+                else:
+                    selected = self._select_knapsack(
+                        eligible,
+                        max_batch_size,
+                        verify_token_budget,
+                        value_fn=value_fn,
+                    )
         else:
             raise ValueError(
                 "verification_batching.scheduler must be one of: "

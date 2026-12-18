@@ -212,6 +212,7 @@ class OnlineController:
         # 0.0 = original.
         self.capacity_dpp_z_load_damping = 0.0
         self.capacity_dpp_fill_ema = None
+        self.lag_rule = None
         self._seen_fill_batches: set[int] = set()
         self._seen_server_batches: set[int] = set()
         self.fixed_slo_ms = float(fixed_slo_ms)
@@ -701,6 +702,22 @@ class OnlineController:
             return self._known_alpha_profile_for(client, gamma)
         return client.positional_acceptance_profile(gamma, use_ucb)
 
+    def _lag_rule_gamma(self, client: ClientProfile) -> int:
+        """Verbatim R4 lag rule depth selection (Q_i = 0, pre-truncation)."""
+        gmax = max(self.gamma_choices)
+        profile = self.decision_acceptance_profile(client, gmax, use_ucb=True)
+        q_s = self.server_queue if self.use_virtual_queues else 0.0
+        gamma, terms = self.lag_rule.choose_depth(
+            client_id=client.client_id,
+            now=client.virtual_time_ms,
+            profile_up=profile,
+            fill=self.capacity_dpp_fill_ema,
+            q_s=q_s,
+            gamma_choices=self.gamma_choices,
+        )
+        self.last_decision_terms = terms
+        return gamma
+
     def _capacity_dpp_gamma(self, client: ClientProfile, use_ucb: bool) -> int:
         """Exact argmax of capacity_dpp_score over gamma_choices; ties go to
         the smaller gamma (avoids gratuitous verifier work at equal utility,
@@ -984,9 +1001,12 @@ class OnlineController:
         elif self.policy == "gelato":
             gamma = self._gelato_gamma(client)
         elif self.policy == "capacity_dpp":
-            gamma = self._capacity_dpp_gamma(
-                client, use_ucb=self.capacity_dpp_acceptance_estimate == "ucb"
-            )
+            if self.lag_rule is not None:
+                gamma = self._lag_rule_gamma(client)
+            else:
+                gamma = self._capacity_dpp_gamma(
+                    client, use_ucb=self.capacity_dpp_acceptance_estimate == "ucb"
+                )
         elif self.policy == "capacity_dpp_known_alpha":
             gamma = self._capacity_dpp_gamma(client, use_ucb=False)
         elif self.policy == "wisp":
