@@ -399,7 +399,7 @@ class Preflight:
         self.check_words(where, stage, tag_words, tag)
         declared = {}
         for word in tag_words:
-            if m["depth"] is None and word not in kc.WAIT_WORDS:
+            if m["depth"] is None and word not in kc.WAIT_WORDS and word not in kc.LAG_WORDS:
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
             declared.update(kc.VARIANTS[word](None if m["depth"] is None else int(m["depth"])))
@@ -408,10 +408,10 @@ class Preflight:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")
             return
         cfg = built[0]
-        if stage in kc.PAPER_STAGES:
+        if stage in kc.PAPER_STAGES or stage in kc.LAG_STAGES:
             self.check_paper_run(where, stage, mode, m, cfg, declared, builder)
             return
-        if m["wisp"] or m["fixed"] == "fcfs" or m["x"]:
+        if m["wisp"] or m["lag"] or m["fixed"] == "fcfs" or m["x"]:
             self.problems.add(where, f"tag {tag}: this arm or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
             return
         arm = "lift" if m["lift"] else "static"
@@ -429,13 +429,21 @@ class Preflight:
         """declared: the settings that the words of the tag stand for."""
         p = self.problems
         n = int(m["n"])
-        arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
+        is_lag_stage = stage in kc.LAG_STAGES
+        is_lag_smoke = stage in kc.LAG_SMOKE_STAGES
+        if m["lag"] and not is_lag_stage:
+            p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES)}")
+            return
+        arm = m["wisp"] or ("lag" if m["lag"] else "lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
         x = kc.paper_x(mode, n, arm)
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
         if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
-            x = kc.second_x(mode, n, arm, stage)
+            if is_lag_stage and arm == "lift":
+                x = kc.LAG_LIFT_TUNED_X.get((mode, n))
+            else:
+                x = kc.second_x(mode, n, arm, stage)
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return
@@ -448,23 +456,32 @@ class Preflight:
         ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
         ref = builder.build(ref_common + kc.split_words(ref_lines[0]) + place.split())[0]
         allowed = PAPER_WHITELIST | (PAPER_WHITELIST_WISP if m["wisp"] else set()) | set(declared)
+        if m["lag"]:
+            allowed |= {"controller.lag_rule"}
+        if is_lag_smoke:
+            allowed |= {"experiment.warmup_seconds", "capacity_search.warmup_seconds", "experiment.measurement_seconds"}
         for name in diff_keys(cfg, ref):
             if name not in allowed:
                 p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
                              f"row of the paper: {flatten(ref).get(name, '<absent>')!r}")
+        window = kc.SMOKE_WINDOW if is_lag_smoke else kc.WINDOW
         expected = {
             "dataset.name": "gsm8k", "dataset.split": kc.PAPER_SPLIT, "dataset.max_new_tokens": kc.MAX_NEW_TOKENS,
             "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
             "simulation.require_full_catalog": True, "simulation.nested_population": True,
-            "experiment.warmup_seconds": kc.WINDOW["warmup_seconds"],
-            "experiment.measurement_seconds": kc.WINDOW["measurement_seconds"],
-            "controller.policy": "wisp" if m["wisp"] else "capacity_dpp" if m["lift"] else "fixed_gamma",
+            "experiment.warmup_seconds": window["warmup_seconds"],
+            "experiment.measurement_seconds": window["measurement_seconds"],
+            "controller.policy": "wisp" if m["wisp"] else "capacity_dpp" if (m["lift"] or m["lag"]) else "fixed_gamma",
             "verification_batching.scheduler": "wisp" if m["wisp"] else "fcfs" if m["fixed"] == "fcfs" else "capacity_knapsack",
             "verification_batching.dispatch_mode": "continuous",
             "verification_batching.verify_token_budget": kc.PAPER_BUDGET,
             "verification_batching.max_batch_size": kc.PAPER_BATCH_LIMIT,
             **{f"simulation.{k}": v for k, v in layout.items()},
         }
+        if m["lag"]:
+            expected["controller.lag_rule"] = True
+        elif is_lag_stage:
+            expected["controller.lag_rule"] = "<absent>"
         if m["fixed"]:
             expected["controller.fixed_gamma"] = int(m["depth"])
         expected |= {f"verification_batching.{k}": "<absent>" for k in ("wisp_service_ms", "wisp_batch_time_ms", "wisp_stop")}
@@ -480,8 +497,10 @@ class Preflight:
             found = have.get(name, "<absent>")
             if found != value or isinstance(found, bool) != isinstance(value, bool):
                 p.add(where, f"{name} = {found!r}, expected {value!r}")
-        if int(m["seed"]) not in (1, 2, 3) or m["repeat"]:
-            p.add(where, "seeds are 1, 2, 3, each once")
+        allowed_seeds = kc.LAG_SMOKE_SEEDS if is_lag_smoke else kc.LAG_EVAL_SEEDS if is_lag_stage else (1, 2, 3)
+        if int(m["seed"]) not in allowed_seeds or m["repeat"]:
+            seed_desc = ", ".join(str(s) for s in allowed_seeds)
+            p.add(where, f"seeds are {seed_desc}, each once")
         if m["tail"] != (str(kc.PAPER_TAIL) if native else None):
             p.add(where, f"tag tail {m['tail']}: native runs have tail {kc.PAPER_TAIL}, fan-out runs none")
         if (have.get("models.target_verify_mode") == "v1_native") != native:

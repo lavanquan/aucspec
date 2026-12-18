@@ -43,6 +43,7 @@ import s8_common as kc  # noqa: E402
 from package_runs import read_raw_rounds  # noqa: E402
 
 STAGE = "wisp_fanout_wait"
+OVERLAP_WORDS = (*kc.WAIT_WORDS, "sync")
 ELIGIBLE, DRAFTING = "verification_batch_eligible", "verification_batch_clients_drafting"
 NEEDED = ["verification_batch_id", "verification_batch_size", "verification_batch_measured_service_ms", "server_arrival_ms",
           "batch_start_ms", "wall_clock_time_ms", ELIGIBLE, DRAFTING]
@@ -89,9 +90,9 @@ def batching_of(path: Path) -> dict:
 def setting_of(tag: str, files: RunFiles) -> tuple[bool, bool]:
     """(wait_for_all_drafts, scheduler is wisp) of a run. The tag, the run YAML and run_config.json must give the same setting."""
     m = kc.TAG_RE.match(tag)
-    words = [word for word in kc.tag_words(m) if word in kc.WAIT_WORDS] if m else []
+    words = [word for word in kc.tag_words(m) if word in OVERLAP_WORDS] if m else []
     if len(words) != 1:
-        raise CannotCheck(f"the folder name is not a tag with one of the words {' and '.join(kc.WAIT_WORDS)}")
+        raise CannotCheck(f"the folder name is not a tag with one of the words {' and '.join(OVERLAP_WORDS)}")
     value = kc.VARIANTS[words[0]](None)["verification_batching.wait_for_all_drafts"]
     sections = [batching_of(path) for path in (files.run_yaml, files.run_config)]
     for path, batching in zip((files.run_yaml, files.run_config), sections, strict=True):
@@ -148,24 +149,32 @@ def check_run(folder: Path) -> tuple[str, int]:
     return f"setting on, FAIL, batches with a fault: {counts}", 1
 
 
-def folders_to_check(folder: Path) -> tuple[list[Path], list[str]]:
+def folders_to_check(folder: Path, stage: str = STAGE) -> tuple[list[Path], list[str]]:
     """(run folders, tags of the stage that are absent). A folder that is not a run folder must hold the whole stage."""
+    if stage not in kc.STAGE_TAGS:
+        raise CannotCheck(f"unknown stage {stage!r}")
     folder = folder.resolve()   # the name of the folder is the tag, also for a path such as "."
-    if (folder / "raw").is_dir() or (folder / "rounds_reduced.csv.gz").is_file() or folder.name in kc.STAGE_TAGS[STAGE]:
+    if (folder / "raw").is_dir() or (folder / "rounds_reduced.csv.gz").is_file() or folder.name in kc.STAGE_TAGS[stage]:
         return [folder], []
     inside = sorted(path for path in folder.glob("*") if path.is_dir() and path.name not in ("logs", "jobs"))
-    return inside, sorted(kc.STAGE_TAGS[STAGE] - {path.name for path in inside})
+    return inside, sorted(kc.STAGE_TAGS[stage] - {path.name for path in inside})
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", default=STAGE, help=f"stage tag table to check (default: {STAGE})")
     ap.add_argument("folders", nargs="+", type=Path)
     args = ap.parse_args(argv)
     code = 0
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")   # a warning can quote the data
         for folder in args.folders:
-            inside, absent = folders_to_check(folder)
+            try:
+                inside, absent = folders_to_check(folder, stage=args.stage)
+            except CannotCheck as exc:
+                print(f"{folder.name}: cannot be checked: {exc}")
+                code = 2
+                continue
             for path in inside:
                 try:
                     line, found = check_run(path)

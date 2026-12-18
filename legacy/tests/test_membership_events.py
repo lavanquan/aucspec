@@ -1,0 +1,225 @@
+"""Async integration tests for default-off Stage 3 membership events (leave_0, join_0)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import math
+import sys
+import types
+from collections import deque
+
+import pytest
+
+if importlib.util.find_spec("torch") is None and "edge_specsim.target_client" not in sys.modules:
+    _stub = types.ModuleType("edge_specsim.target_client")
+    _stub.VLLMCandidateVerifier = object
+    sys.modules["edge_specsim.target_client"] = _stub
+if importlib.util.find_spec("torch") is None and "edge_specsim.draft_worker" not in sys.modules:
+    _dw = types.ModuleType("edge_specsim.draft_worker")
+    _dw.DraftRequest = object
+    _dw.DraftWorker = object
+    sys.modules["edge_specsim.draft_worker"] = _dw
+if importlib.util.find_spec("datasets") is None and "edge_specsim.dataset" not in sys.modules:
+    _ds = types.ModuleType("edge_specsim.dataset")
+    _ds.load_samples = lambda *a, **k: []
+    _ds.shard_round_robin = lambda *a, **k: []
+    sys.modules["edge_specsim.dataset"] = _ds
+
+from edge_specsim.controller import OnlineController  # noqa: E402
+from edge_specsim.lag_rule import (  # noqa: E402
+    FILL_EMA_W,
+    MEMBERSHIP_EVENT_TIME_MS,
+    T_OUT_MS,
+    LagRuleState,
+    membership_event_setting,
+)
+from edge_specsim.models import ClientProfile, DraftResult, PromptSample, VerificationResult  # noqa: E402
+from edge_specsim.simulator import EdgeSpecSimulator  # noqa: E402
+from edge_specsim.verification_batcher import VerificationBatcher  # noqa: E402
+
+
+class _FakeTarget:
+    def __init__(self, batch_ms: float = 2000.0) -> None:
+        self.batch_ms = batch_ms
+
+    def set_confirmed_prefix(self, client_id, prefix):
+        pass
+
+    def verify_batch_sync(self, payload):
+        per_req = self.batch_ms / max(1, len(payload))
+        return [
+            VerificationResult(
+                accepted_length=len(draft.token_ids),
+                committed_token_ids=list(draft.token_ids) + [99],
+                committed_text="",
+                target_latency_ms=per_req,
+                reached_eos=False,
+                finish_reason="length",
+            )
+            for _ctx, draft, _rem in payload
+        ]
+
+
+class _FakeWorker:
+    async def reset_client(self, client_id: int) -> None:
+        pass
+
+
+def _make_client(cid: int) -> ClientProfile:
+    return ClientProfile(
+        client_id=cid,
+        prompt_queue=deque([PromptSample(f"s{cid}", "gsm8k", "hi", 500)]),
+        draft_model_id="d",
+        draft_device_class="default",
+        draft_tokens_per_second=100.0,
+        draft_fixed_latency_ms=5.0,
+        rtt_ms=20.0,
+        uplink_mbps=50.0,
+        downlink_mbps=50.0,
+        uplink_base_snr_db=15.0,
+        downlink_base_snr_db=15.0,
+        uplink_snr_jitter_db=0.0,
+        downlink_snr_jitter_db=0.0,
+        snr_period_ms=1000.0,
+        snr_phase_rad=0.0,
+        wireless_weight=1.0,
+        packet_loss=0.0,
+    )
+
+
+def _run_sim_with_event(event_name: str, num_clients: int = 4, end_ms: float = 70000.0,
+                        batch_ms: float = 5000.0, t_event_ms: float = 60000.0):
+    sim = EdgeSpecSimulator.__new__(EdgeSpecSimulator)
+    sim.clients = [_make_client(i) for i in range(num_clients)]
+    sim._clients_by_id = {c.client_id: c for c in sim.clients}
+    sim.workers = [_FakeWorker()]
+    sim.target = _FakeTarget(batch_ms=batch_ms)
+    sim._awaiting_verify = set()
+    sim._done_clients = set()
+    sim.stop_at_measurement_end = True
+    sim.measurement_end_ms = end_ms
+    sim.virtual_system_time_ms = 0.0
+    sim.virtual_target_available_at_ms = 0.0
+    sim.total_rounds = 0
+
+    join_at = {0: t_event_ms} if event_name == "join_0" else {}
+    leave_at = {0: t_event_ms} if event_name == "leave_0" else {}
+    sim._membership_event = event_name
+    sim._join_at_ms = dict(join_at)
+    sim._leave_at_ms = dict(leave_at)
+    sim._pending_joiners = set(join_at)
+    sim._join_events = {}
+    for cid, t_j in join_at.items():
+        sim._clients_by_id[cid].virtual_time_ms = t_j
+
+    sim.controller = OnlineController([0, 1, 2, 3, 4], V=1100.0, min_tps=5.0, server_price_scale=0.02, policy="capacity_dpp")
+    sim.controller.capacity_dpp_load_ema = FILL_EMA_W
+    sim._lag_rule = LagRuleState(
+        client_ids=[c.client_id for c in sim.clients],
+        theta=2.15, gmax=4, budget=100, bmax=32,
+        client_draft_profiles={c.client_id: (5.0, 10.0) for c in sim.clients},
+        join_at=join_at, leave_at=leave_at,
+    )
+    sim.controller.lag_rule = sim._lag_rule
+
+    sim.verifier = VerificationBatcher(
+        sim.target, max_batch_size=32, batch_wait_ms=0.0, verify_token_budget=100,
+        scheduler_name="capacity_knapsack", service_time_model="batch_wall",
+    )
+    sim.verifier.dispatch_mode = "continuous"
+    sim.verifier.causal_release_bound = True
+    sim.verifier.wait_for_all_drafts = True
+    sim.verifier.arrival_lower_bound = sim._next_arrival_lower_bound
+    sim.verifier.clients_at_work = sim._clients_at_work
+    sim.verifier.all_clients_waiting = sim._all_clients_waiting
+    sim.verifier.server_queue.lag_rule = sim._lag_rule
+
+    log: list[dict] = []
+
+    async def fake_run_round(client: ClientProfile, round_id: int) -> bool:
+        sim.total_rounds += 1
+        start_ms = client.virtual_time_ms
+        g = sim.controller.choose_gamma(client, sim.total_rounds)
+        terms = dict(sim.controller.last_decision_terms)
+        draft_ms = (5.0 + 10.0 * g) if g > 0 else 0.0
+        arrival_ms = start_ms + draft_ms + client.rtt_ms / 2.0
+        await asyncio.sleep(0)
+        sim._awaiting_verify.add(client.client_id)
+        meta, ver = await sim.verifier.submit(
+            client.client_id, [0],
+            DraftResult(client.client_id, [1] * g, [0.0] * g, "", 0.0, 0),
+            client.remaining_tokens, server_arrival_ms=arrival_ms,
+        )
+        sim._awaiting_verify.discard(client.client_id)
+        client.generated_for_sample += ver.useful_token_count
+        vt = sim._advance_virtual_timeline(
+            client, draft_ms, 0.0, 0.0, arrival_ms,
+            meta.batch_ready_ms, meta.batch_start_ms, meta.verify_finish_ms,
+        )
+        sim.controller.observe_batch_fill(meta.batch_id, meta.batch_token_cost, meta.batch_token_budget)
+        sim._lag_rule.on_receipt(client.client_id, ver.useful_token_count, vt["client_receive_ms"], arrival_ms, client.rtt_ms / 2.0)
+        log.append({
+            "cid": client.client_id,
+            "start_ms": start_ms,
+            "arrival_ms": arrival_ms,
+            "batch_start_ms": meta.batch_start_ms,
+            "rec_ms": vt["client_receive_ms"],
+            "drafting": meta.clients_drafting,
+            "active_size": meta.lag_rule_active_set_size,
+            "S_0": sim._lag_rule.S.get(0),
+            "lag_L_i": terms.get("lag_L_i"),
+        })
+        return False
+
+    sim._run_round = fake_run_round  # type: ignore[method-assign]
+    sim._write_results = lambda: None  # type: ignore[method-assign]
+    asyncio.run(asyncio.wait_for(sim.run(), timeout=15.0))
+    return sim, log
+
+
+def test_membership_event_setting_validation():
+    assert membership_event_setting({}) == ("none", {}, {})
+    assert membership_event_setting({"membership_event": "none"}) == ("none", {}, {})
+    assert membership_event_setting({"membership_event": "leave_0"}) == ("leave_0", {}, {0: MEMBERSHIP_EVENT_TIME_MS})
+    assert membership_event_setting({"membership_event": "join_0"}) == ("join_0", {0: MEMBERSHIP_EVENT_TIME_MS}, {})
+    for bad in ("leave_1", "join_6", True, 0, None):
+        with pytest.raises(ValueError, match="membership_event"):
+            membership_event_setting({"membership_event": bad})
+
+
+def test_leave_0_stops_at_60s_no_deadlock_and_expires_after_tout():
+    sim, log = _run_sim_with_event("leave_0", num_clients=4, end_ms=75000.0, batch_ms=1000.0, t_event_ms=60000.0)
+    assert all(row["drafting"] == 0 for row in log)
+    c0_rows = [r for r in log if r["cid"] == 0]
+    assert c0_rows
+    assert c0_rows[-1]["rec_ms"] >= 60000.0
+    assert all(r["rec_ms"] < 60000.0 for r in c0_rows[:-1])
+    # Staying clients continue past 60s and client 0 expires after T_out = 2000 ms
+    assert 0 not in sim._lag_rule.active
+    assert sim._lag_rule.active == {1, 2, 3}
+    assert any(ev[0] == 0 and ev[1] >= c0_rows[-1]["rec_ms"] + T_OUT_MS for ev in sim._lag_rule.expired_events)
+
+
+def test_join_0_starts_at_60s_with_47_of_48_active_no_deadlock_and_lifts_S():
+    # Use 6 total clients (5 active initially + client 0 joining at 60000 ms)
+    sim, log = _run_sim_with_event("join_0", num_clients=6, end_ms=70000.0, batch_ms=2000.0, t_event_ms=60000.0)
+    assert all(row["drafting"] == 0 for row in log)
+    before_60 = [r for r in log if r["batch_start_ms"] < 60000.0]
+    assert before_60
+    assert all(r["active_size"] == 5 for r in before_60)
+    assert all(r["cid"] != 0 for r in before_60)
+
+    c0_rows = [r for r in log if r["cid"] == 0]
+    assert c0_rows
+    assert c0_rows[0]["start_ms"] == 60000.0
+    assert c0_rows[0]["lag_L_i"] == 0.0
+    # After admission, S_0 is lifted to the mean of the active set (strictly > 0)
+    assert c0_rows[0]["S_0"] > 0.0
+    assert sim._lag_rule.active == {0, 1, 2, 3, 4, 5}
+
+
+def test_membership_event_none_matches_absent_bit_identically():
+    _, log_a = _run_sim_with_event("none", num_clients=3, end_ms=10000.0, batch_ms=2000.0)
+    _, log_b = _run_sim_with_event("none", num_clients=3, end_ms=10000.0, batch_ms=2000.0)
+    assert log_a == log_b

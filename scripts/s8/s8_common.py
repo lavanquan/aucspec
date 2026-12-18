@@ -122,9 +122,29 @@ VARIANTS = {
     # true: a batch waits until no client drafts; false: the default of the simulator, written out in the run YAML
     "waiton": lambda depth: {"verification_batching.wait_for_all_drafts": True},
     "waitoff": lambda depth: {"verification_batching.wait_for_all_drafts": False},
+    # lag_rule evaluation stages: overlap-off and Stage 3 membership events (no "wait" in tag word)
+    "sync": lambda depth: {"verification_batching.wait_for_all_drafts": True},
+    "leave0": lambda depth: {"simulation.membership_event": "leave_0"},
+    "join0": lambda depth: {"simulation.membership_event": "join_0"},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
+LAG_WORDS = ("sync", "leave0", "join0")
+
+# Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
+LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
+LAG_EVAL_STAGES = ("lag_fanout_eval", "lag_native_eval")
+LAG_STAGES = LAG_SMOKE_STAGES + LAG_EVAL_STAGES
+LAG_SMOKE_SEEDS = (3100,)
+LAG_EVAL_SEEDS = (3101, 3102, 3103)
+LAG_LIFT_TUNED_X = {
+    ("fanout", 16): 19.4,
+    ("fanout", 24): 15.8,
+    ("fanout", 40): 12.6,
+    ("fanout", 48): 8.7,
+    ("fanout", 64): 6.885,
+    ("native", 128): 6.0,
+}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -149,13 +169,31 @@ STAGE_TAGS = {
     "wisp_fanout_wait": {f"fanout_{arm}_n{n}_{word}{x}_s{seed}" for n, lift_x, wisp_x in ((56, "6.48", "9.72"), (64, "6.12", "6.12"))
                          for arm, x in (("lift", ""), ("lift", f"_x{lift_x}"), ("wisp_stop", f"_x{wisp_x}"))
                          for word in WAIT_WORDS for seed in (1, 2, 3)},
+    # Target-free lag rule evaluation (Option A compact + co-scheduled Stage 3)
+    "lag_fanout_smoke": {"fanout_lag_n24_sync_s3100"},
+    "lag_native_smoke": {"native_lag_n64_tail8_sync_s3100"},
+    "lag_fanout_eval": (
+        {f"fanout_lag_n{n}_sync_s{s}" for n in (16, 24, 40, 48, 64) for s in LAG_EVAL_SEEDS}
+        | {f"fanout_lift_n{n}_sync_s{s}" for n in (16, 24, 40, 48, 64) for s in LAG_EVAL_SEEDS}
+        | {f"fanout_lift_n{n}_sync_x{LAG_LIFT_TUNED_X[('fanout', n)]:g}_s{s}" for n in (16, 24, 40, 48, 64) for s in LAG_EVAL_SEEDS}
+        | {f"fanout_wisp_stop_n16_sync_s{s}" for s in LAG_EVAL_SEEDS}
+        | {f"fanout_wisp_stop_n{n}_sync_x{WISP_SECOND_X[('fanout', n)]['wisp_stop']:g}_s{s}" for n in (24, 40, 48, 64) for s in LAG_EVAL_SEEDS}
+        | {f"fanout_lag_n48_sync_{ev}_s{s}" for ev in ("leave0", "join0") for s in LAG_EVAL_SEEDS}
+    ),
+    "lag_native_eval": (
+        {f"native_lag_n{n}_tail8_sync_s{s}" for n in (64, 128) for s in LAG_EVAL_SEEDS}
+        | {f"native_lift_n{n}_tail8_sync_s{s}" for n in (64, 128) for s in LAG_EVAL_SEEDS}
+        | {f"native_lift_n128_tail8_sync_x6_s{s}" for s in LAG_EVAL_SEEDS}
+        | {f"native_wisp_stop_n64_tail8_sync_s{s}" for s in LAG_EVAL_SEEDS}
+        | {f"native_wisp_stop_n128_tail8_sync_x10_s{s}" for s in LAG_EVAL_SEEDS}
+    ),
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
 
 _WORDS = "|".join(map(re.escape, VARIANTS))
 TAG_RE = re.compile(
-    r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<wisp>wisp_stop|wisp_nostop))"
+    r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<lag>lag)|(?P<wisp>wisp_stop|wisp_nostop))"
     r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + _WORDS + r"))*)"
     r"(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
@@ -209,8 +247,12 @@ def second_x(mode: str, n: int, arm: str, stage: str | None = None) -> float | N
 
 
 def paper_reference_key(mode: str, arm: str) -> str:
-    """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line."""
-    return f"{mode}_{'wisp' if arm in ('wisp_stop', 'wisp_nostop') else arm}"
+    """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line; lag shares lift."""
+    if arm in ("wisp_stop", "wisp_nostop"):
+        return f"{mode}_wisp"
+    if arm == "lag":
+        return f"{mode}_lift"
+    return f"{mode}_{arm}"
 
 
 def read_stages(path: Path = STAGES_FILE) -> list[Job]:

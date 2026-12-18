@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (251 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (340 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
     """Their lines are those that ran: with the gate go, every check passes on them as before (251 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (350 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (439 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -90,8 +90,10 @@ def test_shipped_lists_follow_the_stage_table():
         "tailscan": 6, "depthpair_tight": 6, "depthloads_tight": 12, "pair2_agreement": 1, "pair2_batchtime": 8,
         "slower_devices": 18, "pair2_depths": 12, "pair2_curve_n16": 8, "pair2_depths_n32": 6, "pair2_curve_n32": 6,
         "wisp_fanout_high_load": 48, "wisp_native_n128": 21, "wisp_fanout_grid": 87, "wisp_native_rest": 12,
-        "wisp_fanout_mid_load": 36, "wisp_fanout_wait": 36}
-    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES) == 110
+        "wisp_fanout_mid_load": 36, "wisp_fanout_wait": 36,
+        "lag_fanout_smoke": 1, "lag_native_smoke": 1, "lag_fanout_eval": 66, "lag_native_eval": 21}
+    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES) == 110
+    assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -103,10 +105,10 @@ def test_shipped_lists_follow_the_stage_table():
     loads = sorted({int(kc.TAG_RE.match(t)["n"]) for t in tags["loadsweep"] if not t.endswith("_repeat")})
     assert loads == [8, 32, 48, 56, 96]
     assert sorted(int(kc.TAG_RE.match(t)["tail"]) for t in tags["tailcheck"]) == [8, 16]
-    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck")] == ["open"] * 3
+    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES)] == ["open"] * 5
     assert [(g.stage, g.gate) for g in jobs if g.stage in PACKED_AGAIN] == [
         ("wisp_fanout_grid", "repack"), ("wisp_fanout_grid", "repack"), ("wisp_native_rest", "repack")]
-    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *PACKED_AGAIN))
+    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *PACKED_AGAIN))
 
 
 def test_dropped_common_flag_fails(tmp_path):
@@ -222,7 +224,9 @@ def test_stage_names_in_the_code_exist():
     stages = {j.stage for j in kc.read_stages()}
     assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
     assert set(kc.PAPER_STAGES) <= stages and not set(kc.PAPER_STAGES) & pr.TOKEN_STAGES
-    assert set(kc.STAGE_TAGS) == {s for s in stages if s.startswith("pair2")} | {"slower_devices", "wisp_fanout_wait"}
+    assert set(kc.STAGE_TAGS) == (
+        {s for s in stages if s.startswith("pair2")} | {"slower_devices", "wisp_fanout_wait"} | set(kc.LAG_STAGES)
+    )
 
 
 # --- the stages with the settings of the rows of the paper -----------------------
@@ -987,7 +991,10 @@ def test_values_of_the_words():
             "slow1.5": {RANGE: [13.333333333333334, 40.0]},
             "slow2": {RANGE: [10.0, 30.0]},
             "waiton": {"verification_batching.wait_for_all_drafts": True},
-            "waitoff": {"verification_batching.wait_for_all_drafts": False}}
+            "waitoff": {"verification_batching.wait_for_all_drafts": False},
+            "sync": {"verification_batching.wait_for_all_drafts": True},
+            "leave0": {"simulation.membership_event": "leave_0"},
+            "join0": {"simulation.membership_event": "join_0"}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])
@@ -1260,7 +1267,7 @@ def test_joined_tag_re_reads_every_tag_of_both_branches_as_before():
                 assert new_a.groupdict() == {"word": None, **old_a.groupdict()}, tag
                 continue
             assert new is not None, tag
-            assert new.groupdict() == {**ABSENT_GROUPS[branch](old), **old.groupdict()}, tag
+            assert new.groupdict() == {"lag": None, **ABSENT_GROUPS[branch](old), **old.groupdict()}, tag
             assert kc.tag_words(new) == [w for w in new["words"].split("_") if w]
         counts[branch] = len(tags)
     assert counts == {"s8-runs-5": 219, "s8-runs-4": 78}

@@ -82,6 +82,34 @@ PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
 # check_draft_overlap.py every run needs both columns.
 WAIT_STAGES = {"wisp_fanout_wait"}
 WAIT_COLUMNS = ["verification_batch_eligible", "verification_batch_clients_drafting"]
+# Diagnostics retained on controller.lag_rule=true runs (G8.3 + server_queue_before for Q4).
+LAG_COLUMNS = [
+    "draft_start_ms",
+    "server_queue_before",
+    "lag_decision_time_ms",
+    "lag_batch_complete_time_ms",
+    "lag_skipped_batches",
+    "lag_guard_fired",
+    "lag_guard_overdue_placed",
+    "lag_pre_trunc_depth",
+    "lag_active_set_size",
+    "lag_batch_active_set_size",
+    "lag_hold_evaluated",
+    "lag_hold_applied",
+    "lag_hold_chosen_g",
+    "lag_g1",
+    "lag_g0",
+    "lag_z",
+    "lag_L_i",
+    "lag_d",
+    "lag_n_i",
+    "lag_fill",
+    "lag_Pi_i",
+    "lag_Tbar",
+    "lag_Pbar",
+    "lag_kbar",
+    "lag_obs_n",
+]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
                 "slower_devices", "pair2_depths", "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32"}
@@ -107,7 +135,8 @@ def group_of(stage: str, tag: str) -> str:
 # --- reduction ---------------------------------------------------------------
 
 def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
-                  paper_stage: bool = False, wait_stage: bool = False) -> tuple[pd.DataFrame, list[str]]:
+                  paper_stage: bool = False, wait_stage: bool = False,
+                  lag_run: bool = False) -> tuple[pd.DataFrame, list[str]]:
     """Every round, with a fixed column list. N and seed come from the run YAML when the rounds
     file lacks them. Returns the reduced frame and the missing columns."""
     df = df.copy()
@@ -118,7 +147,8 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
         if "seed" not in df.columns:
             df["seed"] = int(sim["seed"])
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
-    wanted += (WAIT_COLUMNS if wait_stage else []) + (TOKEN_COLUMNS if with_tokens else [])
+    wanted += (WAIT_COLUMNS if wait_stage else []) + (LAG_COLUMNS if lag_run else [])
+    wanted += TOKEN_COLUMNS if with_tokens else []
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
 
@@ -339,6 +369,10 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
     }
     if "wait_for_all_drafts" in batching:   # only a run that sets the key has this line
         out["all_drafts_first"] = batching["wait_for_all_drafts"]
+    if "lag_rule" in ctl:
+        out["lag_rule_enabled"] = bool(ctl["lag_rule"])
+    if "membership_event" in sim:
+        out["membership_event"] = sim["membership_event"]
     try:
         catalog = catalog_fn(ds, n_max * qpc)
         out["catalog_prompts"] = len(catalog)
@@ -436,8 +470,12 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 if written_to and f"/{stage}/runs/{tag}/" not in f"/{written_to}":
                     problems.append(f"the run was not written for stage {stage}")
             df = read_raw_rounds(csv_path)
+            is_lag_stage = stage in kc.LAG_STAGES
+            is_lag_run = bool(cfg is not None and cfg.get("controller", {}).get("lag_rule") is True)
             reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
-                                             paper_stage=stage in kc.PAPER_STAGES, wait_stage=stage in WAIT_STAGES)
+                                             paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage),
+                                             wait_stage=(stage in WAIT_STAGES or is_lag_stage),
+                                             lag_run=is_lag_run)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
@@ -449,6 +487,11 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 raise RoundsDiffer(", ".join(differ))
             if cfg is not None:
                 fields.update(v2_sanity(df, cfg, tag, catalog_fn, population))
+                if is_lag_stage:
+                    fields.setdefault("lag_rule_enabled", False)
+                    fields.setdefault("membership_event", "none")
+                    fields["stage3_enabled"] = True
+                    fields["stage3_mode"] = "coscheduled"
             artifacts = csv_path.parent / f"{csv_path.stem}_artifacts"
             for name in UNREAD_FILES:
                 if (artifacts / name).is_file():

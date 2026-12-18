@@ -32,3 +32,13 @@ wisp_fanout_mid_load   2  fanout  10:00:00  go      wisp_fanout_mid_load_2A.txt 
 # Every arm with the setting verification_batching.wait_for_all_drafts on and off, in the same job.
 wisp_fanout_wait       1  fanout  08:00:00  go      wisp_fanout_wait_1A.txt  wisp_fanout_wait_1B.txt
 wisp_fanout_wait       2  fanout  08:00:00  go      wisp_fanout_wait_2A.txt  wisp_fanout_wait_2B.txt
+# Target-free lag rule evaluation (overlap off on every run; Stage 3 leave/join co-scheduled in fanout job 4).
+lag_fanout_smoke       1  fanout  01:30:00  open    lag_fanout_smoke_1A.txt  -
+lag_native_smoke       1  native  01:30:00  open    lag_native_smoke_1A.txt  -
+lag_fanout_eval        1  fanout  08:00:00  go      lag_fanout_eval_1A.txt   lag_fanout_eval_1B.txt
+lag_fanout_eval        2  fanout  08:00:00  go      lag_fanout_eval_2A.txt   lag_fanout_eval_2B.txt
+lag_fanout_eval        3  fanout  08:00:00  go      lag_fanout_eval_3A.txt   lag_fanout_eval_3B.txt
+lag_fanout_eval        4  fanout  08:00:00  go      lag_fanout_eval_4A.txt   lag_fanout_eval_4B.txt
+lag_fanout_eval        5  fanout  08:00:00  go      lag_fanout_eval_5A.txt   lag_fanout_eval_5B.txt
+lag_native_eval        1  native  08:00:00  go      lag_native_eval_1A.txt   lag_native_eval_1B.txt
+lag_native_eval        2  native  16:00:00  go      lag_native_eval_2A.txt   lag_native_eval_2B.txt

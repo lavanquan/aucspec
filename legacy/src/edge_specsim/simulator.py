@@ -34,7 +34,7 @@ from .network import (
     estimate_uplink_bytes_from_gamma,
     paper_square_root_allocation_weight,
 )
-from .lag_rule import FILL_EMA_W, LagRuleState, lag_rule_setting
+from .lag_rule import FILL_EMA_W, LagRuleState, lag_rule_setting, membership_event_setting
 from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
@@ -180,6 +180,7 @@ class EdgeSpecSimulator:
         wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
         wait_for_all_drafts = wait_for_all_drafts_setting(self.cfg.get("verification_batching", {}))
         lag_rule_enabled = lag_rule_setting(controller_cfg, self.cfg.get("verification_batching", {}))
+        membership_event, join_at_ms, leave_at_ms = membership_event_setting(sim)
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -416,6 +417,16 @@ class EdgeSpecSimulator:
         self.samples = list(samples)
         self.clients = self._make_clients(self.samples, num_clients=num_clients)
         self._clients_by_id = {int(c.client_id): c for c in self.clients}
+        self._membership_event = membership_event
+        self._join_at_ms = dict(join_at_ms)
+        self._leave_at_ms = dict(leave_at_ms)
+        self._pending_joiners: set[int] = set(join_at_ms)
+        self._join_events: dict[int, asyncio.Event] = {}
+        for cid, t_join in self._join_at_ms.items():
+            if cid in self._clients_by_id:
+                self._clients_by_id[cid].virtual_time_ms = float(t_join)
+            else:
+                self._pending_joiners.discard(cid)
         self.controller.capacity_dpp_clients = list(self.clients)
         self._lag_rule: LagRuleState | None = None
         if lag_rule_enabled:
@@ -432,6 +443,8 @@ class EdgeSpecSimulator:
                     )
                     for c in self.clients
                 },
+                join_at=self._join_at_ms,
+                leave_at=self._leave_at_ms,
             )
             self.controller.lag_rule = self._lag_rule
             self.controller.capacity_dpp_load_ema = FILL_EMA_W
@@ -865,6 +878,8 @@ class EdgeSpecSimulator:
         return clients
 
     async def run(self) -> None:
+        if getattr(self, "_pending_joiners", None):
+            self._join_events = {cid: asyncio.Event() for cid in self._pending_joiners}
         await self.verifier.start()
         try:
             await asyncio.gather(*(self._run_client(client) for client in self.clients))
@@ -880,14 +895,38 @@ class EdgeSpecSimulator:
         )
 
     def _all_clients_waiting(self) -> bool:
+        pending = getattr(self, "_pending_joiners", ())
         return all(
-            client.client_id in self._done_clients or client.client_id in self._awaiting_verify
+            client.client_id in self._done_clients
+            or client.client_id in self._awaiting_verify
+            or client.client_id in pending
             for client in self.clients
         )
+
+    def _wake_ready_joiners(self) -> None:
+        pending = getattr(self, "_pending_joiners", None)
+        if not pending:
+            return
+        join_at = getattr(self, "_join_at_ms", {})
+        join_events = getattr(self, "_join_events", {})
+        verifier = getattr(self, "verifier", None)
+        free_ms = float(getattr(verifier, "server_available_at_ms", 0.0)) if verifier is not None else 0.0
+        waiting = getattr(getattr(verifier, "server_queue", None), "waiting", None) or []
+        head_ms = float(waiting[0].arrival_time) if waiting else None
+        all_others_done = all(
+            c.client_id in self._done_clients or c.client_id in pending for c in self.clients
+        )
+        for cid in list(pending):
+            t_join = float(join_at.get(cid, float("inf")))
+            if all_others_done or free_ms >= t_join or (head_ms is not None and head_ms >= t_join):
+                ev = join_events.get(cid)
+                if ev is not None and not ev.is_set():
+                    ev.set()
 
     def _next_arrival_lower_bound(self) -> float:
         """A client that is not waiting on the verifier will next arrive at
         the server no earlier than its current virtual time."""
+        self._wake_ready_joiners()
         bound = float("inf")
         for client in self.clients:
             if client.client_id in self._done_clients or client.client_id in self._awaiting_verify:
@@ -897,17 +936,34 @@ class EdgeSpecSimulator:
 
     def _clients_at_work(self) -> list[int]:
         """Clients that are neither waiting on the verifier nor done."""
+        pending = getattr(self, "_pending_joiners", ())
         return [
             client.client_id
             for client in self.clients
-            if client.client_id not in self._done_clients and client.client_id not in self._awaiting_verify
+            if client.client_id not in self._done_clients
+            and client.client_id not in self._awaiting_verify
+            and client.client_id not in pending
         ]
 
     async def _run_client(self, client: ClientProfile) -> None:
         try:
+            pending = getattr(self, "_pending_joiners", None)
+            if pending and client.client_id in pending:
+                ev = getattr(self, "_join_events", {}).get(client.client_id)
+                if ev is not None:
+                    self._wake_ready_joiners()
+                    await ev.wait()
+                pending.discard(client.client_id)
+                client.virtual_time_ms = float(
+                    getattr(self, "_join_at_ms", {}).get(client.client_id, client.virtual_time_ms)
+                )
             await self._run_client_rounds(client)
         finally:
+            pending = getattr(self, "_pending_joiners", None)
+            if pending:
+                pending.discard(client.client_id)
             self._done_clients.add(client.client_id)
+            self._wake_ready_joiners()
             exited = getattr(self.verifier, "client_exited", None)
             if exited is not None:
                 exited(client.client_id)
@@ -930,6 +986,12 @@ class EdgeSpecSimulator:
                     return
                 reached_eos = await self._run_round(client, sample_round)
                 sample_round += 1
+                leave_t = getattr(self, "_leave_at_ms", {}).get(client.client_id)
+                if leave_t is not None and client.virtual_time_ms >= leave_t:
+                    lag_rule = getattr(self, "_lag_rule", None)
+                    if lag_rule is not None:
+                        lag_rule.stays(client.client_id, client.virtual_time_ms)
+                    return
                 if reached_eos:
                     break
             client.samples_completed += 1
@@ -1496,6 +1558,8 @@ class EdgeSpecSimulator:
         }
         if getattr(self, "_lag_rule", None) is not None:
             payload["lag_rule_startup"] = self._lag_rule.startup_info()
+        if getattr(self, "_membership_event", "none") != "none":
+            payload["membership_event"] = self._membership_event
         with path.open("w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
 
