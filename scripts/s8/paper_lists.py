@@ -33,6 +33,11 @@ TWO_ARMS = ([(STOP, 1), (NO_STOP, 2), (STOP, 3)], [(NO_STOP, 1), (STOP, 2), (NO_
 # spread over both slots, and the slots change sides from load to load (slot_orders), so that each slot of a job holds
 # the same number of runs of each arm.
 LIFT_TARGETS = ([(LIFT, 1), (STOP_X, 1), (LIFT_X, 2), (LIFT, 3), (STOP_X, 3)], [(LIFT_X, 1), (LIFT, 2), (STOP_X, 2), (LIFT_X, 3)])
+# The same three arms, each with the setting wait_for_all_drafts on and off: a word of VARIANTS in front of the arm. The two
+# runs of an arm and seed are side by side, each slot has the setting on in every second run, each arm has it on in both
+# slots, and the mean place of an arm in the list is 4.7, 5 or 5.3 of 9. The slots change sides from job to job.
+_PAIRS = [(LIFT, 1), (LIFT_X, 1), (STOP_X, 1), (LIFT_X, 2), (STOP_X, 2), (LIFT, 2), (LIFT, 3), (STOP_X, 3), (LIFT_X, 3)]
+WAIT_PAIRS = tuple([(f"{kc.WAIT_WORDS[(i + side) % 2]}:{arm}", seed) for i, (arm, seed) in enumerate(_PAIRS)] for side in (0, 1))
 LIFT_TOO = [("fanout", n) for n in (56, 40, 32, 24)]    # loads of TWO_ARMS where LIFT runs as well
 # (stage, job): verifier, loads N in order, slots
 JOBS = {
@@ -44,6 +49,8 @@ JOBS = {
     ("wisp_native_rest", 1): ("native", [64, 16], TWO_ARMS),
     ("wisp_fanout_mid_load", 1): ("fanout", [56, 32], LIFT_TARGETS),
     ("wisp_fanout_mid_load", 2): ("fanout", [40, 24], LIFT_TARGETS),
+    ("wisp_fanout_wait", 1): ("fanout", [56], WAIT_PAIRS),
+    ("wisp_fanout_wait", 2): ("fanout", [64], WAIT_PAIRS[::-1]),
 }
 
 
@@ -57,7 +64,8 @@ def runs_of_slot(stage: str, mode: str, n: int, order: list[tuple[str, int]]) ->
     Loads with two arms also get the second target rates of their arms, each such run in the other slot than the same arm
     and seed at its first target rate, and LIFT in the slot of the arm with the stop."""
     if order not in TWO_ARMS:
-        return [(arm, seed) for arm, seed in order if " " not in arm or kc.second_x(mode, n, arm.split()[0], stage) is not None]
+        return [(arm, seed) for arm, seed in order
+                if " " not in arm or kc.second_x(mode, n, arm.split()[0].rpartition(":")[2], stage) is not None]
     second = kc.WISP_SECOND_X.get((mode, n), {})
     runs = []
     for arm, seed in order:
@@ -68,7 +76,9 @@ def runs_of_slot(stage: str, mode: str, n: int, order: list[tuple[str, int]]) ->
 
 
 def list_line(reference: dict[str, list[str]], stage: str, mode: str, arm: str, n: int, seed: int) -> str:
-    """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed."""
+    """One run: the arm line of the reference file, the added keys, the layout, tag, cell and seed. An arm can have a word
+    of kc.WAIT_WORDS in front of it, which adds its setting to the line and the word to the tag."""
+    word, _, arm = arm.rpartition(":")
     arm, _, second = arm.partition(" ")
     x = kc.second_x(mode, n, arm, stage) if second else kc.paper_x(mode, n, arm)
     words, = reference[kc.paper_reference_key(mode, arm)]
@@ -83,6 +93,10 @@ def list_line(reference: dict[str, list[str]], stage: str, mode: str, arm: str, 
     if mode == "native":
         words += f" --set models.target_native_tail={kc.PAPER_TAIL}"
         tag += f"_tail{kc.PAPER_TAIL}"
+    if word:
+        for key, value in kc.VARIANTS[word](None).items():
+            words += f" --set {key}={str(value).lower()}"
+        tag += f"_{word}"
     if second:
         tag += f"_x{x:g}"
     return f"{words} --tag {tag}_s{seed} --cells {x}:{n} --seeds {seed}"

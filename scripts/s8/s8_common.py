@@ -53,7 +53,8 @@ TIGHT_STAGES = ("depthpair_tight", "depthloads_tight", "pair2_batchtime", "slowe
 # Stages with the settings of the rows of the paper: GSM8K test split, the x and the prompt layout of
 # each load as in scripts/s7/b34_gen.py (commit 2fcb67b), tail 8 for every native run. The constants
 # above belong to the other stages.
-PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest", "wisp_fanout_mid_load")
+PAPER_STAGES = ("wisp_fanout_high_load", "wisp_native_n128", "wisp_fanout_grid", "wisp_native_rest", "wisp_fanout_mid_load",
+                "wisp_fanout_wait")
 PAPER_SPLIT = "test"
 PAPER_X = {
     "fanout": {1: 20.0, 2: 11.3, 4: 11.2, 8: 10.6, 12: 10.3, 16: 9.7, 24: 7.9, 32: 7.6, 40: 6.3, 48: 5.8, 56: 5.4, 64: 5.1},
@@ -78,6 +79,7 @@ LIFT_SECOND_X = {("fanout", 64): 6.12, ("fanout", 48): 6.96}
 # these and none of LIFT_SECOND_X; the other stages never have them. Each value is the exact decimal of its list line.
 LIFT_STAGE_X = {
     "wisp_fanout_mid_load": {("fanout", 56): 6.48, ("fanout", 40): 9.45, ("fanout", 32): 9.12, ("fanout", 24): 11.85},
+    "wisp_fanout_wait": {("fanout", 56): 6.48, ("fanout", 64): 6.12},
 }
 PAPER_DEPTH = 4
 PAPER_TAIL = 8
@@ -117,7 +119,12 @@ VARIANTS = {
     "max128": lambda depth: {"verification_batching.max_batch_size": 128},
     "slow1.5": lambda depth: slower_devices(1.5),
     "slow2": lambda depth: slower_devices(2),
+    # true: a batch waits until no client drafts; false: the default of the simulator, written out in the run YAML
+    "waiton": lambda depth: {"verification_batching.wait_for_all_drafts": True},
+    "waitoff": lambda depth: {"verification_batching.wait_for_all_drafts": False},
 }
+# The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
+WAIT_WORDS = ("waiton", "waitoff")
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -138,6 +145,10 @@ STAGE_TAGS = {
                          for depth in (4, 8) for seed in (1, 2, 3)},
     "pair2_curve_n32": {f"native_static_depth{depth}_n32_tail{depth + 1}_pair2_slow1.5_s{seed}"
                         for depth in (2, 6) for seed in (1, 2, 3)},
+    # Every arm with the setting wait_for_all_drafts on and off
+    "wisp_fanout_wait": {f"fanout_{arm}_n{n}_{word}{x}_s{seed}" for n, lift_x, wisp_x in ((56, "6.48", "9.72"), (64, "6.12", "6.12"))
+                         for arm, x in (("lift", ""), ("lift", f"_x{lift_x}"), ("wisp_stop", f"_x{wisp_x}"))
+                         for word in WAIT_WORDS for seed in (1, 2, 3)},
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}

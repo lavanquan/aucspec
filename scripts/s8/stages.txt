@@ -29,3 +29,6 @@ wisp_fanout_grid       2  fanout  10:00:00  repack  wisp_fanout_grid_2A.txt  wis
 wisp_native_rest       1  native  08:00:00  repack  wisp_native_rest_1A.txt  wisp_native_rest_1B.txt
 wisp_fanout_mid_load   1  fanout  10:00:00  go      wisp_fanout_mid_load_1A.txt  wisp_fanout_mid_load_1B.txt
 wisp_fanout_mid_load   2  fanout  10:00:00  go      wisp_fanout_mid_load_2A.txt  wisp_fanout_mid_load_2B.txt
+# Every arm with the setting verification_batching.wait_for_all_drafts on and off, in the same job.
+wisp_fanout_wait       1  fanout  08:00:00  go      wisp_fanout_wait_1A.txt  wisp_fanout_wait_1B.txt
+wisp_fanout_wait       2  fanout  08:00:00  go      wisp_fanout_wait_2A.txt  wisp_fanout_wait_2B.txt

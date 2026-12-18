@@ -1,10 +1,142 @@
 # s8 runs: launch kit
 
-This file has a check and three sections for this branch, `s8-runs-6`, and three parts kept from earlier branches.
-**Pack again, no run** is for two stages that ran already: it packs them again and starts no job. **Check of this
-branch, once** checks every list of this branch. **Second model pair, slower devices** has four new stages. **Fan-out at
-N = 24 to 56** has one new stage. Part 1 is for the four stages of the branch `s8-runs-5`. Part 2 is the README of the
-branch `s8-runs-2`, kept for its stages and for the steps after a failed run. Part 3 is the README of `s8-runs-4`.
+The first section is for this branch, `s8-runs-7`: one new stage, `wisp_fanout_wait`. **Run only this stage from this
+branch.** Everything after it is the README of the branch `s8-runs-6`, kept for its stages and for the steps after a failed
+run; there, "this branch" means `s8-runs-6`, with its worktree `wt_s8f`. It has a check and three sections, and three parts
+from earlier branches: Part 1 is for the four stages of the branch `s8-runs-5`, Part 2 is the README of the branch
+`s8-runs-2`, and Part 3 is the README of `s8-runs-4`.
+
+## Fan-out at N = 56 and 64, with and without the wait for drafts
+
+One stage, `wisp_fanout_wait`, with the settings of the rows of the paper (Part 1): 36 runs in two jobs. It does not depend on
+any other run.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+Leave the other worktrees as they are.
+
+```bash
+cd /software/projects/pawsey1257/quanla/aucspec
+git fetch origin
+git worktree add /scratch/pawsey1257/quanla/wt_s8g origin/s8-runs-7
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8g
+cd "$AUCSPEC_REPO"
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py     # must end with: PREFLIGHT OK (251 runs)
+```
+
+If preflight gives another number, `AUCSPEC_REPO` still names another worktree.
+
+### 2. In every new shell, before any other command of this section
+
+```bash
+export AUCSPEC_REPO=/scratch/pawsey1257/quanla/wt_s8g
+cd "$AUCSPEC_REPO"
+```
+
+### 3. Run
+
+```bash
+bash scripts/s8/submit_s8.sh wisp_fanout_wait go   # 2 jobs, 36 runs, time limit 8 h each
+```
+
+Submit the stage once. Please do not stop it once it has started. The command first checks the stage, and submits nothing
+if the check fails. It must print `PREFLIGHT OK (36 runs)`. The earlier runs at these loads took 19 to 26 minutes each, and
+each job has nine runs in each of its two slots. The limit leaves room for runs that take longer.
+
+When a job has ended, the file `results/s8/wisp_fanout_wait/jobs/wisp_fanout_wait_<job>_<jobid>.out` holds one line
+`<tag> exit=0` per run and `=== SEQ_SLOTS_S8_DONE ===`.
+
+### 4. When both jobs have ended
+
+The first command reads the logs of the runs and needs no GPU. The second one packs the runs.
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py results/s8/wisp_fanout_wait/runs > results/s8/wisp_fanout_wait/draft_overlap.txt; echo "exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py wisp_fanout_wait --population <population file>
+```
+
+`<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages. Please run the second command
+whatever the exit code of the first one is.
+
+### 5. What to send back
+
+* `results/s8/packages/s8_wisp_fanout_wait_all.tar.gz` and its `.sha256` file, unopened.
+* `results/s8/wisp_fanout_wait/draft_overlap.txt`, and the line `exit=` of the first command.
+* The job output files `results/s8/wisp_fanout_wait/jobs/*.out`.
+
+Please keep the raw rounds CSVs (`results/s8/wisp_fanout_wait/runs/`), and please do not quote numbers from any file or log in
+chat. If a run fails, see section 5 of Part 3 and wait for an answer before rerunning anything.
+
+### 6. The setting
+
+The drafts of all clients run in the same process as the verifier. `verification_batching.wait_for_all_drafts` says when a
+batch may start:
+
+* `false`, the default: a batch starts as soon as 32 requests (`max_batch_size`) can be served, also while other clients
+  still commit or draft. With fewer requests it waits for the clients whose next request can still arrive in time. This is
+  how every earlier run worked.
+* `true`: the batch waits for these clients at every queue length. The wait takes wall time only: in virtual time a batch
+  starts when the verifier is free and its requests have arrived, as before.
+
+The value stands in the run YAML, in `run_config.json` and, as `all_drafts_first`, in `sanity.txt`. Any value other than
+`true` or `false` stops the run. `true` also needs `causal_batching`, `causal_release_bound` and continuous dispatch, which
+all these runs have.
+
+The rounds file has two new columns for each batch, with the setting on and off:
+
+* `verification_batch_eligible` is the number of requests in the server queue, the served ones included, whose arrival time
+  is at or before the start of the batch in virtual time, counted when the batch is formed and before any is removed.
+* `verification_batch_clients_drafting` is the number of clients whose commit or draft was not finished at that moment.
+
+### 7. The runs
+
+Fan-out verifier, GSM8K test split, a token budget of 100 and at most 32 requests per batch, 30 s warmup and 120 s window,
+seeds 1 to 3, as in `wisp_fanout_high_load` and `wisp_fanout_mid_load`. At each load three arms: `lift` at the x of its row,
+`lift` at a second target rate, and `wisp_stop` at its second target rate. Each runs with the setting on (`waiton` in the tag)
+and off (`waitoff`). A line is the line of the same arm, load, target rate and seed in those two stages, with the setting
+added and the word in the tag, and nothing else.
+
+| N | x of `lift` | Second target rate of `lift` | Second target rate of `wisp_stop` |
+|---|---|---|---|
+| 56 | 5.4 | 6.48 | 9.72 |
+| 64 | 5.1 | 6.12 | 6.12 |
+
+The two runs of a row differ in the setting only.
+
+Job 1 (N = 56):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `fanout_lift_n56_waiton_s1` | `fanout_lift_n56_waitoff_s1` |
+| 2 | `fanout_lift_n56_waitoff_x6.48_s1` | `fanout_lift_n56_waiton_x6.48_s1` |
+| 3 | `fanout_wisp_stop_n56_waiton_x9.72_s1` | `fanout_wisp_stop_n56_waitoff_x9.72_s1` |
+| 4 | `fanout_lift_n56_waitoff_x6.48_s2` | `fanout_lift_n56_waiton_x6.48_s2` |
+| 5 | `fanout_wisp_stop_n56_waiton_x9.72_s2` | `fanout_wisp_stop_n56_waitoff_x9.72_s2` |
+| 6 | `fanout_lift_n56_waitoff_s2` | `fanout_lift_n56_waiton_s2` |
+| 7 | `fanout_lift_n56_waiton_s3` | `fanout_lift_n56_waitoff_s3` |
+| 8 | `fanout_wisp_stop_n56_waitoff_x9.72_s3` | `fanout_wisp_stop_n56_waiton_x9.72_s3` |
+| 9 | `fanout_lift_n56_waiton_x6.48_s3` | `fanout_lift_n56_waitoff_x6.48_s3` |
+
+Job 2 (N = 64):
+
+| Order | Slot A | Slot B |
+|---|---|---|
+| 1 | `fanout_lift_n64_waitoff_s1` | `fanout_lift_n64_waiton_s1` |
+| 2 | `fanout_lift_n64_waiton_x6.12_s1` | `fanout_lift_n64_waitoff_x6.12_s1` |
+| 3 | `fanout_wisp_stop_n64_waitoff_x6.12_s1` | `fanout_wisp_stop_n64_waiton_x6.12_s1` |
+| 4 | `fanout_lift_n64_waiton_x6.12_s2` | `fanout_lift_n64_waitoff_x6.12_s2` |
+| 5 | `fanout_wisp_stop_n64_waitoff_x6.12_s2` | `fanout_wisp_stop_n64_waiton_x6.12_s2` |
+| 6 | `fanout_lift_n64_waiton_s2` | `fanout_lift_n64_waitoff_s2` |
+| 7 | `fanout_lift_n64_waitoff_s3` | `fanout_lift_n64_waiton_s3` |
+| 8 | `fanout_wisp_stop_n64_waiton_x6.12_s3` | `fanout_wisp_stop_n64_waitoff_x6.12_s3` |
+| 9 | `fanout_lift_n64_waitoff_x6.12_s3` | `fanout_lift_n64_waiton_x6.12_s3` |
+
+### Tests (CPU)
+
+```bash
+uv run --no-project --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q scripts/s8/tests
+PYTHONPATH=legacy/src:legacy uv run --no-project --with pandas --with pyyaml --with numpy --with pytest python -m pytest -q legacy/tests/test_wait_for_all_drafts.py
+```
 
 ## Pack again, no run
 
@@ -44,7 +176,7 @@ send that output.
 
 * `results/s8/packages_repack/s8_<stage>_all.tar.gz` and its `.sha256` file, for both stages, unopened.
 
-## Check of this branch, once
+## Check of `s8-runs-6`, once
 
 After the setup of `wt_s8f` (section Pack again, no run, step 1), and before any other command of this branch. This starts
 no job:

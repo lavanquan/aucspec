@@ -399,17 +399,17 @@ class Preflight:
         self.check_words(where, stage, tag_words, tag)
         declared = {}
         for word in tag_words:
-            if m["depth"] is None:
+            if m["depth"] is None and word not in kc.WAIT_WORDS:
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
-            declared.update(kc.VARIANTS[word](int(m["depth"])))
+            declared.update(kc.VARIANTS[word](None if m["depth"] is None else int(m["depth"])))
         built = builder.build(common + words)
         if len(built) != 1:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")
             return
         cfg = built[0]
         if stage in kc.PAPER_STAGES:
-            self.check_paper_run(where, stage, mode, m, cfg, builder)
+            self.check_paper_run(where, stage, mode, m, cfg, declared, builder)
             return
         if m["wisp"] or m["fixed"] == "fcfs" or m["x"]:
             self.problems.add(where, f"tag {tag}: this arm or target rate belongs to the stages {', '.join(kc.PAPER_STAGES)}")
@@ -425,7 +425,8 @@ class Preflight:
         self.check_layout(where, stage, mode, m, cfg)
 
     # --- runs with the settings of the rows of the paper ----------------------
-    def check_paper_run(self, where: str, stage: str, mode: str, m, cfg: dict, builder: YamlBuilder) -> None:
+    def check_paper_run(self, where: str, stage: str, mode: str, m, cfg: dict, declared: dict, builder: YamlBuilder) -> None:
+        """declared: the settings that the words of the tag stand for."""
         p = self.problems
         n = int(m["n"])
         arm = m["wisp"] or ("lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
@@ -446,7 +447,7 @@ class Preflight:
         place = " ".join([*(f"--set simulation.{k}={v}" for k, v in layout.items()), f"--tag reference --cells {x}:{n} --seeds 1"])
         ref_common = kc.strip_out_dir(self.reference[REFERENCE_COMMON[mode]][0]).split()
         ref = builder.build(ref_common + kc.split_words(ref_lines[0]) + place.split())[0]
-        allowed = PAPER_WHITELIST | (PAPER_WHITELIST_WISP if m["wisp"] else set())
+        allowed = PAPER_WHITELIST | (PAPER_WHITELIST_WISP if m["wisp"] else set()) | set(declared)
         for name in diff_keys(cfg, ref):
             if name not in allowed:
                 p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
@@ -471,6 +472,7 @@ class Preflight:
             expected |= {"verification_batching.wisp_service_ms": kc.WISP_FULL_BATCH_MS[mode],
                          "verification_batching.wisp_batch_time_ms": kc.WISP_BATCH_TIME_MS[mode],
                          "verification_batching.wisp_stop": m["wisp"] == "wisp_stop"}
+        expected |= declared
         native = mode == "native"
         expected["models.target_native_tail"] = kc.PAPER_TAIL if native else "<absent>"
         have = flatten(cfg)

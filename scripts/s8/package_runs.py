@@ -4,9 +4,9 @@ For every run of the stage (scripts/s8/stages.txt and its lists) found in
 results/s8/<stage>/runs/:
 
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
-  TOKEN_COLUMNS for the native stages in TOKEN_STAGES and PAPER_COLUMNS for
-  the stages in PAPER_STAGES) and gzipped, one line per round. The written
-  file is then read back with the csv module and compared with the raw file,
+  TOKEN_COLUMNS for the native stages in TOKEN_STAGES, PAPER_COLUMNS for
+  the stages in PAPER_STAGES and WAIT_COLUMNS for those in WAIT_STAGES) and
+  gzipped, one line per round. The written file is then read back with the csv module and compared with the raw file,
   cell by cell: the same text, or the same double bit for bit. If one cell
   differs, the stage gets no tarball at all (exit 4), and the run and the
   columns are named, without any value. sanity.txt
@@ -78,6 +78,10 @@ REDUCED_COLUMNS = [
 # The stages in PAPER_STAGES also name the policy and the batch order in every round, so that the rounds of one arm
 # can be read without the run YAML.
 PAPER_COLUMNS = ["controller_policy", "verification_scheduler"]
+# The stages in WAIT_STAGES also keep the state of the verifier's queue and of the clients when the batch was formed. In
+# check_draft_overlap.py every run needs both columns.
+WAIT_STAGES = {"wisp_fanout_wait"}
+WAIT_COLUMNS = ["verification_batch_eligible", "verification_batch_clients_drafting"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
                 "slower_devices", "pair2_depths", "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32"}
@@ -103,7 +107,7 @@ def group_of(stage: str, tag: str) -> str:
 # --- reduction ---------------------------------------------------------------
 
 def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
-                  paper_stage: bool = False) -> tuple[pd.DataFrame, list[str]]:
+                  paper_stage: bool = False, wait_stage: bool = False) -> tuple[pd.DataFrame, list[str]]:
     """Every round, with a fixed column list. N and seed come from the run YAML when the rounds
     file lacks them. Returns the reduced frame and the missing columns."""
     df = df.copy()
@@ -113,7 +117,8 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
             df["N"] = int(sim["num_clients"])
         if "seed" not in df.columns:
             df["seed"] = int(sim["seed"])
-    wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else []) + (TOKEN_COLUMNS if with_tokens else [])
+    wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
+    wanted += (WAIT_COLUMNS if wait_stage else []) + (TOKEN_COLUMNS if with_tokens else [])
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
 
@@ -332,6 +337,8 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         "device_range": ",".join(map(repr, device_range)),
         "device_factor": "ends differ" if device_factor is None else f"{device_factor:.9g}",
     }
+    if "wait_for_all_drafts" in batching:   # only a run that sets the key has this line
+        out["all_drafts_first"] = batching["wait_for_all_drafts"]
     try:
         catalog = catalog_fn(ds, n_max * qpc)
         out["catalog_prompts"] = len(catalog)
@@ -430,7 +437,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems.append(f"the run was not written for stage {stage}")
             df = read_raw_rounds(csv_path)
             reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
-                                             paper_stage=stage in kc.PAPER_STAGES)
+                                             paper_stage=stage in kc.PAPER_STAGES, wait_stage=stage in WAIT_STAGES)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
