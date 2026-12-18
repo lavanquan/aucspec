@@ -32,6 +32,22 @@ def batch_service_time_ms(per_request_latencies_ms: list[float], service_time_mo
     return per_request
 
 
+def wait_for_all_drafts_setting(batching: dict) -> bool:
+    """verification_batching.wait_for_all_drafts of a run, false if the key is absent. It must be true or false, and true
+    needs the settings that make the batcher wait for the clients of earlier batches, so that the key is never ignored."""
+    prefix = "verification_batching"
+    value = batching.get("wait_for_all_drafts", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{prefix}.wait_for_all_drafts must be true or false, got {value!r}")
+    if value:
+        for key in ("causal_batching", "causal_release_bound"):
+            if not batching.get(key, False):
+                raise ValueError(f"{prefix}.wait_for_all_drafts: true requires {key}: true")
+        if str(batching.get("dispatch_mode", "window")).lower() != "continuous":
+            raise ValueError(f"{prefix}.wait_for_all_drafts: true requires dispatch_mode: continuous")
+    return value
+
+
 class VerificationBatcher:
     """Forms a real vLLM batch of context+candidate sequences."""
 
@@ -100,6 +116,16 @@ class VerificationBatcher:
         # batch's verify_finish_ms until it submits again or exits.
         self.causal_release_bound = False
         self._released_bound: dict[int, float] = {}
+        # wait_for_all_drafts: with false (default), a batch starts as soon as
+        # max_batch_size requests can be served, also while other clients still
+        # draft in this process. With true, the causal wait above applies at
+        # every queue length, so no draft runs beside the verify call. Only wall
+        # time passes while the batcher waits: the batch starts in virtual time
+        # when the verifier is free and its requests have arrived, as before.
+        self.wait_for_all_drafts = False
+        # Log only: a callable giving the ids of the clients that have neither
+        # a request with the verifier nor ended their run.
+        self.clients_at_work = None
         # early_close (2026-11-01): when all_clients_waiting() is true the
         # batch window closes at the last member's arrival instead of
         # first arrival + batch_wait_ms. Off by default.
@@ -139,14 +165,28 @@ class VerificationBatcher:
     def _causally_blocked(self) -> bool:
         if self.arrival_lower_bound is None or not self.server_queue:
             return False
-        if len(self.server_queue.eligible_requests(self._window_ms())) >= self.max_batch_size:
+        if (
+            not self.wait_for_all_drafts
+            and len(self.server_queue.eligible_requests(self._window_ms())) >= self.max_batch_size
+        ):
             return False
         cutoff_ms = self.server_queue.waiting[0].arrival_time + self._window_ms()
+        if self.wait_for_all_drafts:
+            # a + (free - a) can be one rounding step below free, the release
+            # bound of the clients of the last batch
+            cutoff_ms = max(cutoff_ms, self.server_available_at_ms)
         bound = self.arrival_lower_bound()
         if self.causal_release_bound and self._released_bound:
             bound = min(bound, min(self._released_bound.values()))
         # inf means no client can submit again (all waiting or done)
         return not math.isinf(bound) and bound <= cutoff_ms
+
+    def _clients_drafting(self) -> int | None:
+        """Clients whose next request is still to come: a commit or a draft of theirs is
+        not finished. None where released clients are not tracked."""
+        if self.clients_at_work is None or not self.causal_release_bound:
+            return None
+        return len(set(self.clients_at_work()) | set(self._released_bound))
 
     async def _await_causal_arrivals(self) -> bool:
         """Block until no unsubmitted request can land inside the current
@@ -389,6 +429,13 @@ class VerificationBatcher:
             for request in self.server_queue.waiting
             if request.arrival_time <= batch_start_ms
         )
+        # The batch left the queue just before this call, with no await between,
+        # so batch + waiting is the queue from which it was taken.
+        eligible_requests = sum(
+            request.arrival_time <= batch_start_ms
+            for request in (*batch, *self.server_queue.waiting)
+        )
+        clients_drafting = self._clients_drafting()
         batch_metadata = VerificationBatchMetadata(
             batch_id=self.batch_counter,
             batch_size=len(batch),
@@ -405,6 +452,8 @@ class VerificationBatcher:
             forced_service=forced_service,
             sum_capacity_value=sum_capacity_value,
             backlog_token_cost=backlog_token_cost,
+            eligible_requests=eligible_requests,
+            clients_drafting=clients_drafting,
         )
         self.batch_counter += 1
         payload = [
@@ -472,6 +521,8 @@ class VerificationBatcher:
             forced_service=batch_metadata.forced_service,
             sum_capacity_value=batch_metadata.sum_capacity_value,
             backlog_token_cost=batch_metadata.backlog_token_cost,
+            eligible_requests=batch_metadata.eligible_requests,
+            clients_drafting=batch_metadata.clients_drafting,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
         if self.scheduler_name == "wisp":

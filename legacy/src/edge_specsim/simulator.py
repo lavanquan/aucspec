@@ -37,7 +37,7 @@ from .network import (
 from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
-from .verification_batcher import VerificationBatcher
+from .verification_batcher import VerificationBatcher, wait_for_all_drafts_setting
 from .verification_queue import WispSettings, wisp_expected_tokens
 
 
@@ -177,6 +177,7 @@ class EdgeSpecSimulator:
         verify_mode = str(model_cfg.get("target_verify_mode", "prompt_logprobs"))
         native_tail = resolve_native_tail(model_cfg, verify_mode, gamma_choices)
         wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
+        wait_for_all_drafts = wait_for_all_drafts_setting(self.cfg.get("verification_batching", {}))
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -244,6 +245,8 @@ class EdgeSpecSimulator:
         # theta_f the controller prices with (theta_f_signal), i.e. only
         # the marginal per-token work that gamma controls.
         self.verifier.causal_release_bound = bool(batching.get("causal_release_bound", False))
+        self.verifier.wait_for_all_drafts = wait_for_all_drafts
+        self.verifier.clients_at_work = self._clients_at_work
         self._age_weights = bool(batching.get("age_weights", False))
         # verification_batching.value_acceptance: acceptance estimate used for the
         # batch value v_i = w_i * E[useful](phi_i). "point" (default, all results
@@ -864,6 +867,14 @@ class EdgeSpecSimulator:
             bound = min(bound, client.virtual_time_ms)
         return bound
 
+    def _clients_at_work(self) -> list[int]:
+        """Clients that are neither waiting on the verifier nor done."""
+        return [
+            client.client_id
+            for client in self.clients
+            if client.client_id not in self._done_clients and client.client_id not in self._awaiting_verify
+        ]
+
     async def _run_client(self, client: ClientProfile) -> None:
         try:
             await self._run_client_rounds(client)
@@ -1174,6 +1185,8 @@ class EdgeSpecSimulator:
             "batch_scheduler": batch_metadata.scheduler_name,
             "verification_batch_service_ms": batch_metadata.modeled_batch_service_ms,
             "verification_batch_measured_service_ms": batch_metadata.measured_batch_service_ms,
+            "verification_batch_eligible": batch_metadata.eligible_requests,
+            "verification_batch_clients_drafting": batch_metadata.clients_drafting,
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6.3
             "batch_fill_ratio": (
                 batch_metadata.batch_token_cost / batch_metadata.batch_token_budget

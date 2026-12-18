@@ -146,6 +146,11 @@ class VerificationBatchMetadata:
     # verifier tokens still waiting (arrived by batch_start_ms) after this
     # batch was taken; read by server_queue_work="backlog".
     backlog_token_cost: int = 0
+    # Log only. Requests in the server queue that had arrived by batch_start_ms
+    # when the batch was formed, those of the batch included.
+    eligible_requests: int = 0
+    # Log only. Clients whose next request was still to come at that moment.
+    clients_drafting: int | None = None
 
 
 @dataclass
