@@ -54,6 +54,7 @@ VALID_MEMBERSHIP_EVENTS = ("none", "leave_0", "join_0")
 
 def membership_event_setting(
     sim_cfg: dict[str, Any],
+    batching_cfg: dict[str, Any] | None = None,
 ) -> tuple[str, dict[int, float], dict[int, float]]:
     """Parse optional simulation.membership_event (default 'none').
 
@@ -61,7 +62,8 @@ def membership_event_setting(
     'leave_0' stops client 0 after its first receipt >= 60000.0 ms (then
     LagRuleState.expire_idle removes it after T_out = 2000.0 ms);
     'join_0' starts with client 0 absent (N - 1 active of N total) and starts
-    client 0 at virtual_time_ms = 60000.0 ms.
+    client 0 at virtual_time_ms = 60000.0 ms (requires causal_batching: true
+    so the joiner wake hook is driven before batches).
     """
     raw = (sim_cfg or {}).get("membership_event", "none")
     if not isinstance(raw, str) or raw not in VALID_MEMBERSHIP_EVENTS:
@@ -72,6 +74,10 @@ def membership_event_setting(
     if raw == "leave_0":
         return raw, {}, {0: MEMBERSHIP_EVENT_TIME_MS}
     if raw == "join_0":
+        if batching_cfg is not None and not bool(batching_cfg.get("causal_batching", False)):
+            raise ValueError(
+                "simulation.membership_event: join_0 requires verification_batching.causal_batching: true"
+            )
         return raw, {0: MEMBERSHIP_EVENT_TIME_MS}, {}
     return "none", {}, {}
 

@@ -183,6 +183,13 @@ def test_membership_event_setting_validation():
     assert membership_event_setting({"membership_event": "none"}) == ("none", {}, {})
     assert membership_event_setting({"membership_event": "leave_0"}) == ("leave_0", {}, {0: MEMBERSHIP_EVENT_TIME_MS})
     assert membership_event_setting({"membership_event": "join_0"}) == ("join_0", {0: MEMBERSHIP_EVENT_TIME_MS}, {})
+    assert membership_event_setting({"membership_event": "join_0"}, {"causal_batching": True}) == (
+        "join_0", {0: MEMBERSHIP_EVENT_TIME_MS}, {}
+    )
+    with pytest.raises(ValueError, match="causal_batching: true"):
+        membership_event_setting({"membership_event": "join_0"}, {"causal_batching": False})
+    with pytest.raises(ValueError, match="causal_batching: true"):
+        membership_event_setting({"membership_event": "join_0"}, {})
     for bad in ("leave_1", "join_6", True, 0, None):
         with pytest.raises(ValueError, match="membership_event"):
             membership_event_setting({"membership_event": bad})
@@ -219,7 +226,88 @@ def test_join_0_starts_at_60s_with_47_of_48_active_no_deadlock_and_lifts_S():
     assert sim._lag_rule.active == {0, 1, 2, 3, 4, 5}
 
 
+def test_join_0_does_not_wake_prematurely_on_out_of_order_arrival():
+    """c1@60010 arrives before c2@59995 while free_ms=59990, t_join=60000.
+    c0 must NOT wake prematurely; c2@59995 runs with clients_drafting == 0."""
+    sim = EdgeSpecSimulator.__new__(EdgeSpecSimulator)
+    sim.clients = [_make_client(i) for i in range(3)]
+    sim._clients_by_id = {c.client_id: c for c in sim.clients}
+    sim.clients[0].virtual_time_ms = 60000.0
+    sim.clients[1].virtual_time_ms = 60010.0
+    sim.clients[2].virtual_time_ms = 59995.0
+    sim._awaiting_verify = {1}
+    sim._done_clients = set()
+    sim._pending_joiners = {0}
+    sim._join_at_ms = {0: 60000.0}
+    sim._join_events = {0: asyncio.Event()}
+
+    v = VerificationBatcher(_FakeTarget(batch_ms=5.0), max_batch_size=32, batch_wait_ms=0.0,
+                            verify_token_budget=100, scheduler_name="capacity_knapsack",
+                            service_time_model="batch_wall")
+    v.dispatch_mode = "continuous"
+    v.causal_release_bound = True
+    v.wait_for_all_drafts = True
+    v.server_available_at_ms = 59990.0
+    v.arrival_lower_bound = sim._next_arrival_lower_bound
+    v.clients_at_work = sim._clients_at_work
+    sim.verifier = v
+
+    # c1@60010 is queued, c2 is still at 59995 -> other_bound = 59995 < 60000 -> c0 must NOT wake
+    from edge_specsim.verification_queue import VerificationRequest
+    req1 = VerificationRequest(1, 60010.0, 0, [], 1.0, None, 0.5, [], [0], DraftResult(1, [], [], "", 0.0, 0), 10, None)  # type: ignore[arg-type]
+    v.server_queue.push(req1)
+    assert sim._next_arrival_lower_bound() == 59995.0
+    assert not sim._join_events[0].is_set()
+    assert v._clients_drafting() == 1  # only c2
+
+    # c2 submits at 59995 -> head_ms is now 59995 < 60000 -> c0 stays pending, clients_drafting == 0
+    sim._awaiting_verify.add(2)
+    req2 = VerificationRequest(2, 59995.0, 0, [], 1.0, None, 0.5, [], [0], DraftResult(2, [], [], "", 0.0, 0), 10, None)  # type: ignore[arg-type]
+    v.server_queue.push(req2)
+    assert sim._next_arrival_lower_bound() == 60000.0
+    assert not sim._join_events[0].is_set()
+    assert v._clients_drafting() == 0
+
+    # Also test _released_bound blocking premature wake when c2 is released at 59998 < 60000
+    v.server_queue.waiting = [req1]
+    sim._awaiting_verify.discard(2)
+    sim.clients[2].virtual_time_ms = 60050.0  # stale/not yet updated, released bound holds 59998
+    v._released_bound[2] = 59998.0
+    assert sim._next_arrival_lower_bound() == 60000.0
+    assert not sim._join_events[0].is_set()
+
+    # Once released bound advances to >= 60000, head_ms=60010 >= 60000 AND other_bound >= 60000 -> c0 wakes
+    v._released_bound[2] = 60000.0
+    sim._wake_ready_joiners()
+    assert sim._join_events[0].is_set()
+
+
+def test_leave_0_increments_samples_completed_on_eos():
+    sim = EdgeSpecSimulator.__new__(EdgeSpecSimulator)
+    c = _make_client(0)
+    c.prompt_queue = deque([PromptSample("s0", "gsm8k", "hi", 1)])
+    sim.clients = [c]
+    sim.workers = [_FakeWorker()]
+    sim.target = _FakeTarget()
+    sim.stop_at_measurement_end = False
+    sim.measurement_end_ms = None
+    sim._leave_at_ms = {0: 60000.0}
+    sim._lag_rule = LagRuleState([0], theta=2.0, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (5, 10)}, leave_at={0: 60000.0})
+
+    async def one_round(client, rid):
+        client.virtual_time_ms = 60010.0
+        client.generated_for_sample += 1
+        return True  # reached_eos
+
+    sim._run_round = one_round  # type: ignore[method-assign]
+    asyncio.run(sim._run_client_rounds(c))
+    assert c.samples_completed == 1
+
+
 def test_membership_event_none_matches_absent_bit_identically():
-    _, log_a = _run_sim_with_event("none", num_clients=3, end_ms=10000.0, batch_ms=2000.0)
-    _, log_b = _run_sim_with_event("none", num_clients=3, end_ms=10000.0, batch_ms=2000.0)
+    ev_absent, j_absent, l_absent = membership_event_setting({}, {"causal_batching": True})
+    ev_none, j_none, l_none = membership_event_setting({"membership_event": "none"}, {"causal_batching": True})
+    assert (ev_absent, j_absent, l_absent) == (ev_none, j_none, l_none) == ("none", {}, {})
+    _, log_a = _run_sim_with_event(ev_absent, num_clients=3, end_ms=10000.0, batch_ms=2000.0)
+    _, log_b = _run_sim_with_event(ev_none, num_clients=3, end_ms=10000.0, batch_ms=2000.0)
     assert log_a == log_b

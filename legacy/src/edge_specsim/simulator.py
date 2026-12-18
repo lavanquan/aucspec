@@ -180,7 +180,9 @@ class EdgeSpecSimulator:
         wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
         wait_for_all_drafts = wait_for_all_drafts_setting(self.cfg.get("verification_batching", {}))
         lag_rule_enabled = lag_rule_setting(controller_cfg, self.cfg.get("verification_batching", {}))
-        membership_event, join_at_ms, leave_at_ms = membership_event_setting(sim)
+        membership_event, join_at_ms, leave_at_ms = membership_event_setting(
+            sim, self.cfg.get("verification_batching", {})
+        )
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -916,9 +918,20 @@ class EdgeSpecSimulator:
         all_others_done = all(
             c.client_id in self._done_clients or c.client_id in pending for c in self.clients
         )
+        other_bound = float("inf")
+        for c in self.clients:
+            if c.client_id in self._done_clients or c.client_id in self._awaiting_verify or c.client_id in pending:
+                continue
+            other_bound = min(other_bound, float(c.virtual_time_ms))
+        released_bound = getattr(verifier, "_released_bound", None) or {}
+        for rcid, rbound in released_bound.items():
+            if int(rcid) not in pending:
+                other_bound = min(other_bound, float(rbound))
         for cid in list(pending):
             t_join = float(join_at.get(cid, float("inf")))
-            if all_others_done or free_ms >= t_join or (head_ms is not None and head_ms >= t_join):
+            if all_others_done or free_ms >= t_join or (
+                head_ms is not None and head_ms >= t_join and other_bound >= t_join
+            ):
                 ev = join_events.get(cid)
                 if ev is not None and not ev.is_set():
                     ev.set()
@@ -991,6 +1004,8 @@ class EdgeSpecSimulator:
                     lag_rule = getattr(self, "_lag_rule", None)
                     if lag_rule is not None:
                         lag_rule.stays(client.client_id, client.virtual_time_ms)
+                    if reached_eos or client.remaining_tokens <= 0:
+                        client.samples_completed += 1
                     return
                 if reached_eos:
                     break
