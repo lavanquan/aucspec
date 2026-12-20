@@ -34,7 +34,16 @@ from .network import (
     estimate_uplink_bytes_from_gamma,
     paper_square_root_allocation_weight,
 )
-from .lag_rule import FILL_EMA_W, LagRuleState, lag_rule_setting, membership_event_setting
+from .lag_rule import (
+    FILL_EMA_W,
+    BetaFairRAState,
+    LagRuleState,
+    beta_fair_ra_setting,
+    lag_rule_aging_only_setting,
+    lag_rule_hold_back_mode_setting,
+    lag_rule_setting,
+    membership_event_setting,
+)
 from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
@@ -180,6 +189,9 @@ class EdgeSpecSimulator:
         wisp_settings = WispSettings.from_config(self.cfg.get("verification_batching", {}))
         wait_for_all_drafts = wait_for_all_drafts_setting(self.cfg.get("verification_batching", {}))
         lag_rule_enabled = lag_rule_setting(controller_cfg, self.cfg.get("verification_batching", {}))
+        lag_hold_back_mode = lag_rule_hold_back_mode_setting(controller_cfg, lag_rule_enabled)
+        lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
+        beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         membership_event, join_at_ms, leave_at_ms = membership_event_setting(
             sim, self.cfg.get("verification_batching", {})
         )
@@ -430,34 +442,81 @@ class EdgeSpecSimulator:
             else:
                 self._pending_joiners.discard(cid)
         self.controller.capacity_dpp_clients = list(self.clients)
+        if self._membership_event != "none":
+            self._active_client_ids: set[int] | None = {
+                c.client_id for c in self.clients if c.client_id not in self._pending_joiners
+            }
+        else:
+            self._active_client_ids = None
+        self.controller.capacity_dpp_active_client_ids = self._active_client_ids
         self._lag_rule: LagRuleState | None = None
-        if lag_rule_enabled:
-            self._lag_rule = LagRuleState(
-                client_ids=[c.client_id for c in self.clients],
-                theta=float(self.verifier.theta_f_fixed_ms),
-                gmax=max(gamma_choices),
-                budget=verify_token_budget,
-                bmax=int(batching.get("max_batch_size", 16)),
-                client_draft_profiles={
-                    c.client_id: (
-                        max(0.0, float(c.draft_fixed_latency_ms)),
-                        1000.0 / max(1e-6, float(c.draft_tokens_per_second)),
+        if lag_rule_enabled or beta_fair_cfg is not None:
+            draft_profiles = {
+                c.client_id: (
+                    max(0.0, float(c.draft_fixed_latency_ms)),
+                    1000.0 / max(1e-6, float(c.draft_tokens_per_second)),
+                )
+                for c in self.clients
+            }
+            if lag_rule_enabled:
+                lag_target_rate_x = (
+                    float(
+                        controller_cfg.get(
+                            "target_rate_x",
+                            controller_cfg.get("min_interactivity_tps", sim["min_interactivity_tps"]),
+                        )
                     )
-                    for c in self.clients
-                },
-                join_at=self._join_at_ms,
-                leave_at=self._leave_at_ms,
-            )
+                    if lag_aging_only
+                    else None
+                )
+                self._lag_rule = LagRuleState(
+                    client_ids=[c.client_id for c in self.clients],
+                    theta=float(self.verifier.theta_f_fixed_ms),
+                    gmax=max(gamma_choices),
+                    budget=verify_token_budget,
+                    bmax=int(batching.get("max_batch_size", 16)),
+                    client_draft_profiles=draft_profiles,
+                    join_at=self._join_at_ms,
+                    leave_at=self._leave_at_ms,
+                    hold_back_mode=lag_hold_back_mode,
+                    aging_only=lag_aging_only,
+                    target_rate_x=lag_target_rate_x,
+                )
+            else:
+                assert beta_fair_cfg is not None
+                self._lag_rule = BetaFairRAState(
+                    client_ids=[c.client_id for c in self.clients],
+                    theta=float(self.verifier.theta_f_fixed_ms),
+                    gmax=max(gamma_choices),
+                    budget=verify_token_budget,
+                    bmax=int(batching.get("max_batch_size", 16)),
+                    client_draft_profiles=draft_profiles,
+                    beta=beta_fair_cfg["beta"],
+                    eps=beta_fair_cfg["eps"],
+                    scale=beta_fair_cfg["scale"],
+                    alpha_age=beta_fair_cfg["alpha_age"],
+                    join_at=self._join_at_ms,
+                    leave_at=self._leave_at_ms,
+                )
             self.controller.lag_rule = self._lag_rule
             self.controller.capacity_dpp_load_ema = FILL_EMA_W
             self.verifier.server_queue.lag_rule = self._lag_rule
             self.verifier.weight_refresh = None
             info = self._lag_rule.startup_info()
-            print(
-                f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
-                f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
-                f"n_i_timing_mode={info['n_i_timing_mode']}"
-            )
+            if lag_rule_enabled:
+                print(
+                    f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
+                    f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
+                    f"hold_back_mode={info['hold_back_mode']} aging_only={info['aging_only']} "
+                    f"n_i_timing_mode={info['n_i_timing_mode']}"
+                )
+            else:
+                print(
+                    f"beta_fair_ra enabled=true mode={info['controller_mode']} "
+                    f"beta={info['beta']} eps={info['eps']} scale={info['scale']} "
+                    f"alpha_age={info['alpha_age']} theta={info['theta']} "
+                    f"K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
+                )
 
     @staticmethod
     def _prefix_hash(token_ids: list[int]) -> int:
@@ -518,6 +577,17 @@ class EdgeSpecSimulator:
         return payload_bits / (effective_bandwidth * 1_000_000) * 1000.0
 
     def _active_clients(self) -> list[ClientProfile]:
+        if getattr(self, "_membership_event", "none") != "none":
+            done = getattr(self, "_done_clients", ())
+            pending = getattr(self, "_pending_joiners", ())
+            return [
+                client
+                for client in self.clients
+                if client.client_id not in done
+                and client.client_id not in pending
+                and client.current_sample is not None
+                and client.remaining_tokens > 0
+            ]
         return [
             client
             for client in self.clients
@@ -927,9 +997,10 @@ class EdgeSpecSimulator:
         for rcid, rbound in released_bound.items():
             if int(rcid) not in pending:
                 other_bound = min(other_bound, float(rbound))
+        min_pending_t = min(float(join_at.get(cid, float("inf"))) for cid in pending)
         for cid in list(pending):
             t_join = float(join_at.get(cid, float("inf")))
-            if all_others_done or free_ms >= t_join or (
+            if (all_others_done and t_join <= min_pending_t) or free_ms >= t_join or (
                 head_ms is not None and head_ms >= t_join and other_bound >= t_join
             ):
                 ev = join_events.get(cid)
@@ -967,6 +1038,8 @@ class EdgeSpecSimulator:
                     self._wake_ready_joiners()
                     await ev.wait()
                 pending.discard(client.client_id)
+                if getattr(self, "_active_client_ids", None) is not None:
+                    self._active_client_ids.add(client.client_id)
                 client.virtual_time_ms = float(
                     getattr(self, "_join_at_ms", {}).get(client.client_id, client.virtual_time_ms)
                 )
@@ -975,6 +1048,8 @@ class EdgeSpecSimulator:
             pending = getattr(self, "_pending_joiners", None)
             if pending:
                 pending.discard(client.client_id)
+            if getattr(self, "_active_client_ids", None) is not None:
+                self._active_client_ids.discard(client.client_id)
             self._done_clients.add(client.client_id)
             self._wake_ready_joiners()
             exited = getattr(self.verifier, "client_exited", None)
@@ -1004,6 +1079,8 @@ class EdgeSpecSimulator:
                     lag_rule = getattr(self, "_lag_rule", None)
                     if lag_rule is not None:
                         lag_rule.stays(client.client_id, client.virtual_time_ms)
+                    if getattr(self, "_active_client_ids", None) is not None:
+                        self._active_client_ids.discard(client.client_id)
                     if reached_eos or client.remaining_tokens <= 0:
                         client.samples_completed += 1
                     return

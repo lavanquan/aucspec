@@ -49,7 +49,13 @@ N_I_TIMING_MODE_VIRTUAL_CLOCK = "virtual_clock_r4"
 N_I_TIMING_MODE_SERVER_ARRIVAL = "server_arrival_wall_clock"
 
 MEMBERSHIP_EVENT_TIME_MS = 60000.0
-VALID_MEMBERSHIP_EVENTS = ("none", "leave_0", "join_0")
+VALID_MEMBERSHIP_EVENTS = ("none", "leave_0", "join_0", "fanout_dyn_510s", "fanout_dyn_smoke")
+VALID_HOLD_BACK_MODES = ("deployed", "always", "never")
+
+BETA_FAIR_DEFAULT_BETA = 1.0
+BETA_FAIR_DEFAULT_EPS = 1.0
+BETA_FAIR_DEFAULT_SCALE = 1000.0
+BETA_FAIR_DEFAULT_ALPHA_AGE = 1.0
 
 
 def membership_event_setting(
@@ -63,7 +69,9 @@ def membership_event_setting(
     LagRuleState.expire_idle removes it after T_out = 2000.0 ms);
     'join_0' starts with client 0 absent (N - 1 active of N total) and starts
     client 0 at virtual_time_ms = 60000.0 ms (requires causal_batching: true
-    so the joiner wake hook is driven before batches).
+    so the joiner wake hook is driven before batches);
+    'fanout_dyn_510s' and 'fanout_dyn_smoke' run the 4-phase 16->48->64->24
+    schedule (requires causal_batching: true).
     """
     raw = (sim_cfg or {}).get("membership_event", "none")
     if not isinstance(raw, str) or raw not in VALID_MEMBERSHIP_EVENTS:
@@ -79,7 +87,136 @@ def membership_event_setting(
                 "simulation.membership_event: join_0 requires verification_batching.causal_batching: true"
             )
         return raw, {0: MEMBERSHIP_EVENT_TIME_MS}, {}
+    if raw == "fanout_dyn_510s":
+        if batching_cfg is not None and not bool(batching_cfg.get("causal_batching", False)):
+            raise ValueError(
+                "simulation.membership_event: fanout_dyn_510s requires verification_batching.causal_batching: true"
+            )
+        join_at = {c: 150000.0 for c in range(16, 48)}
+        join_at.update({c: 270000.0 for c in range(48, 64)})
+        leave_at = {c: 390000.0 for c in range(24, 64)}
+        return raw, join_at, leave_at
+    if raw == "fanout_dyn_smoke":
+        if batching_cfg is not None and not bool(batching_cfg.get("causal_batching", False)):
+            raise ValueError(
+                "simulation.membership_event: fanout_dyn_smoke requires verification_batching.causal_batching: true"
+            )
+        join_at = {c: 30000.0 for c in range(16, 48)}
+        join_at.update({c: 45000.0 for c in range(48, 64)})
+        leave_at = {c: 60000.0 for c in range(24, 64)}
+        return raw, join_at, leave_at
     return "none", {}, {}
+
+
+def lag_rule_hold_back_mode_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+) -> str:
+    """Parse optional controller.lag_rule_hold_back_mode (default 'deployed')."""
+    cfg = controller_cfg or {}
+    if "lag_rule_hold_back_mode" not in cfg:
+        return "deployed"
+    raw = cfg["lag_rule_hold_back_mode"]
+    if not isinstance(raw, str) or raw not in VALID_HOLD_BACK_MODES:
+        raise ValueError(
+            "controller.lag_rule_hold_back_mode must be one of "
+            f"{', '.join(VALID_HOLD_BACK_MODES)}, got {raw!r}"
+        )
+    if not lag_rule_enabled:
+        raise ValueError(
+            "controller.lag_rule_hold_back_mode requires controller.lag_rule: true"
+        )
+    return raw
+
+
+def lag_rule_aging_only_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+) -> bool:
+    """Parse optional controller.lag_rule_aging_only (default false)."""
+    raw = (controller_cfg or {}).get("lag_rule_aging_only", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"controller.lag_rule_aging_only must be true or false, got {raw!r}")
+    if raw and not lag_rule_enabled:
+        raise ValueError(
+            "controller.lag_rule_aging_only: true requires controller.lag_rule: true"
+        )
+    return raw
+
+
+def _parse_finite_float(cfg: dict[str, Any], key: str, default: float, *, strictly_positive: bool) -> float:
+    raw = cfg.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        raise ValueError(f"controller.{key} must be a finite number, got {raw!r}")
+    val = float(raw)
+    if strictly_positive and val <= 0.0:
+        raise ValueError(f"controller.{key} must be > 0, got {raw!r}")
+    if not strictly_positive and val < 0.0:
+        raise ValueError(f"controller.{key} must be >= 0, got {raw!r}")
+    return val
+
+
+def beta_fair_ra_setting(
+    controller_cfg: dict[str, Any],
+    batching_cfg: dict[str, Any] | None = None,
+) -> dict[str, float] | None:
+    """Parse optional controller.beta_fair_ra (default false).
+
+    Returns None when disabled, or a dict of validated hyperparameters
+    {'beta', 'eps', 'scale', 'alpha_age'} when enabled.
+    """
+    cfg = controller_cfg or {}
+    value = cfg.get("beta_fair_ra", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"controller.beta_fair_ra must be true or false, got {value!r}")
+    if not value:
+        return None
+    if cfg.get("lag_rule", False) is True:
+        raise ValueError("controller.beta_fair_ra: true requires controller.lag_rule: false")
+    policy = str(cfg.get("policy", "adaptive_ucb")).lower()
+    if policy != "capacity_dpp":
+        raise ValueError(
+            f"controller.beta_fair_ra: true requires controller.policy: capacity_dpp, got {policy!r}"
+        )
+    if batching_cfg is not None:
+        scheduler = str(batching_cfg.get("scheduler", "fcfs")).lower()
+        if scheduler != "capacity_knapsack":
+            raise ValueError(
+                "controller.beta_fair_ra: true requires "
+                f"verification_batching.scheduler: capacity_knapsack, got {scheduler!r}"
+            )
+        dispatch_mode = str(batching_cfg.get("dispatch_mode", "window")).lower()
+        if dispatch_mode != "continuous":
+            raise ValueError(
+                "controller.beta_fair_ra: true requires "
+                f"verification_batching.dispatch_mode: continuous, got {dispatch_mode!r}"
+            )
+        signal = str(batching_cfg.get("theta_f_signal", "none")).lower()
+        if signal != "fixed":
+            raise ValueError(
+                "controller.beta_fair_ra: true requires "
+                f"verification_batching.theta_f_signal: fixed, got {signal!r}"
+            )
+        raw_theta = batching_cfg.get("theta_f_fixed_ms", None)
+        if (
+            raw_theta is None
+            or isinstance(raw_theta, bool)
+            or not isinstance(raw_theta, (int, float))
+            or not math.isfinite(float(raw_theta))
+            or float(raw_theta) < 0.0
+        ):
+            raise ValueError(
+                "controller.beta_fair_ra: true requires a finite "
+                f"verification_batching.theta_f_fixed_ms >= 0, got {raw_theta!r}"
+            )
+    return {
+        "beta": _parse_finite_float(cfg, "beta_fair_beta", BETA_FAIR_DEFAULT_BETA, strictly_positive=True),
+        "eps": _parse_finite_float(cfg, "beta_fair_eps", BETA_FAIR_DEFAULT_EPS, strictly_positive=True),
+        "scale": _parse_finite_float(cfg, "beta_fair_scale", BETA_FAIR_DEFAULT_SCALE, strictly_positive=False),
+        "alpha_age": _parse_finite_float(
+            cfg, "beta_fair_alpha_age", BETA_FAIR_DEFAULT_ALPHA_AGE, strictly_positive=False
+        ),
+    }
 
 
 def lag_rule_setting(
@@ -263,6 +400,43 @@ def compute_mhat(
     return mhat, kept
 
 
+def compute_client_inv_rates(
+    recent: Sequence[tuple[float, int, float]],
+    active_set: set[int] | frozenset[int],
+    now: float,
+    beta: float,
+    eps: float,
+    rate_window_ms: float = RATE_WINDOW_MS,
+) -> tuple[dict[int, float], list[tuple[float, int, float]]]:
+    """Sliding-window inverse rate 1 / max(r_hat_i, eps)**beta for each active client.
+
+    Evicts receipt_time_ms < now - rate_window_ms and sums tokens over remaining
+    entries with client_id in active_set and receipt_time_ms <= now.
+    """
+    cutoff = float(now) - float(rate_window_ms)
+    kept: list[tuple[float, int, float]] = []
+    tok_by_c: dict[int, float] = {}
+    for entry in recent:
+        rec_t, cid, tokens = entry
+        if rec_t < cutoff:
+            continue
+        rec_f = float(rec_t)
+        cid_i = int(cid)
+        tok_f = float(tokens)
+        kept.append((rec_f, cid_i, tok_f))
+        if cid_i in active_set and rec_f <= now:
+            tok_by_c[cid_i] = tok_by_c.get(cid_i, 0.0) + tok_f
+    win_s = max(1.0, min(float(now) / 1000.0, float(rate_window_ms) / 1000.0))
+    inv_r: dict[int, float] = {}
+    eps_f = float(eps)
+    beta_f = float(beta)
+    for cid in active_set:
+        r_hat = tok_by_c.get(cid, 0.0) / win_s
+        r_tilde = max(r_hat, eps_f)
+        inv_r[cid] = 1.0 / (r_tilde ** beta_f)
+    return inv_r, kept
+
+
 @dataclass(frozen=True)
 class LagBatchPlan:
     """Side-effect-free batch selection plan, committed once per executed batch."""
@@ -381,7 +555,25 @@ class LagRuleState:
         join_at: dict[int, float] | None = None,
         leave_at: dict[int, float] | None = None,
         n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
+        hold_back_mode: str = "deployed",
+        aging_only: bool = False,
+        target_rate_x: float | None = None,
     ) -> None:
+        if hold_back_mode not in VALID_HOLD_BACK_MODES:
+            raise ValueError(
+                f"hold_back_mode must be one of {', '.join(VALID_HOLD_BACK_MODES)}, got {hold_back_mode!r}"
+            )
+        if aging_only:
+            if (
+                target_rate_x is None
+                or isinstance(target_rate_x, bool)
+                or not isinstance(target_rate_x, (int, float))
+                or not math.isfinite(float(target_rate_x))
+                or float(target_rate_x) < 0.0
+            ):
+                raise ValueError(
+                    f"aging_only=True requires a finite target_rate_x >= 0, got {target_rate_x!r}"
+                )
         self.theta = float(theta)
         self.b = float(theta)  # R4: b = theta, no online regression
         self.gmax = int(gmax)
@@ -389,6 +581,9 @@ class LagRuleState:
         self.bmax = int(bmax)
         self.k0 = capacity_floor_k0(self.budget, self.bmax, self.gmax)
         self.n_i_timing_mode = str(n_i_timing_mode)
+        self.hold_back_mode = str(hold_back_mode)
+        self.aging_only = bool(aging_only)
+        self.target_rate_x = None if target_rate_x is None else float(target_rate_x)
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -439,6 +634,9 @@ class LagRuleState:
             "m_guard_cw": C_W,
             "rate_window_ms": RATE_WINDOW_MS,
             "t_out_ms": T_OUT_MS,
+            "hold_back_mode": self.hold_back_mode,
+            "aging_only": self.aging_only,
+            "target_rate_x": self.target_rate_x,
         }
 
     def mean_S(self, active: set[int] | None = None, sig: dict[int, float] | None = None) -> float:
@@ -528,16 +726,29 @@ class LagRuleState:
             g0, _ = score_depth(
                 profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
             )
-            f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
-            g, evaluated = hold_switch_choose(
-                g1, g0, self.tbar, self.pbar, self.kbar,
-                self.n_i.get(c), self.theta, f_i, tau_i,
-            )
-            if evaluated:
-                if g < g0:
+            if self.hold_back_mode == "deployed":
+                f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
+                g, evaluated = hold_switch_choose(
+                    g1, g0, self.tbar, self.pbar, self.kbar,
+                    self.n_i.get(c), self.theta, f_i, tau_i,
+                )
+                if evaluated:
+                    if g < g0:
+                        self.hold_yes += 1
+                    else:
+                        self.hold_no += 1
+            elif self.hold_back_mode == "always":
+                g = g1
+                if g1 < g0:
+                    evaluated = True
                     self.hold_yes += 1
-                else:
+            else:  # "never"
+                if g1 < g0:
+                    g = g0
+                    evaluated = True
                     self.hold_no += 1
+                else:
+                    g = g1
 
         fill_used = 1.0 if fill is None else float(fill)
         pi_i = 1.0
@@ -613,6 +824,7 @@ class LagRuleState:
                 state_version=self._state_version,
             )
 
+        aging_rate = float(self.target_rate_x) if self.aging_only and self.target_rate_x is not None else mhat
         local_warnings: list[str] = []
         selected, od_placed, had_od = select_batch_core(
             eligible,
@@ -623,7 +835,7 @@ class LagRuleState:
             sim_active,
             sim_S,
             self.skipped,
-            mhat,
+            aging_rate,
             knapsack_fn,
             warn_list=local_warnings,
         )
@@ -783,3 +995,227 @@ class LagRuleState:
             "warnings": list(self.warnings),
             "final_active_set_size": len(self.active),
         }
+
+
+class BetaFairRAState(LagRuleState):
+    """Rate-agnostic beta-fairness controller sharing LagRuleState's 10 s sliding
+    window, active set, joiner admission, verifier queue, overdue guard, and
+    knapsack solver.
+
+    Depth score (no hold-back gate):
+        z_i = scale * d(fill) * (inv_r[i] - mean_{j in A} inv_r[j])
+    Batch score (after overdue guard):
+        A_r = inv_r[j] * (1.0 + alpha_age * w_r)
+        v_r = (V_s + scale * (A_r - A_min)) * phi_bar_r
+    """
+
+    def __init__(
+        self,
+        client_ids: Sequence[int],
+        theta: float,
+        gmax: int,
+        budget: int,
+        bmax: int,
+        client_draft_profiles: dict[int, tuple[float, float]],
+        beta: float = BETA_FAIR_DEFAULT_BETA,
+        eps: float = BETA_FAIR_DEFAULT_EPS,
+        scale: float = BETA_FAIR_DEFAULT_SCALE,
+        alpha_age: float = BETA_FAIR_DEFAULT_ALPHA_AGE,
+        join_at: dict[int, float] | None = None,
+        leave_at: dict[int, float] | None = None,
+        n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
+    ) -> None:
+        super().__init__(
+            client_ids=client_ids,
+            theta=theta,
+            gmax=gmax,
+            budget=budget,
+            bmax=bmax,
+            client_draft_profiles=client_draft_profiles,
+            join_at=join_at,
+            leave_at=leave_at,
+            n_i_timing_mode=n_i_timing_mode,
+        )
+        self.beta = float(beta)
+        self.eps = float(eps)
+        self.scale_beta = float(scale)
+        self.alpha_age = float(alpha_age)
+
+    def startup_info(self) -> dict[str, Any]:
+        info = super().startup_info()
+        info.update(
+            {
+                "lag_rule": False,
+                "beta_fair_ra": True,
+                "controller_mode": "beta1_ra",
+                "beta": self.beta,
+                "eps": self.eps,
+                "scale": self.scale_beta,
+                "alpha_age": self.alpha_age,
+            }
+        )
+        return info
+
+    def choose_depth(
+        self,
+        client_id: int,
+        now: float,
+        profile_up: Sequence[float],
+        fill: float | None,
+        q_s: float,
+        gamma_choices: Sequence[int] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Direct no-target beta-fair depth selection (no hold-back gate)."""
+        c = int(client_id)
+        self.expire_idle(now)
+        self.idle_since[c] = None
+        self.in_flight[c] = True
+
+        n_act = len(self.active)
+        d = damp_of(fill)
+        if c not in self.active or n_act == 0:
+            inv_diff = 0.0
+            z = 0.0
+        else:
+            inv_r, pruned_recent = compute_client_inv_rates(
+                self.recent, self.active, now, self.beta, self.eps
+            )
+            self.recent = pruned_recent
+            mean_inv = math.fsum(inv_r[cid] for cid in sorted(inv_r)) / len(inv_r)
+            inv_diff = inv_r[c] - mean_inv
+            z = self.scale_beta * d * inv_diff
+
+        g, _ = score_depth(
+            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+        )
+        fill_used = 1.0 if fill is None else float(fill)
+        pi_i = 1.0
+        for a in profile_up[: self.gmax]:
+            pi_i *= max(0.0, min(1.0, float(a)))
+        terms: dict[str, Any] = {
+            "lag_pre_trunc_depth": int(g),
+            "lag_active_set_size": int(n_act),
+            "lag_hold_evaluated": False,
+            "lag_hold_applied": False,
+            "lag_hold_chosen_g": None,
+            "lag_g1": int(g),
+            "lag_g0": None,
+            "lag_z": float(z),
+            "lag_L_i": float(inv_diff),
+            "lag_d": float(d),
+            "lag_n_i": self.n_i.get(c),
+            "lag_fill": fill_used,
+            "lag_Pi_i": float(pi_i),
+            "lag_decision_time_ms": float(now),
+        }
+        return int(g), terms
+
+    def plan_batch(
+        self,
+        eligible: Sequence[Any],
+        now: float,
+        budget: int,
+        bmax: int,
+        knapsack_fn: Callable[[list[Any], int, int, Callable[[Any], float]], list[Any]],
+    ) -> LagBatchPlan:
+        """Side-effect-free beta-fair batch selection with overdue guard."""
+        expired = self._find_expired(now)
+        sim_active = set(self.active) - set(expired)
+        sim_present = set(self.present)
+        sim_S = {c: v for c, v in self.S.items() if c in sim_active}
+
+        joiners = sorted(
+            (
+                (float(req.arrival_time), int(req.client_id))
+                for req in eligible
+                if int(req.client_id) not in sim_present and float(req.arrival_time) <= float(now)
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        admitted: list[tuple[int, float]] = []
+        for _t_arr, c in joiners:
+            if c in sim_present:
+                continue
+            lifted_s = self.mean_S(sim_active, sim_S)
+            sim_S[c] = lifted_s
+            sim_present.add(c)
+            sim_active.add(c)
+            admitted.append((c, lifted_s))
+
+        inv_r, pruned_recent = compute_client_inv_rates(
+            self.recent, sim_active, now, self.beta, self.eps
+        )
+        if not eligible:
+            return LagBatchPlan(
+                now=float(now),
+                expired_ids=tuple(expired),
+                admitted_ids=tuple(admitted),
+                pruned_recent=pruned_recent,
+                mhat=0.0,
+                selected=(),
+                overdue_placed=0,
+                had_overdue=False,
+                warnings=(),
+                state_version=self._state_version,
+            )
+
+        k0 = capacity_floor_k0(budget, bmax, self.gmax)
+        batch_limit = int(C_W) * math.ceil(max(1, len(sim_active)) / k0)
+        costs = [int(req.verifier_token_cost) for req in eligible]
+        overdue = [i for i, req in enumerate(eligible) if self.skipped.get(id(req), 0) >= batch_limit]
+        had_od = bool(overdue)
+
+        overdue.sort(
+            key=lambda i: (-(float(now) - float(eligible[i].arrival_time)), int(eligible[i].client_id))
+        )
+        rem_g = int(budget)
+        rem_b = int(bmax)
+        selected_idx: list[int] = []
+        selected_set: set[int] = set()
+        for i in overdue:
+            if costs[i] <= rem_g and rem_b >= 1:
+                selected_idx.append(i)
+                selected_set.add(i)
+                rem_g -= costs[i]
+                rem_b -= 1
+            else:
+                break
+        od_placed = len(selected_idx)
+
+        rest = [i for i in range(len(eligible)) if i not in selected_set]
+        if rest and rem_b >= 1 and rem_g >= 1:
+            default_inv = 1.0 / (self.eps ** self.beta)
+            rest_aged: dict[int, float] = {}
+            for i in rest:
+                req = eligible[i]
+                cid = int(req.client_id)
+                w_r = max(0.0, float(now) - float(req.arrival_time)) / 1000.0
+                ir = inv_r.get(cid, default_inv)
+                rest_aged[i] = ir * (1.0 + self.alpha_age * w_r)
+            a_min = min(rest_aged.values())
+            rest_sorted = sorted(rest, key=lambda i: int(eligible[i].client_id))
+            rest_reqs = [eligible[i] for i in rest_sorted]
+            val_by_req_id = {
+                id(eligible[i]): (V_S_CONST + self.scale_beta * (rest_aged[i] - a_min))
+                * float(eligible[i].expected_useful_tokens)
+                for i in rest_sorted
+            }
+            chosen_rest = knapsack_fn(rest_reqs, rem_b, rem_g, lambda req: val_by_req_id[id(req)])
+            chosen_rest_ids = {id(req) for req in chosen_rest}
+            for i in rest_sorted:
+                if id(eligible[i]) in chosen_rest_ids:
+                    selected_idx.append(i)
+
+        selected_idx.sort()
+        return LagBatchPlan(
+            now=float(now),
+            expired_ids=tuple(expired),
+            admitted_ids=tuple(admitted),
+            pruned_recent=pruned_recent,
+            mhat=0.0,
+            selected=tuple(eligible[i] for i in selected_idx),
+            overdue_placed=od_placed,
+            had_overdue=had_od,
+            warnings=(),
+            state_version=self._state_version,
+        )

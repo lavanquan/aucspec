@@ -371,6 +371,12 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["all_drafts_first"] = batching["wait_for_all_drafts"]
     if "lag_rule" in ctl:
         out["lag_rule_enabled"] = bool(ctl["lag_rule"])
+    if "beta_fair_ra" in ctl:
+        out["beta_fair_ra_enabled"] = bool(ctl["beta_fair_ra"])
+    if "lag_rule_hold_back_mode" in ctl:
+        out["hold_back_mode"] = ctl["lag_rule_hold_back_mode"]
+    if "lag_rule_aging_only" in ctl:
+        out["aging_only"] = bool(ctl["lag_rule_aging_only"])
     if "membership_event" in sim:
         out["membership_event"] = sim["membership_event"]
     try:
@@ -471,10 +477,17 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems.append(f"the run was not written for stage {stage}")
             df = read_raw_rounds(csv_path)
             is_lag_stage = stage in kc.LAG_STAGES
-            is_lag_run = bool(cfg is not None and cfg.get("controller", {}).get("lag_rule") is True)
+            is_ra_stage = stage in kc.RA_STAGES
+            is_lag_run = bool(
+                cfg is not None
+                and (
+                    cfg.get("controller", {}).get("lag_rule") is True
+                    or cfg.get("controller", {}).get("beta_fair_ra") is True
+                )
+            )
             reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
-                                             paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage),
-                                             wait_stage=(stage in WAIT_STAGES or is_lag_stage),
+                                             paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage or is_ra_stage),
+                                             wait_stage=(stage in WAIT_STAGES or is_lag_stage or is_ra_stage),
                                              lag_run=is_lag_run)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
@@ -492,6 +505,12 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     fields.setdefault("membership_event", "none")
                     fields["stage3_enabled"] = True
                     fields["stage3_mode"] = "coscheduled"
+                if is_ra_stage:
+                    fields.setdefault("lag_rule_enabled", False)
+                    fields.setdefault("beta_fair_ra_enabled", False)
+                    fields.setdefault("hold_back_mode", "deployed")
+                    fields.setdefault("aging_only", False)
+                    fields.setdefault("membership_event", "none")
             artifacts = csv_path.parent / f"{csv_path.stem}_artifacts"
             for name in UNREAD_FILES:
                 if (artifacts / name).is_file():

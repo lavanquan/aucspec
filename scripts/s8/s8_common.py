@@ -43,6 +43,7 @@ LAYOUT_LARGE = {"questions_per_client": 58, "population_n_max": 128}   # 64 < N 
 MAX_NEW_TOKENS = 96
 WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 120.0}
 SMOKE_WINDOW = {"warmup_seconds": 15.0, "measurement_seconds": 60.0}
+DYN_WINDOW = {"warmup_seconds": 30.0, "measurement_seconds": 480.0}
 DEPTHS_DEFAULT = list(range(5))
 DEPTHS_WIDE = list(range(13))
 TAILS = (3, 5, 7, 8, 9, 16)
@@ -126,10 +127,17 @@ VARIANTS = {
     "sync": lambda depth: {"verification_batching.wait_for_all_drafts": True},
     "leave0": lambda depth: {"simulation.membership_event": "leave_0"},
     "join0": lambda depth: {"simulation.membership_event": "join_0"},
+    # s10-ra-eval variants (no "wait" in any new non-wait tag word)
+    "holdalways": lambda depth: {"controller.lag_rule_hold_back_mode": "always"},
+    "holdnever": lambda depth: {"controller.lag_rule_hold_back_mode": "never"},
+    "agingonly": lambda depth: {"controller.lag_rule_aging_only": True},
+    "dyn510": lambda depth: {"simulation.membership_event": "fanout_dyn_510s"},
+    "dynsmoke": lambda depth: {"simulation.membership_event": "fanout_dyn_smoke"},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
+RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -145,6 +153,15 @@ LAG_LIFT_TUNED_X = {
     ("fanout", 64): 6.885,
     ("native", 128): 6.0,
 }
+
+# Stage 3 paired GPU evaluation stages (s10-ra-eval).
+RA_SMOKE_STAGES = ("ra_fanout_smoke", "ra_native_smoke")
+RA_EVAL_STAGES = ("ra_core_fanout", "ra_core_native", "ra_wisp_diag", "ra_fanout_dyn")
+RA_STAGES = RA_SMOKE_STAGES + RA_EVAL_STAGES
+RA_SMOKE_SEEDS = (3200,)
+RA_EVAL_SEEDS = (3201, 3202, 3203, 3204, 3205)
+RA_DIAG_SEEDS = (3201, 3202, 3203)
+RA_LIFT_DYN_X = {("fanout", 64): 9.7}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -187,13 +204,41 @@ STAGE_TAGS = {
         | {f"native_wisp_stop_n64_tail8_sync_s{s}" for s in LAG_EVAL_SEEDS}
         | {f"native_wisp_stop_n128_tail8_sync_x10_s{s}" for s in LAG_EVAL_SEEDS}
     ),
+    # Stage 3 paired GPU evaluation (s10-ra-eval)
+    "ra_fanout_smoke": {
+        "fanout_beta1_n40_sync_s3200",
+        "fanout_lag_n64_sync_dynsmoke_s3200",
+    },
+    "ra_native_smoke": {
+        "native_lag_n64_tail8_sync_holdalways_s3200",
+    },
+    "ra_core_fanout": (
+        {f"fanout_{arm}_n{n}_sync_s{s}" for n in (40, 64) for arm in ("lag", "lift", "goodspeed", "beta1") for s in RA_EVAL_SEEDS}
+        | {f"fanout_lift_n{n}_sync_x{LAG_LIFT_TUNED_X[('fanout', n)]:g}_s{s}" for n in (40, 64) for s in RA_EVAL_SEEDS}
+        | {f"fanout_wisp_stop_n{n}_sync_x{WISP_SECOND_X[('fanout', n)]['wisp_stop']:g}_s{s}" for n in (40, 64) for s in RA_EVAL_SEEDS}
+        | {f"fanout_lag_n64_sync_{w}_s{s}" for w in ("holdalways", "holdnever") for s in RA_DIAG_SEEDS}
+    ),
+    "ra_core_native": (
+        {f"native_{arm}_n{n}_tail8_sync_s{s}" for n in (64, 128) for arm in ("lag", "lift", "goodspeed", "beta1") for s in RA_EVAL_SEEDS}
+        | {f"native_lift_n128_tail8_sync_x6_s{s}" for s in RA_EVAL_SEEDS}
+        | {f"native_wisp_stop_n64_tail8_sync_s{s}" for s in RA_EVAL_SEEDS}
+        | {f"native_wisp_stop_n128_tail8_sync_x10_s{s}" for s in RA_EVAL_SEEDS}
+        | {f"native_lag_n64_tail8_sync_{w}_s{s}" for w in ("holdalways", "holdnever", "agingonly") for s in RA_DIAG_SEEDS}
+    ),
+    "ra_wisp_diag": (
+        {f"fanout_wisp_stop_n64_{w}{x}_s{s}" for w in WAIT_WORDS for x in ("", "_x6.12") for s in RA_DIAG_SEEDS}
+    ),
+    "ra_fanout_dyn": (
+        {f"fanout_{arm}_n64_sync_dyn510_s{s}" for arm in ("lag", "beta1") for s in RA_DIAG_SEEDS}
+        | {f"fanout_lift_n64_sync_dyn510_x9.7_s{s}" for s in RA_DIAG_SEEDS}
+    ),
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
 
 _WORDS = "|".join(map(re.escape, VARIANTS))
 TAG_RE = re.compile(
-    r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<lag>lag)|(?P<wisp>wisp_stop|wisp_nostop))"
+    r"^(?P<mode>native|fanout)_(?:(?P<fixed>static|fcfs)_depth(?P<depth>\d+)|(?P<lift>lift)|(?P<lag>lag)|(?P<beta1>beta1)|(?P<goodspeed>goodspeed)|(?P<wisp>wisp_stop|wisp_nostop))"
     r"_n(?P<n>\d+)(?:_tail(?P<tail>\d+))?(?P<words>(?:_(?:" + _WORDS + r"))*)"
     r"(?:_x(?P<x>\d+(?:\.\d+)?))?_s(?P<seed>\d+)(?P<repeat>_repeat)?$"
 )
@@ -247,10 +292,10 @@ def second_x(mode: str, n: int, arm: str, stage: str | None = None) -> float | N
 
 
 def paper_reference_key(mode: str, arm: str) -> str:
-    """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line; lag shares lift."""
+    """Key of an arm in PAPER_REFERENCE_FILE. The two wisp arms share one line; lag/beta1 share lift."""
     if arm in ("wisp_stop", "wisp_nostop"):
         return f"{mode}_wisp"
-    if arm == "lag":
+    if arm in ("lag", "beta1"):
         return f"{mode}_lift"
     return f"{mode}_{arm}"
 

@@ -773,3 +773,114 @@ def test_g83_diagnostics_on_and_off():
     assert m_on.lag_rule_tbar == 10.0 and m_on.lag_rule_pbar == 2.0 and m_on.lag_rule_kbar == 1.0
     assert m_off.lag_rule_tbar is None and m_off.lag_rule_pbar is None and m_off.lag_rule_kbar is None
 
+
+# ---------------------------------------------------------------------------
+# 11. hold_back_mode and aging_only options (default-off)
+# ---------------------------------------------------------------------------
+
+def test_hold_back_mode_setting_validation():
+    from edge_specsim.lag_rule import lag_rule_hold_back_mode_setting
+
+    assert lag_rule_hold_back_mode_setting({}, False) == "deployed"
+    assert lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": "deployed"}, True) == "deployed"
+    assert lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": "always"}, True) == "always"
+    assert lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": "never"}, True) == "never"
+
+    with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
+        lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": "always"}, False)
+    with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
+        lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": "deployed"}, False)
+    for bad in ("off", True, 1, None):
+        with pytest.raises(ValueError, match="lag_rule_hold_back_mode"):
+            lag_rule_hold_back_mode_setting({"lag_rule_hold_back_mode": bad}, True)
+
+
+def test_hold_back_mode_behavior_deployed_always_never():
+    def _make(mode: str) -> LagRuleState:
+        st = LagRuleState(
+            [0, 1], theta=2.0, gmax=4, budget=100, bmax=32,
+            client_draft_profiles={0: (50.0, 1.0), 1: (50.0, 1.0)},
+            hold_back_mode=mode,
+        )
+        st.S = {0: 100.0, 1: 0.0}  # client 0 ahead -> z < 0 -> g1 = 0 < g0
+        st.on_batch_end(0, k=10, positions=40, start_ms=0.0, end_ms=100.0)
+        st.on_receipt(0, n_tok=0, rec_t=10.0, arrival_ms=5.0, uplink_ms=5.0)
+        return st
+
+    profile = [0.99, 0.99, 0.99, 0.99]
+    st_def = LagRuleState([0, 1], theta=2.0, gmax=4, budget=100, bmax=32, client_draft_profiles={0: (50.0, 1.0), 1: (50.0, 1.0)})
+    st_def.S = {0: 100.0, 1: 0.0}
+    st_def.on_batch_end(0, k=10, positions=40, start_ms=0.0, end_ms=100.0)
+    st_def.on_receipt(0, n_tok=0, rec_t=10.0, arrival_ms=5.0, uplink_ms=5.0)
+
+    st_dep = _make("deployed")
+    st_alw = _make("always")
+    st_nev = _make("never")
+
+    g_def, t_def = st_def.choose_depth(0, 50.0, profile, 0.5, 0.0)
+    g_dep, t_dep = st_dep.choose_depth(0, 50.0, profile, 0.5, 0.0)
+    assert (g_def, t_def) == (g_dep, t_dep)
+    assert g_dep == 1  # hold_switch_choose selects 1 between g1=0 and g0=4
+
+    g_alw, t_alw = st_alw.choose_depth(0, 50.0, profile, 0.5, 0.0)
+    assert g_alw == t_alw["lag_g1"] == 0
+    assert t_alw["lag_hold_evaluated"] is True
+    assert t_alw["lag_hold_applied"] is True
+    assert st_alw.hold_yes == 1 and st_alw.hold_no == 0
+
+    g_nev, t_nev = st_nev.choose_depth(0, 50.0, profile, 0.5, 0.0)
+    assert g_nev == t_nev["lag_g0"] and g_nev > t_nev["lag_g1"]
+    assert t_nev["lag_hold_evaluated"] is True
+    assert t_nev["lag_hold_applied"] is False
+    assert st_nev.hold_yes == 0 and st_nev.hold_no == 1
+    assert st_alw.startup_info()["hold_back_mode"] == "always"
+    assert st_nev.startup_info()["hold_back_mode"] == "never"
+
+
+def test_aging_only_setting_and_batch_behavior():
+    from edge_specsim.lag_rule import lag_rule_aging_only_setting
+
+    assert lag_rule_aging_only_setting({}, False) is False
+    assert lag_rule_aging_only_setting({"lag_rule_aging_only": False}, False) is False
+    assert lag_rule_aging_only_setting({"lag_rule_aging_only": True}, True) is True
+    with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
+        lag_rule_aging_only_setting({"lag_rule_aging_only": True}, False)
+    with pytest.raises(ValueError, match="true or false"):
+        lag_rule_aging_only_setting({"lag_rule_aging_only": "true"}, True)
+
+    # Construct a batch where mhat is very small (0.1 tok/s) but target_rate_x is large (9.0 tok/s):
+    # Client 0 has higher S (S0=5.0) and arrived 1s earlier (w0=1.0s);
+    # Client 1 has lower S (S1=0.0) and just arrived (w1=0.0s).
+    # With mhat=0.1: aged0 = -5 + 0.1 = -4.9 < aged1 = 0 -> client 1 wins.
+    # With aging_only target_rate_x=9.0: aged0 = -5 + 9.0 = +4.0 > aged1 = 0 -> client 0 wins!
+    from types import SimpleNamespace
+
+    q = VerificationQueue()
+    q.capacity_scheduler_theta_f = False
+    r0 = SimpleNamespace(client_id=0, arrival_time=10000.0, verifier_token_cost=5, expected_useful_tokens=3.0)
+    r1 = SimpleNamespace(client_id=1, arrival_time=11000.0, verifier_token_cost=5, expected_useful_tokens=3.0)
+
+    st_std = LagRuleState([0, 1], theta=2.0, gmax=4, budget=5, bmax=32, client_draft_profiles={0: (5, 20), 1: (5, 20)})
+    st_std.S = {0: 5.0, 1: 0.0}
+    st_std.recent = [(10500.0, 0, 2.0)]  # mhat = 2 / (10 * 2) = 0.1
+
+    st_ao = LagRuleState(
+        [0, 1], theta=2.0, gmax=4, budget=5, bmax=32, client_draft_profiles={0: (5, 20), 1: (5, 20)},
+        aging_only=True, target_rate_x=9.0,
+    )
+    st_ao.S = {0: 5.0, 1: 0.0}
+    st_ao.recent = [(10500.0, 0, 2.0)]
+
+    plan_std = st_std.plan_batch([r0, r1], now=11000.0, budget=5, bmax=32, knapsack_fn=q._select_knapsack)
+    plan_ao = st_ao.plan_batch([r0, r1], now=11000.0, budget=5, bmax=32, knapsack_fn=q._select_knapsack)
+    assert [r.client_id for r in plan_std.selected] == [1]
+    assert [r.client_id for r in plan_ao.selected] == [0]
+    # mhat reported in plan is still the true sliding-window mhat; depth selection is identical
+    assert math.isclose(plan_std.mhat, plan_ao.mhat, rel_tol=1e-12)
+    assert st_std.choose_depth(0, 11000.0, [0.9, 0.9, 0.9, 0.9], 0.5, 0.0) == st_ao.choose_depth(
+        0, 11000.0, [0.9, 0.9, 0.9, 0.9], 0.5, 0.0
+    )
+    assert st_ao.startup_info()["aging_only"] is True
+    assert st_ao.startup_info()["target_rate_x"] == 9.0
+
+

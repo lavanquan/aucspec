@@ -42,3 +42,16 @@ lag_fanout_eval        4  fanout  08:00:00  go      lag_fanout_eval_4A.txt   lag
 lag_fanout_eval        5  fanout  08:00:00  go      lag_fanout_eval_5A.txt   lag_fanout_eval_5B.txt
 lag_native_eval        1  native  08:00:00  go      lag_native_eval_1A.txt   lag_native_eval_1B.txt
 lag_native_eval        2  native  16:00:00  go      lag_native_eval_2A.txt   lag_native_eval_2B.txt
+# Stage 3 paired GPU evaluation (s10-ra-eval): smoke + core (Block 1 + 2A/2B) + 2C WISP diag + Block 3 dynamic.
+ra_fanout_smoke        1  fanout  01:30:00  open    ra_fanout_smoke_1A.txt   ra_fanout_smoke_1B.txt
+ra_native_smoke        1  native  01:30:00  open    ra_native_smoke_1A.txt   -
+ra_core_fanout         1  fanout  08:00:00  go      ra_core_fanout_1A.txt    ra_core_fanout_1B.txt
+ra_core_fanout         2  fanout  08:00:00  go      ra_core_fanout_2A.txt    ra_core_fanout_2B.txt
+ra_core_fanout         3  fanout  10:00:00  go      ra_core_fanout_3A.txt    ra_core_fanout_3B.txt
+ra_core_fanout         4  fanout  08:00:00  go      ra_core_fanout_4A.txt    ra_core_fanout_4B.txt
+ra_core_native         1  native  10:00:00  go      ra_core_native_1A.txt    ra_core_native_1B.txt
+ra_core_native         2  native  08:00:00  go      ra_core_native_2A.txt    ra_core_native_2B.txt
+ra_core_native         3  native  16:00:00  go      ra_core_native_3A.txt    ra_core_native_3B.txt
+ra_core_native         4  native  16:00:00  go      ra_core_native_4A.txt    ra_core_native_4B.txt
+ra_wisp_diag           1  fanout  08:00:00  go      ra_wisp_diag_1A.txt      ra_wisp_diag_1B.txt
+ra_fanout_dyn          1  fanout  10:00:00  go      ra_fanout_dyn_1A.txt     ra_fanout_dyn_1B.txt

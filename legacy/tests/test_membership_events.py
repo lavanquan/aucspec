@@ -311,3 +311,192 @@ def test_membership_event_none_matches_absent_bit_identically():
     _, log_a = _run_sim_with_event(ev_absent, num_clients=3, end_ms=10000.0, batch_ms=2000.0)
     _, log_b = _run_sim_with_event(ev_none, num_clients=3, end_ms=10000.0, batch_ms=2000.0)
     assert log_a == log_b
+
+
+def test_fanout_dyn_membership_event_settings():
+    ev510, j510, l510 = membership_event_setting(
+        {"membership_event": "fanout_dyn_510s"}, {"causal_batching": True}
+    )
+    assert ev510 == "fanout_dyn_510s"
+    assert len(j510) == 48
+    assert all(j510[c] == 150000.0 for c in range(16, 48))
+    assert all(j510[c] == 270000.0 for c in range(48, 64))
+    assert len(l510) == 40
+    assert all(l510[c] == 390000.0 for c in range(24, 64))
+
+    evsmk, jsmk, lsmk = membership_event_setting(
+        {"membership_event": "fanout_dyn_smoke"}, {"causal_batching": True}
+    )
+    assert evsmk == "fanout_dyn_smoke"
+    assert all(jsmk[c] == 30000.0 for c in range(16, 48))
+    assert all(jsmk[c] == 45000.0 for c in range(48, 64))
+    assert all(lsmk[c] == 60000.0 for c in range(24, 64))
+
+    for ev in ("fanout_dyn_510s", "fanout_dyn_smoke"):
+        with pytest.raises(ValueError, match="causal_batching: true"):
+            membership_event_setting({"membership_event": ev}, {"causal_batching": False})
+
+
+def _run_fanout_dyn_smoke_arm(arm: str, end_ms: float = 75000.0, batch_ms: float = 1000.0):
+    from edge_specsim.lag_rule import BetaFairRAState
+
+    sim = EdgeSpecSimulator.__new__(EdgeSpecSimulator)
+    sim.clients = [_make_client(i) for i in range(64)]
+    sim._clients_by_id = {c.client_id: c for c in sim.clients}
+    sim.workers = [_FakeWorker()]
+    sim.target = _FakeTarget(batch_ms=batch_ms)
+    sim._awaiting_verify = set()
+    sim._done_clients = set()
+    sim.stop_at_measurement_end = True
+    sim.measurement_end_ms = end_ms
+    sim.virtual_system_time_ms = 0.0
+    sim.virtual_target_available_at_ms = 0.0
+    sim.total_rounds = 0
+
+    ev, join_at, leave_at = membership_event_setting(
+        {"membership_event": "fanout_dyn_smoke"}, {"causal_batching": True}
+    )
+    sim._membership_event = ev
+    sim._join_at_ms = dict(join_at)
+    sim._leave_at_ms = dict(leave_at)
+    sim._pending_joiners = set(join_at)
+    sim._join_events = {}
+    for cid, t_j in join_at.items():
+        sim._clients_by_id[cid].virtual_time_ms = t_j
+    sim._active_client_ids = {c.client_id for c in sim.clients if c.client_id not in sim._pending_joiners}
+
+    sim.controller = OnlineController([0, 1, 2, 3, 4], V=1100.0, min_tps=9.7, server_price_scale=0.02, policy="capacity_dpp")
+    sim.controller.capacity_dpp_clients = list(sim.clients)
+    sim.controller.capacity_dpp_active_client_ids = sim._active_client_ids
+    sim.controller.capacity_dpp_z_relative = True
+    sim.controller.capacity_dpp_z_weight = 500.0
+    sim.controller.capacity_dpp_z_load_damping = 0.8
+    sim.controller.capacity_dpp_load_ema = FILL_EMA_W
+
+    draft_profiles = {c.client_id: (5.0, 10.0) for c in sim.clients}
+    if arm == "ra":
+        sim._lag_rule = LagRuleState(
+            client_ids=[c.client_id for c in sim.clients],
+            theta=2.15, gmax=4, budget=100, bmax=32,
+            client_draft_profiles=draft_profiles,
+            join_at=join_at, leave_at=leave_at,
+        )
+    elif arm == "beta1_ra":
+        sim._lag_rule = BetaFairRAState(
+            client_ids=[c.client_id for c in sim.clients],
+            theta=2.15, gmax=4, budget=100, bmax=32,
+            client_draft_profiles=draft_profiles,
+            join_at=join_at, leave_at=leave_at,
+        )
+    else:
+        assert arm == "lift"
+        sim._lag_rule = None
+
+    sim.controller.lag_rule = sim._lag_rule
+
+    sim.verifier = VerificationBatcher(
+        sim.target, max_batch_size=32, batch_wait_ms=0.0, verify_token_budget=100,
+        scheduler_name="capacity_knapsack", service_time_model="batch_wall",
+    )
+    sim.verifier.dispatch_mode = "continuous"
+    sim.verifier.causal_release_bound = True
+    sim.verifier.wait_for_all_drafts = True
+    sim.verifier.arrival_lower_bound = sim._next_arrival_lower_bound
+    sim.verifier.clients_at_work = sim._clients_at_work
+    sim.verifier.all_clients_waiting = sim._all_clients_waiting
+    sim.verifier.server_queue.lag_rule = sim._lag_rule
+
+    log: list[dict] = []
+
+    async def fake_run_round(client: ClientProfile, round_id: int) -> bool:
+        sim.total_rounds += 1
+        start_ms = client.virtual_time_ms
+        g = sim.controller.choose_gamma(client, sim.total_rounds)
+        draft_ms = (5.0 + 10.0 * g) if g > 0 else 0.0
+        arrival_ms = start_ms + draft_ms + client.rtt_ms / 2.0
+        await asyncio.sleep(0)
+        sim._awaiting_verify.add(client.client_id)
+        meta, ver = await sim.verifier.submit(
+            client.client_id, [0],
+            DraftResult(client.client_id, [1] * g, [0.0] * g, "", 0.0, 0),
+            client.remaining_tokens, server_arrival_ms=arrival_ms,
+        )
+        sim._awaiting_verify.discard(client.client_id)
+        client.generated_for_sample += ver.useful_token_count
+        vt = sim._advance_virtual_timeline(
+            client, draft_ms, 0.0, 0.0, arrival_ms,
+            meta.batch_ready_ms, meta.batch_start_ms, meta.verify_finish_ms,
+        )
+        sim.controller.observe_batch_fill(meta.batch_id, meta.batch_token_cost, meta.batch_token_budget)
+        if sim._lag_rule is not None:
+            sim._lag_rule.on_receipt(
+                client.client_id, ver.useful_token_count, vt["client_receive_ms"], arrival_ms, client.rtt_ms / 2.0
+            )
+        else:
+            sim.controller.observe_completion(client, vt["client_receive_ms"], ver.useful_token_count)
+        log.append({
+            "cid": client.client_id,
+            "start_ms": start_ms,
+            "rec_ms": vt["client_receive_ms"],
+            "drafting": meta.clients_drafting,
+        })
+        return False
+
+    sim._run_round = fake_run_round  # type: ignore[method-assign]
+    sim._write_results = lambda: None  # type: ignore[method-assign]
+    asyncio.run(asyncio.wait_for(sim.run(), timeout=30.0))
+    return sim, log
+
+
+@pytest.mark.parametrize("arm", ["ra", "lift", "beta1_ra"])
+def test_fanout_dyn_smoke_all_three_arms(arm):
+    sim, log = _run_fanout_dyn_smoke_arm(arm)
+    assert log
+    assert all(r["drafting"] == 0 for r in log)
+
+    first_start = {}
+    last_rec = {}
+    for r in log:
+        cid = r["cid"]
+        if cid not in first_start:
+            first_start[cid] = r["start_ms"]
+        last_rec[cid] = r["rec_ms"]
+
+    # Every one of the 64 clients participated in its phase
+    assert set(first_start) == set(range(64))
+    assert all(first_start[c] == 0.0 for c in range(16))
+    assert all(first_start[c] == 30000.0 for c in range(16, 48))
+    assert all(first_start[c] == 45000.0 for c in range(48, 64))
+
+    # Leavers 24..63 stopped after their first receipt >= 60000 ms; 0..23 continued until end_ms
+    for c in range(24, 64):
+        c_recs = [r["rec_ms"] for r in log if r["cid"] == c]
+        assert c_recs[-1] >= 60000.0
+        assert all(t < 60000.0 for t in c_recs[:-1])
+    for c in range(24):
+        assert last_rec[c] >= 70000.0
+
+    if sim._lag_rule is not None:
+        assert sim._lag_rule.active == set(range(24))
+
+
+def test_lift_active_client_mask_for_relative_z():
+    clients = [_make_client(i) for i in range(4)]
+    clients[0].z_queue = 10.0
+    clients[1].z_queue = 20.0
+    clients[2].z_queue = 100.0  # inactive leaver/joiner
+    clients[3].z_queue = 100.0
+
+    ctrl = OnlineController([0, 1, 2, 3, 4], V=1100.0, min_tps=5.0, server_price_scale=0.02, policy="capacity_dpp")
+    ctrl.capacity_dpp_z_relative = True
+    ctrl.capacity_dpp_z_weight = 1.0
+    ctrl.capacity_dpp_clients = clients
+
+    # Default None = all 4 clients (mean = 57.5)
+    assert math.isclose(ctrl.capacity_dpp_gamma_z(clients[0]), 10.0 - 57.5, abs_tol=1e-12)
+
+    # With active mask {0, 1}, mean = 15.0 (inactive clients 2, 3 do not bias mean)
+    ctrl.capacity_dpp_active_client_ids = {0, 1}
+    assert math.isclose(ctrl.capacity_dpp_gamma_z(clients[0]), 10.0 - 15.0, abs_tol=1e-12)
+    assert math.isclose(ctrl.capacity_dpp_gamma_z(clients[1]), 20.0 - 15.0, abs_tol=1e-12)
+

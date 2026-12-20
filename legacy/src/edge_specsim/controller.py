@@ -190,6 +190,7 @@ class OnlineController:
         # The batch weight keeps the absolute Z. False = original.
         self.capacity_dpp_z_relative = False
         self.capacity_dpp_clients = None  # set by the simulator
+        self.capacity_dpp_active_client_ids: set[int] | None = None  # optional active mask for dynamic schedules
         # benefit_floor kappa: gamma benefit weight max(kappa*V, V + z_i)
         # instead of max(0, V + z_i). With z_relative and x above capacity,
         # V + z_i < 0 for every fast client, which then gets gamma=0 and
@@ -576,7 +577,13 @@ class OnlineController:
         z_i = self.capacity_dpp_weighted_z(client)
         if not self.capacity_dpp_z_relative or not self.capacity_dpp_clients:
             return z_i
-        clients = self.capacity_dpp_clients
+        active_ids = self.capacity_dpp_active_client_ids
+        if active_ids is not None:
+            clients = [c for c in self.capacity_dpp_clients if c.client_id in active_ids]
+            if not clients:
+                clients = self.capacity_dpp_clients
+        else:
+            clients = self.capacity_dpp_clients
         mean_z = sum(self.capacity_dpp_weighted_z(c) for c in clients) / len(clients)
         rel = z_i - mean_z
         if self.capacity_dpp_z_load_damping > 0.0:
