@@ -458,7 +458,8 @@ class Preflight:
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return
-        layout = kc.paper_layout_for_n(n)
+        layout = kc.layout_for_n(n) if is_dyn else kc.paper_layout_for_n(n)
+        split = kc.SPLIT if is_dyn else kc.PAPER_SPLIT
         ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm), [])
         if len(ref_lines) != 1:
             p.add(where, f"no row of the paper for arm {arm} with mode {mode}")
@@ -473,13 +474,15 @@ class Preflight:
             allowed |= {"controller.beta_fair_ra"}
         if is_smoke or is_dyn:
             allowed |= {"experiment.warmup_seconds", "capacity_search.warmup_seconds", "experiment.measurement_seconds"}
+        if is_dyn:
+            allowed |= {"dataset.split"}
         for name in diff_keys(cfg, ref):
             if name not in allowed:
                 p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
                              f"row of the paper: {flatten(ref).get(name, '<absent>')!r}")
         window = kc.SMOKE_WINDOW if is_smoke else kc.DYN_WINDOW if is_dyn else kc.WINDOW
         expected = {
-            "dataset.name": "gsm8k", "dataset.split": kc.PAPER_SPLIT, "dataset.max_new_tokens": kc.MAX_NEW_TOKENS,
+            "dataset.name": "gsm8k", "dataset.split": split, "dataset.max_new_tokens": kc.MAX_NEW_TOKENS,
             "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
             "simulation.require_full_catalog": True, "simulation.nested_population": True,
             "experiment.warmup_seconds": window["warmup_seconds"],
@@ -539,9 +542,9 @@ class Preflight:
         if (have.get("models.target_verify_mode") == "v1_native") != native:
             p.add(where, f"{mode} run with verify mode {have.get('models.target_verify_mode')}")
         catalog = layout["questions_per_client"] * layout["population_n_max"]
-        rows = self.rows(kc.PAPER_SPLIT, cfg["dataset"])
+        rows = self.rows(split, cfg["dataset"])
         if catalog > rows:
-            p.add(where, f"catalog of {catalog} prompts, split {kc.PAPER_SPLIT} has {rows}")
+            p.add(where, f"catalog of {catalog} prompts, split {split} has {rows}")
 
     def check_layout(self, where: str, stage: str, mode: str, m, cfg: dict) -> None:
         p = self.problems

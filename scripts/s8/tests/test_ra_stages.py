@@ -64,6 +64,18 @@ def test_ra_lists_match_generator_counts_and_naming():
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
 
+    # ra_fanout_dyn uses gsm8k/train + LAYOUT_SMALL (116 qpc x 64 = 7424) for 510s headroom;
+    # all other ra_* stages stay on gsm8k/test + paper_layout_for_n.
+    for fname in ("ra_fanout_dyn_1A.txt", "ra_fanout_dyn_1B.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=116" in line, line
+            assert "--set simulation.population_n_max=64" in line, line
+    for fname in ("ra_fanout_smoke_1B.txt", "ra_core_fanout_3A.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" not in line, line
+            assert "--set simulation.questions_per_client=20" in line, line
+
 
 def test_ra_seed_scoping_enforced(tmp_path):
     # Reject seed 3101 in ra_core_fanout
