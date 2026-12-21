@@ -377,6 +377,14 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["hold_back_mode"] = ctl["lag_rule_hold_back_mode"]
     if "lag_rule_aging_only" in ctl:
         out["aging_only"] = bool(ctl["lag_rule_aging_only"])
+    if "lag_rule_surplus_cap" in ctl:
+        out["surplus_cap"] = ctl["lag_rule_surplus_cap"]
+    if "beta_fair_scale" in ctl:
+        out["beta_fair_scale"] = ctl["beta_fair_scale"]
+    if "beta_fair_rate_window_ms" in ctl:
+        out["beta_fair_window_ms"] = ctl["beta_fair_rate_window_ms"]
+    if "beta_fair_alpha_age" in ctl:
+        out["beta_fair_alpha_age"] = ctl["beta_fair_alpha_age"]
     if "membership_event" in sim:
         out["membership_event"] = sim["membership_event"]
     try:
@@ -478,6 +486,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
             df = read_raw_rounds(csv_path)
             is_lag_stage = stage in kc.LAG_STAGES
             is_ra_stage = stage in kc.RA_STAGES
+            is_s11_stage = stage in kc.S11_STAGES
             is_lag_run = bool(
                 cfg is not None
                 and (
@@ -486,8 +495,8 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 )
             )
             reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
-                                             paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage or is_ra_stage),
-                                             wait_stage=(stage in WAIT_STAGES or is_lag_stage or is_ra_stage),
+                                             paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage or is_ra_stage or is_s11_stage),
+                                             wait_stage=(stage in WAIT_STAGES or is_lag_stage or is_ra_stage or is_s11_stage),
                                              lag_run=is_lag_run)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
@@ -505,12 +514,14 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     fields.setdefault("membership_event", "none")
                     fields["stage3_enabled"] = True
                     fields["stage3_mode"] = "coscheduled"
-                if is_ra_stage:
+                if is_ra_stage or is_s11_stage:
                     fields.setdefault("lag_rule_enabled", False)
                     fields.setdefault("beta_fair_ra_enabled", False)
                     fields.setdefault("hold_back_mode", "deployed")
                     fields.setdefault("aging_only", False)
                     fields.setdefault("membership_event", "none")
+                if is_s11_stage:
+                    fields.setdefault("surplus_cap", "none")
             artifacts = csv_path.parent / f"{csv_path.stem}_artifacts"
             for name in UNREAD_FILES:
                 if (artifacts / name).is_file():
@@ -550,6 +561,12 @@ def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | N
                   stages_file: Path = kc.STAGES_FILE, lists_dir: Path = kc.LISTS_DIR,
                   catalog_fn=None) -> int:
     mode, tags = stage_runs(stage, stages_file, lists_dir)
+    mode_by_tag: dict[str, str] = {}
+    for job in (j for j in kc.read_stages(stages_file) if j.stage == stage):
+        for name in (job.list_a, job.list_b):
+            if name:
+                for line in kc.read_list(lists_dir / name):
+                    mode_by_tag[kc.tag_of(kc.split_words(line))] = job.mode
     pop = pd.read_csv(population) if population else None
     if pop is not None and not {"client_id", "rtt", "dfix", "tau_d"} <= set(pop.columns):
         raise SystemExit(f"{population}: needs columns client_id, rtt, dfix, tau_d")
@@ -582,7 +599,9 @@ def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | N
                     status = max(status, 3)
                     continue
                 try:
-                    fields, problems = package_run(stage, mode, tag, outdir, root, cached_catalog, pop)
+                    fields, problems = package_run(
+                        stage, mode_by_tag.get(tag, mode), tag, outdir, root, cached_catalog, pop
+                    )
                 except RoundsDiffer as exc:
                     print(f"{tag} differs from its raw rounds file in: {exc}")
                     differ += 1

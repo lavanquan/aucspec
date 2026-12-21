@@ -399,7 +399,13 @@ class Preflight:
         self.check_words(where, stage, tag_words, tag)
         declared = {}
         for word in tag_words:
-            if m["depth"] is None and word not in kc.WAIT_WORDS and word not in kc.LAG_WORDS and word not in kc.RA_WORDS:
+            if (
+                m["depth"] is None
+                and word not in kc.WAIT_WORDS
+                and word not in kc.LAG_WORDS
+                and word not in kc.RA_WORDS
+                and word not in kc.S11_WORDS
+            ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
             declared.update(kc.VARIANTS[word](None if m["depth"] is None else int(m["depth"])))
@@ -408,7 +414,7 @@ class Preflight:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")
             return
         cfg = built[0]
-        if stage in kc.PAPER_STAGES or stage in kc.LAG_STAGES or stage in kc.RA_STAGES:
+        if stage in kc.PAPER_STAGES or stage in kc.LAG_STAGES or stage in kc.RA_STAGES or stage in kc.S11_STAGES:
             self.check_paper_run(where, stage, mode, m, cfg, declared, builder)
             return
         if m["wisp"] or m["lag"] or m["beta1"] or m["goodspeed"] or m["fixed"] == "fcfs" or m["x"]:
@@ -431,14 +437,17 @@ class Preflight:
         n = int(m["n"])
         is_lag_stage = stage in kc.LAG_STAGES
         is_ra_stage = stage in kc.RA_STAGES
-        is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES
-        is_dyn = stage == "ra_fanout_dyn"
-        use_train_layout = is_dyn or stage in ("ra_core_native", "ra_native_smoke")
-        if m["lag"] and not (is_lag_stage or is_ra_stage):
-            p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES + kc.RA_STAGES)}")
+        is_s11_stage = stage in kc.S11_STAGES
+        is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES or stage in kc.S11_SMOKE_STAGES
+        is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native")
+        use_train_layout = is_dyn or stage in ("ra_core_native", "ra_native_smoke", "s11_core_native64") or (
+            stage == "s11_smoke" and mode == "native"
+        )
+        if m["lag"] and not (is_lag_stage or is_ra_stage or is_s11_stage):
+            p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES + kc.RA_STAGES + kc.S11_STAGES)}")
             return
-        if (m["beta1"] or m["goodspeed"]) and not is_ra_stage:
-            p.add(where, f"tag {m.group(0)}: this arm belongs only to stages {', '.join(kc.RA_STAGES)}")
+        if (m["beta1"] or m["goodspeed"]) and not (is_ra_stage or is_s11_stage):
+            p.add(where, f"tag {m.group(0)}: this arm belongs only to stages {', '.join(kc.RA_STAGES + kc.S11_STAGES)}")
             return
         arm = (
             m["wisp"]
@@ -450,7 +459,11 @@ class Preflight:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
         if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
-            if is_dyn and arm == "lift":
+            if is_s11_stage and arm == "wisp_stop":
+                x = kc.S11_WISP_TUNED_X.get((mode, n))
+            elif is_s11_stage and is_dyn and arm == "lift":
+                x = kc.S11_LIFT_DYN_X.get((mode, n))
+            elif is_dyn and arm == "lift":
                 x = kc.RA_LIFT_DYN_X.get((mode, n))
             elif (is_lag_stage or is_ra_stage) and arm == "lift":
                 x = kc.LAG_LIFT_TUNED_X.get((mode, n))
@@ -502,11 +515,11 @@ class Preflight:
         }
         if m["lag"]:
             expected["controller.lag_rule"] = True
-        elif is_lag_stage or is_ra_stage:
+        elif is_lag_stage or is_ra_stage or is_s11_stage:
             expected["controller.lag_rule"] = "<absent>"
         if m["beta1"]:
             expected["controller.beta_fair_ra"] = True
-        elif is_ra_stage:
+        elif is_ra_stage or is_s11_stage:
             expected["controller.beta_fair_ra"] = "<absent>"
         if m["fixed"]:
             expected["controller.fixed_gamma"] = int(m["depth"])
@@ -533,6 +546,12 @@ class Preflight:
             allowed_seeds = kc.RA_DIAG_SEEDS
         elif is_ra_stage:
             allowed_seeds = kc.RA_EVAL_SEEDS
+        elif stage in kc.S11_SMOKE_STAGES:
+            allowed_seeds = kc.S11_SMOKE_SEEDS
+        elif stage in ("s11_dyn_fanout", "s11_dyn_native"):
+            allowed_seeds = kc.S11_DYN_SEEDS
+        elif is_s11_stage:
+            allowed_seeds = kc.S11_EVAL_SEEDS
         else:
             allowed_seeds = (1, 2, 3)
         if int(m["seed"]) not in allowed_seeds or m["repeat"]:

@@ -49,7 +49,14 @@ N_I_TIMING_MODE_VIRTUAL_CLOCK = "virtual_clock_r4"
 N_I_TIMING_MODE_SERVER_ARRIVAL = "server_arrival_wall_clock"
 
 MEMBERSHIP_EVENT_TIME_MS = 60000.0
-VALID_MEMBERSHIP_EVENTS = ("none", "leave_0", "join_0", "fanout_dyn_510s", "fanout_dyn_smoke")
+VALID_MEMBERSHIP_EVENTS = (
+    "none",
+    "leave_0",
+    "join_0",
+    "fanout_dyn_510s",
+    "fanout_dyn_smoke",
+    "native_dyn_510s",
+)
 VALID_HOLD_BACK_MODES = ("deployed", "always", "never")
 
 BETA_FAIR_DEFAULT_BETA = 1.0
@@ -105,6 +112,15 @@ def membership_event_setting(
         join_at.update({c: 45000.0 for c in range(48, 64)})
         leave_at = {c: 60000.0 for c in range(24, 64)}
         return raw, join_at, leave_at
+    if raw == "native_dyn_510s":
+        if batching_cfg is not None and not bool(batching_cfg.get("causal_batching", False)):
+            raise ValueError(
+                "simulation.membership_event: native_dyn_510s requires verification_batching.causal_batching: true"
+            )
+        join_at = {c: 150000.0 for c in range(16, 64)}
+        join_at.update({c: 270000.0 for c in range(64, 128)})
+        leave_at = {c: 390000.0 for c in range(32, 128)}
+        return raw, join_at, leave_at
     return "none", {}, {}
 
 
@@ -142,6 +158,31 @@ def lag_rule_aging_only_setting(
             "controller.lag_rule_aging_only: true requires controller.lag_rule: true"
         )
     return raw
+
+
+def lag_rule_surplus_cap_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+) -> float | None:
+    """Parse optional controller.lag_rule_surplus_cap (default None = uncapped)."""
+    cfg = controller_cfg or {}
+    if "lag_rule_surplus_cap" not in cfg or cfg["lag_rule_surplus_cap"] is None:
+        return None
+    raw = cfg["lag_rule_surplus_cap"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        raise ValueError(
+            f"controller.lag_rule_surplus_cap must be a finite number > 0 or null, got {raw!r}"
+        )
+    val = float(raw)
+    if val <= 0.0:
+        raise ValueError(
+            f"controller.lag_rule_surplus_cap must be > 0, got {raw!r}"
+        )
+    if not lag_rule_enabled:
+        raise ValueError(
+            "controller.lag_rule_surplus_cap requires controller.lag_rule: true"
+        )
+    return val
 
 
 def _parse_finite_float(cfg: dict[str, Any], key: str, default: float, *, strictly_positive: bool) -> float:
@@ -215,6 +256,9 @@ def beta_fair_ra_setting(
         "scale": _parse_finite_float(cfg, "beta_fair_scale", BETA_FAIR_DEFAULT_SCALE, strictly_positive=False),
         "alpha_age": _parse_finite_float(
             cfg, "beta_fair_alpha_age", BETA_FAIR_DEFAULT_ALPHA_AGE, strictly_positive=False
+        ),
+        "rate_window_ms": _parse_finite_float(
+            cfg, "beta_fair_rate_window_ms", RATE_WINDOW_MS, strictly_positive=True
         ),
     }
 
@@ -558,6 +602,7 @@ class LagRuleState:
         hold_back_mode: str = "deployed",
         aging_only: bool = False,
         target_rate_x: float | None = None,
+        surplus_cap: float | None = None,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -574,6 +619,14 @@ class LagRuleState:
                 raise ValueError(
                     f"aging_only=True requires a finite target_rate_x >= 0, got {target_rate_x!r}"
                 )
+        if surplus_cap is not None:
+            if (
+                isinstance(surplus_cap, bool)
+                or not isinstance(surplus_cap, (int, float))
+                or not math.isfinite(float(surplus_cap))
+                or float(surplus_cap) <= 0.0
+            ):
+                raise ValueError(f"surplus_cap must be a finite number > 0 or None, got {surplus_cap!r}")
         self.theta = float(theta)
         self.b = float(theta)  # R4: b = theta, no online regression
         self.gmax = int(gmax)
@@ -584,6 +637,7 @@ class LagRuleState:
         self.hold_back_mode = str(hold_back_mode)
         self.aging_only = bool(aging_only)
         self.target_rate_x = None if target_rate_x is None else float(target_rate_x)
+        self.surplus_cap: float | None = None if surplus_cap is None else float(surplus_cap)
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -637,7 +691,24 @@ class LagRuleState:
             "hold_back_mode": self.hold_back_mode,
             "aging_only": self.aging_only,
             "target_rate_x": self.target_rate_x,
+            "surplus_cap": self.surplus_cap,
         }
+
+    def _apply_surplus_cap(
+        self,
+        active: set[int] | None = None,
+        sig: dict[int, float] | None = None,
+    ) -> None:
+        if self.surplus_cap is None:
+            return
+        act = self.active if active is None else active
+        s_map = self.S if sig is None else sig
+        if not act:
+            return
+        hi = self.mean_S(act, s_map) + self.surplus_cap
+        for c in act:
+            if s_map[c] > hi:
+                s_map[c] = hi
 
     def mean_S(self, active: set[int] | None = None, sig: dict[int, float] | None = None) -> float:
         act = self.active if active is None else active
@@ -659,13 +730,17 @@ class LagRuleState:
         """R4: remove c in A with no request in flight and now - idle_since[c] >= 2000.0 ms.
 
         Dropping S_c from A shifts every remaining client's lag L_j = mean_S - S_j
-        by L_c / (|A| - 1) whenever |A| > 1.
+        by L_c / (|A| - 1) whenever |A| > 1. Clears present[c] (R014) so a
+        returning client is re-admitted at the current active mean. When
+        surplus_cap is configured, caps each active S[c] at mean_S + surplus_cap.
         """
         expired = self._find_expired(now)
         for c in expired:
             self.active.discard(c)
             self.S.pop(c, None)
+            self.present.discard(c)
             self.expired_events.append([c, float(now)])
+        self._apply_surplus_cap()
         return expired
 
     def admit_joiners(self, queue: Sequence[Any], now: float) -> list[int]:
@@ -788,8 +863,9 @@ class LagRuleState:
         """
         expired = self._find_expired(now)
         sim_active = set(self.active) - set(expired)
-        sim_present = set(self.present)
+        sim_present = set(self.present) - set(expired)
         sim_S = {c: v for c, v in self.S.items() if c in sim_active}
+        self._apply_surplus_cap(sim_active, sim_S)
 
         joiners = sorted(
             (
@@ -867,7 +943,9 @@ class LagRuleState:
             if c in self.active:
                 self.active.discard(c)
                 self.S.pop(c, None)
+                self.present.discard(c)
                 self.expired_events.append([c, plan.now])
+        self._apply_surplus_cap()
         for c, lifted_s in plan.admitted_ids:
             if c not in self.present:
                 self.S[c] = lifted_s
@@ -1021,10 +1099,18 @@ class BetaFairRAState(LagRuleState):
         eps: float = BETA_FAIR_DEFAULT_EPS,
         scale: float = BETA_FAIR_DEFAULT_SCALE,
         alpha_age: float = BETA_FAIR_DEFAULT_ALPHA_AGE,
+        rate_window_ms: float = RATE_WINDOW_MS,
         join_at: dict[int, float] | None = None,
         leave_at: dict[int, float] | None = None,
         n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
     ) -> None:
+        if (
+            isinstance(rate_window_ms, bool)
+            or not isinstance(rate_window_ms, (int, float))
+            or not math.isfinite(float(rate_window_ms))
+            or float(rate_window_ms) <= 0.0
+        ):
+            raise ValueError(f"rate_window_ms must be a finite number > 0, got {rate_window_ms!r}")
         super().__init__(
             client_ids=client_ids,
             theta=theta,
@@ -1040,6 +1126,7 @@ class BetaFairRAState(LagRuleState):
         self.eps = float(eps)
         self.scale_beta = float(scale)
         self.alpha_age = float(alpha_age)
+        self.rate_window_ms = float(rate_window_ms)
 
     def startup_info(self) -> dict[str, Any]:
         info = super().startup_info()
@@ -1052,6 +1139,7 @@ class BetaFairRAState(LagRuleState):
                 "eps": self.eps,
                 "scale": self.scale_beta,
                 "alpha_age": self.alpha_age,
+                "rate_window_ms": self.rate_window_ms,
             }
         )
         return info
@@ -1078,7 +1166,7 @@ class BetaFairRAState(LagRuleState):
             z = 0.0
         else:
             inv_r, pruned_recent = compute_client_inv_rates(
-                self.recent, self.active, now, self.beta, self.eps
+                self.recent, self.active, now, self.beta, self.eps, rate_window_ms=self.rate_window_ms
             )
             self.recent = pruned_recent
             mean_inv = math.fsum(inv_r[cid] for cid in sorted(inv_r)) / len(inv_r)
@@ -1121,8 +1209,9 @@ class BetaFairRAState(LagRuleState):
         """Side-effect-free beta-fair batch selection with overdue guard."""
         expired = self._find_expired(now)
         sim_active = set(self.active) - set(expired)
-        sim_present = set(self.present)
+        sim_present = set(self.present) - set(expired)
         sim_S = {c: v for c, v in self.S.items() if c in sim_active}
+        self._apply_surplus_cap(sim_active, sim_S)
 
         joiners = sorted(
             (
@@ -1143,7 +1232,7 @@ class BetaFairRAState(LagRuleState):
             admitted.append((c, lifted_s))
 
         inv_r, pruned_recent = compute_client_inv_rates(
-            self.recent, sim_active, now, self.beta, self.eps
+            self.recent, sim_active, now, self.beta, self.eps, rate_window_ms=self.rate_window_ms
         )
         if not eligible:
             return LagBatchPlan(

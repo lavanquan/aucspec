@@ -332,9 +332,19 @@ def test_fanout_dyn_membership_event_settings():
     assert all(jsmk[c] == 45000.0 for c in range(48, 64))
     assert all(lsmk[c] == 60000.0 for c in range(24, 64))
 
-    for ev in ("fanout_dyn_510s", "fanout_dyn_smoke"):
+    for ev in ("fanout_dyn_510s", "fanout_dyn_smoke", "native_dyn_510s"):
         with pytest.raises(ValueError, match="causal_batching: true"):
             membership_event_setting({"membership_event": ev}, {"causal_batching": False})
+
+    evnat, jnat, lnat = membership_event_setting(
+        {"membership_event": "native_dyn_510s"}, {"causal_batching": True}
+    )
+    assert evnat == "native_dyn_510s"
+    assert len(jnat) == 112
+    assert all(jnat[c] == 150000.0 for c in range(16, 64))
+    assert all(jnat[c] == 270000.0 for c in range(64, 128))
+    assert len(lnat) == 96
+    assert all(lnat[c] == 390000.0 for c in range(32, 128))
 
 
 def _run_fanout_dyn_smoke_arm(arm: str, end_ms: float = 75000.0, batch_ms: float = 1000.0):

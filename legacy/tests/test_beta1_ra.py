@@ -52,21 +52,29 @@ def test_beta_fair_ra_setting_default_off_and_validation():
 
     cfg = {"beta_fair_ra": True, "policy": "capacity_dpp"}
     parsed = beta_fair_ra_setting(cfg, _valid_batching())
-    assert parsed == {"beta": 1.0, "eps": 1.0, "scale": 1000.0, "alpha_age": 1.0}
+    assert parsed == {
+        "beta": 1.0,
+        "eps": 1.0,
+        "scale": 1000.0,
+        "alpha_age": 1.0,
+        "rate_window_ms": 10000.0,
+    }
 
     custom = {
         "beta_fair_ra": True,
         "policy": "capacity_dpp",
         "beta_fair_beta": 2.0,
         "beta_fair_eps": 0.5,
-        "beta_fair_scale": 500.0,
-        "beta_fair_alpha_age": 1.5,
+        "beta_fair_scale": 600000.0,
+        "beta_fair_alpha_age": 0.1,
+        "beta_fair_rate_window_ms": 60000.0,
     }
     assert beta_fair_ra_setting(custom, _valid_batching()) == {
         "beta": 2.0,
         "eps": 0.5,
-        "scale": 500.0,
-        "alpha_age": 1.5,
+        "scale": 600000.0,
+        "alpha_age": 0.1,
+        "rate_window_ms": 60000.0,
     }
 
     with pytest.raises(ValueError, match="beta_fair_ra must be true or false"):
@@ -87,6 +95,10 @@ def test_beta_fair_ra_setting_default_off_and_validation():
         beta_fair_ra_setting({**cfg, "beta_fair_eps": 0.0}, _valid_batching())
     with pytest.raises(ValueError, match="beta_fair_beta"):
         beta_fair_ra_setting({**cfg, "beta_fair_beta": True}, _valid_batching())
+    with pytest.raises(ValueError, match="beta_fair_rate_window_ms"):
+        beta_fair_ra_setting({**cfg, "beta_fair_rate_window_ms": 0.0}, _valid_batching())
+    with pytest.raises(ValueError, match="beta_fair_rate_window_ms"):
+        beta_fair_ra_setting({**cfg, "beta_fair_rate_window_ms": True}, _valid_batching())
 
 
 def test_compute_client_inv_rates_eviction_and_floor():
@@ -208,3 +220,63 @@ def test_beta1_ra_default_off_controller_unchanged():
     ctrl_b = OnlineController([0, 1, 2, 3, 4], V=1100.0, min_tps=5.0, server_price_scale=0.02, policy="capacity_dpp")
     assert ctrl_a.lag_rule is None and ctrl_b.lag_rule is None
     assert ctrl_a.choose_gamma(c, 1) == ctrl_b.choose_gamma(c, 1)
+
+
+def test_beta1_ra_configurable_window_scale_alpha_age_and_r014():
+    st_60s = BetaFairRAState(
+        client_ids=[0, 1],
+        theta=2.15,
+        gmax=4,
+        budget=100,
+        bmax=32,
+        client_draft_profiles={0: (50.0, 1.0), 1: (50.0, 1.0)},
+        beta=1.0,
+        eps=1.0,
+        scale=600000.0,
+        alpha_age=0.1,
+        rate_window_ms=60000.0,
+    )
+    info = st_60s.startup_info()
+    assert info["scale"] == 600000.0
+    assert info["rate_window_ms"] == 60000.0
+    assert info["alpha_age"] == 0.1
+    summ = st_60s.summary()
+    assert (summ["scale"], summ["rate_window_ms"], summ["alpha_age"]) == (600000.0, 60000.0, 0.1)
+
+    st_10s = BetaFairRAState(
+        client_ids=[0, 1],
+        theta=2.15,
+        gmax=4,
+        budget=100,
+        bmax=32,
+        client_draft_profiles={0: (50.0, 1.0), 1: (50.0, 1.0)},
+        beta=1.0,
+        eps=1.0,
+        scale=100000.0,
+        alpha_age=1.0,
+        rate_window_ms=10000.0,
+    )
+    # Receipt at t=30s (30000ms) is retained at now=60000ms under 60s window, evicted under 10s window
+    for st in (st_60s, st_10s):
+        st.on_receipt(0, n_tok=600.0, rec_t=30000.0, arrival_ms=29990.0, uplink_ms=5.0)
+        st.on_receipt(1, n_tok=60.0, rec_t=55000.0, arrival_ms=54990.0, uplink_ms=5.0)
+        st.in_flight[0] = True
+        st.in_flight[1] = True
+
+    _, t60 = st_60s.choose_depth(0, now=60000.0, profile_up=[0.9, 0.9, 0.9, 0.9], fill=0.5, q_s=0.0)
+    _, t10 = st_10s.choose_depth(0, now=60000.0, profile_up=[0.9, 0.9, 0.9, 0.9], fill=0.5, q_s=0.0)
+    # Under 60s: r0 = 600/60 = 10 -> inv0 = 0.1; r1 = 60/60 = 1 -> inv1 = 1.0 -> inv_diff(0) = -0.45
+    assert math.isclose(t60["lag_L_i"], -0.45, rel_tol=1e-12)
+    # Under 10s: c0's 30s receipt evicted -> r0 = 0 -> eps=1 -> inv0 = 1.0; r1 = 60/10 = 6 -> inv1 = 1/6 -> inv_diff(0) > 0
+    assert t10["lag_L_i"] > 0.0
+
+    # Verify R014 returning-client fix in BetaFairRAState as well
+    st_60s.in_flight[0] = False
+    st_60s.idle_since[0] = 60000.0
+    st_60s.expire_idle(63000.0)
+    assert 0 not in st_60s.active and 0 not in st_60s.present
+    r0 = _req(0, arrival=63050.0, gamma=4, phi=3.0)
+    plan = st_60s.plan_batch([r0], now=63050.0, budget=100, bmax=32, knapsack_fn=_knapsack_fn())
+    assert len(plan.admitted_ids) == 1 and plan.admitted_ids[0][0] == 0
+    st_60s.commit_batch(plan, [r0], plan.selected)
+    assert 0 in st_60s.active and 0 in st_60s.present

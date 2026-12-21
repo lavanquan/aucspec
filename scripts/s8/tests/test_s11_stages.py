@@ -1,0 +1,135 @@
+"""Tests for the follow-up surplus-cap & tuned baselines stages (s11-surplus-cap)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+KIT = Path(__file__).resolve().parents[1]
+REPO = KIT.parents[1]
+sys.path.insert(0, str(KIT))
+
+import check_draft_overlap as cdo  # noqa: E402
+import package_runs as pr  # noqa: E402
+import s11_lists as sl  # noqa: E402
+import s8_common as kc  # noqa: E402
+
+OUTCOME_WORDS = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepted",
+                 "questions_done", "questions_completed", "tokens_per", "throughput", "latency")
+
+
+def _run_preflight(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(KIT / "preflight.py"), *args],
+        capture_output=True, text=True, cwd=str(REPO), env=dict(os.environ), check=False,
+    )
+
+
+def test_s11_lists_match_generator_counts_and_layouts():
+    generated = sl.all_lists()
+    assert len(generated) == 11
+    total = 0
+    for name, expected in generated.items():
+        actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
+        assert actual == expected, name
+        lines = kc.read_list(kc.LISTS_DIR / name)
+        total += len(lines)
+        for line in lines:
+            tag = kc.tag_of(kc.split_words(line))
+            assert "wait" not in tag, tag
+    assert total == 67
+
+    expected_slot_counts = {
+        "s11_smoke_1A.txt": 1,
+        "s11_smoke_2A.txt": 1,
+        "s11_smoke_2B.txt": 1,
+        "s11_core_native64_1A.txt": 10,
+        "s11_core_native64_1B.txt": 10,
+        "s11_core_fanout40_1A.txt": 10,
+        "s11_core_fanout40_1B.txt": 10,
+        "s11_dyn_fanout_1A.txt": 6,
+        "s11_dyn_fanout_1B.txt": 6,
+        "s11_dyn_native_1A.txt": 6,
+        "s11_dyn_native_1B.txt": 6,
+    }
+    for fname, count in expected_slot_counts.items():
+        assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
+
+    # gsm8k/train LAYOUT_SMALL (116 qpc x 64) for native/64 and fanout_dyn_510s
+    for fname in (
+        "s11_smoke_2A.txt", "s11_smoke_2B.txt",
+        "s11_core_native64_1A.txt", "s11_core_native64_1B.txt",
+        "s11_dyn_fanout_1A.txt", "s11_dyn_fanout_1B.txt",
+    ):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=116" in line, line
+            assert "--set simulation.population_n_max=64" in line, line
+
+    # gsm8k/train LAYOUT_LARGE (58 qpc x 128) for native_dyn_510s
+    for fname in ("s11_dyn_native_1A.txt", "s11_dyn_native_1B.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=58" in line, line
+            assert "--set simulation.population_n_max=128" in line, line
+
+    # gsm8k/test paper_layout_for_n(40) (20 qpc x 64) for fanout/40
+    for fname in ("s11_smoke_1A.txt", "s11_core_fanout40_1A.txt", "s11_core_fanout40_1B.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" not in line, line
+            assert "--set simulation.questions_per_client=20" in line, line
+
+
+def test_s11_seed_scoping_enforced(tmp_path):
+    lists = tmp_path / "lists"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    p = lists / "s11_core_native64_1A.txt"
+    p.write_text(p.read_text().replace("_s3301", "_s3201").replace("--seeds 3301", "--seeds 3201"), encoding="utf-8")
+    r = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_core_native64", "--lists-dir", str(lists))
+    assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stdout
+
+    lists2 = tmp_path / "lists2"
+    shutil.copytree(kc.LISTS_DIR, lists2)
+    p2 = lists2 / "s11_dyn_native_1A.txt"
+    p2.write_text(p2.read_text().replace("_s3301", "_s3304").replace("--seeds 3301", "--seeds 3304"), encoding="utf-8")
+    r2 = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native", "--lists-dir", str(lists2))
+    assert r2.returncode == 1 and "PREFLIGHT FAILED" in r2.stdout
+
+
+def test_check_draft_overlap_supports_s11_stages(tmp_path):
+    for stage, tag in (
+        ("s11_smoke", "fanout_lag_n40_sync_cap20_s3300"),
+        ("s11_smoke", "native_wisp_stop_n64_tail8_sync_x10.8_s3300"),
+        ("s11_core_native64", "native_beta1_n64_tail8_sync_betatuned_s3301"),
+        ("s11_dyn_native", "native_lag_n128_tail8_sync_cap20_natdyn510_s3301"),
+    ):
+        run_dir = tmp_path / stage / tag
+        raw = run_dir / "raw"
+        art = raw / f"{tag}_artifacts"
+        art.mkdir(parents=True)
+        sched = "wisp" if "wisp_stop" in tag else "capacity_knapsack"
+        cfg = {"verification_batching": {"scheduler": sched, "wait_for_all_drafts": True}}
+        (raw / f"{tag}.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        (art / "run_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        df = pd.DataFrame([{
+            "verification_batch_id": 0, "verification_batch_size": 1,
+            "verification_batch_measured_service_ms": 10.0, "server_arrival_ms": 5.0,
+            "batch_start_ms": 5.0, "wall_clock_time_ms": 20.0,
+            "verification_batch_eligible": 1, "verification_batch_clients_drafting": 0,
+        }])
+        df.to_csv(raw / f"{tag}.csv", index=False)
+        if sched == "wisp":
+            pd.DataFrame([{"batch_id": 0, "eligible": 1}]).to_csv(art / "wisp_decisions.csv", index=False)
+        assert cdo.main(["--stage", stage, str(run_dir)]) == 0
+
+
+def test_package_runs_s11_sanity_keys_no_outcome_words():
+    for key in ("surplus_cap", "beta_fair_scale", "beta_fair_window_ms", "beta_fair_alpha_age"):
+        assert not any(w in key for w in OUTCOME_WORDS), key

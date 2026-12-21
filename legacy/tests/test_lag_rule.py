@@ -884,3 +884,98 @@ def test_aging_only_setting_and_batch_behavior():
     assert st_ao.startup_info()["target_rate_x"] == 9.0
 
 
+def test_surplus_cap_setting_validation_and_capping_behavior():
+    from types import SimpleNamespace
+    from edge_specsim.lag_rule import lag_rule_surplus_cap_setting
+
+    assert lag_rule_surplus_cap_setting({}, False) is None
+    assert lag_rule_surplus_cap_setting({"lag_rule_surplus_cap": None}, False) is None
+    assert lag_rule_surplus_cap_setting({"lag_rule_surplus_cap": 20.0}, True) == 20.0
+    assert lag_rule_surplus_cap_setting({"lag_rule_surplus_cap": 20}, True) == 20.0
+
+    with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
+        lag_rule_surplus_cap_setting({"lag_rule_surplus_cap": 20.0}, False)
+    for bad in (0.0, -5.0, True, False, "20", float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="lag_rule_surplus_cap"):
+            lag_rule_surplus_cap_setting({"lag_rule_surplus_cap": bad}, True)
+
+    # Default None is bit-for-bit identical to explicit surplus_cap=None
+    st_default = LagRuleState([0, 1, 2], theta=2.15, gmax=4, budget=100, bmax=32,
+                              client_draft_profiles={0: (5, 20), 1: (5, 20), 2: (5, 20)})
+    st_none = LagRuleState([0, 1, 2], theta=2.15, gmax=4, budget=100, bmax=32,
+                           client_draft_profiles={0: (5, 20), 1: (5, 20), 2: (5, 20)},
+                           surplus_cap=None)
+    st_cap20 = LagRuleState([0, 1, 2], theta=2.15, gmax=4, budget=100, bmax=32,
+                            client_draft_profiles={0: (5, 20), 1: (5, 20), 2: (5, 20)},
+                            surplus_cap=20.0)
+    assert st_default.startup_info()["surplus_cap"] is None
+    assert st_cap20.startup_info()["surplus_cap"] == 20.0
+    assert st_cap20.summary()["surplus_cap"] == 20.0
+
+    for st in (st_default, st_none, st_cap20):
+        st.S = {0: 200.0, 1: 100.0, 2: 0.0}  # mean = 100.0; hi = 120.0 for cap=20
+
+    # choose_depth triggers expire_idle -> caps S[0] at 120.0 for st_cap20, leaves st_default/st_none at 200.0
+    prof = [0.9, 0.9, 0.9, 0.9]
+    out_def = st_default.choose_depth(0, 1000.0, prof, 0.5, 0.0)
+    out_none = st_none.choose_depth(0, 1000.0, prof, 0.5, 0.0)
+    assert out_def == out_none
+    assert st_default.S == st_none.S == {0: 200.0, 1: 100.0, 2: 0.0}
+
+    _g_cap, terms_cap = st_cap20.choose_depth(0, 1000.0, prof, 0.5, 0.0)
+    assert st_cap20.S[0] == 120.0
+    assert st_cap20.S[1] == 100.0
+    assert st_cap20.S[2] == 0.0
+    # After capping S[0] to 120, new active mean = (120 + 100 + 0) / 3 = 73.3333..., lag_0 = mean - 120 = -46.6666...
+    assert math.isclose(terms_cap["lag_L_i"], (120.0 + 100.0 + 0.0) / 3.0 - 120.0, rel_tol=1e-12)
+
+    # Also verify plan_batch / commit_batch applies surplus_cap before scoring
+    st_batch = LagRuleState([0, 1], theta=2.15, gmax=4, budget=100, bmax=32,
+                            client_draft_profiles={0: (5, 20), 1: (5, 20)}, surplus_cap=20.0)
+    st_batch.S = {0: 100.0, 1: 0.0}  # mean = 50 -> hi = 70
+    q = VerificationQueue()
+    q.capacity_scheduler_theta_f = False
+    r0 = SimpleNamespace(client_id=0, arrival_time=1000.0, verifier_token_cost=5, expected_useful_tokens=3.0)
+    r1 = SimpleNamespace(client_id=1, arrival_time=1000.0, verifier_token_cost=5, expected_useful_tokens=3.0)
+    plan = st_batch.plan_batch([r0, r1], now=1000.0, budget=100, bmax=32, knapsack_fn=q._select_knapsack)
+    # plan_batch is side-effect-free
+    assert st_batch.S[0] == 100.0
+    st_batch.commit_batch(plan, [r0, r1], plan.selected)
+    assert st_batch.S[0] == 70.0
+    assert st_batch.S[1] == 0.0
+
+
+def test_r014_returning_client_after_3s_pause_readmitted_at_active_mean():
+    from types import SimpleNamespace
+
+    st = LagRuleState(
+        [0, 1, 2], theta=2.15, gmax=4, budget=100, bmax=32,
+        client_draft_profiles={0: (5, 20), 1: (5, 20), 2: (5, 20)},
+    )
+    # All 3 clients active initially; client 0 finishes a round at t=10000 and goes idle
+    st.on_receipt(0, n_tok=10.0, rec_t=10000.0, arrival_ms=9990.0, uplink_ms=5.0)
+    st.on_receipt(1, n_tok=100.0, rec_t=11000.0, arrival_ms=10990.0, uplink_ms=5.0)
+    st.on_receipt(2, n_tok=140.0, rec_t=11000.0, arrival_ms=10990.0, uplink_ms=5.0)
+    st.in_flight[1] = True
+    st.in_flight[2] = True
+
+    # Client 0 pauses for 3 s (3000 ms >= T_OUT_MS = 2000 ms) and wakes at t=13000 ms
+    _g, terms = st.choose_depth(0, now=13000.0, profile_up=[0.9, 0.9, 0.9, 0.9], fill=0.5, q_s=0.0)
+    # Expired on return: removed from active, S, AND present (R014 fix)
+    assert 0 not in st.active
+    assert 0 not in st.S
+    assert 0 not in st.present
+    assert terms["lag_L_i"] == 0.0
+
+    # Client 0 submits its new request at t=13050 ms -> batch selection re-admits it at current active mean (120.0)
+    q = VerificationQueue()
+    q.capacity_scheduler_theta_f = False
+    r0 = SimpleNamespace(client_id=0, arrival_time=13050.0, verifier_token_cost=5, expected_useful_tokens=3.0)
+    plan = st.plan_batch([r0], now=13050.0, budget=100, bmax=32, knapsack_fn=q._select_knapsack)
+    assert plan.admitted_ids == ((0, 120.0),)
+    st.commit_batch(plan, [r0], plan.selected)
+    assert 0 in st.active and 0 in st.present
+    assert math.isclose(st.S[0], 120.0, rel_tol=1e-12)
+
+
+

@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (494 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (561 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (494 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (561 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (593 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (660 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -93,10 +93,13 @@ def test_shipped_lists_follow_the_stage_table():
         "wisp_fanout_mid_load": 36, "wisp_fanout_wait": 36,
         "lag_fanout_smoke": 1, "lag_native_smoke": 1, "lag_fanout_eval": 66, "lag_native_eval": 21,
         "ra_fanout_smoke": 2, "ra_native_smoke": 1, "ra_core_fanout": 66, "ra_core_native": 64,
-        "ra_wisp_diag": 12, "ra_fanout_dyn": 9}
-    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES) == 110
+        "ra_wisp_diag": 12, "ra_fanout_dyn": 9,
+        "s11_smoke": 3, "s11_core_native64": 20, "s11_core_fanout40": 20,
+        "s11_dyn_fanout": 12, "s11_dyn_native": 12}
+    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 67
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -108,10 +111,10 @@ def test_shipped_lists_follow_the_stage_table():
     loads = sorted({int(kc.TAG_RE.match(t)["n"]) for t in tags["loadsweep"] if not t.endswith("_repeat")})
     assert loads == [8, 32, 48, 56, 96]
     assert sorted(int(kc.TAG_RE.match(t)["tail"]) for t in tags["tailcheck"]) == [8, 16]
-    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES)] == ["open"] * 7
+    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES)] == ["open"] * 9
     assert [(g.stage, g.gate) for g in jobs if g.stage in PACKED_AGAIN] == [
         ("wisp_fanout_grid", "repack"), ("wisp_fanout_grid", "repack"), ("wisp_native_rest", "repack")]
-    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *PACKED_AGAIN))
+    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES, *PACKED_AGAIN))
 
 
 def test_dropped_common_flag_fails(tmp_path):
@@ -229,7 +232,7 @@ def test_stage_names_in_the_code_exist():
     assert set(kc.PAPER_STAGES) <= stages and not set(kc.PAPER_STAGES) & pr.TOKEN_STAGES
     assert set(kc.STAGE_TAGS) == (
         {s for s in stages if s.startswith("pair2")} | {"slower_devices", "wisp_fanout_wait"}
-        | set(kc.LAG_STAGES) | set(kc.RA_STAGES)
+        | set(kc.LAG_STAGES) | set(kc.RA_STAGES) | set(kc.S11_STAGES)
     )
 
 
@@ -1003,7 +1006,19 @@ def test_values_of_the_words():
             "holdnever": {"controller.lag_rule_hold_back_mode": "never"},
             "agingonly": {"controller.lag_rule_aging_only": True},
             "dyn510": {"simulation.membership_event": "fanout_dyn_510s"},
-            "dynsmoke": {"simulation.membership_event": "fanout_dyn_smoke"}}
+            "dynsmoke": {"simulation.membership_event": "fanout_dyn_smoke"},
+            "cap20": {"controller.lag_rule_surplus_cap": 20.0},
+            "beta1e5": {
+                "controller.beta_fair_scale": 100000.0,
+                "controller.beta_fair_rate_window_ms": 10000.0,
+                "controller.beta_fair_alpha_age": 1.0,
+            },
+            "betatuned": {
+                "controller.beta_fair_scale": 600000.0,
+                "controller.beta_fair_rate_window_ms": 60000.0,
+                "controller.beta_fair_alpha_age": 0.1,
+            },
+            "natdyn510": {"simulation.membership_event": "native_dyn_510s"}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])

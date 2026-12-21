@@ -42,6 +42,7 @@ from .lag_rule import (
     lag_rule_aging_only_setting,
     lag_rule_hold_back_mode_setting,
     lag_rule_setting,
+    lag_rule_surplus_cap_setting,
     membership_event_setting,
 )
 from .metrics import summarize_round_csv
@@ -191,6 +192,7 @@ class EdgeSpecSimulator:
         lag_rule_enabled = lag_rule_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         lag_hold_back_mode = lag_rule_hold_back_mode_setting(controller_cfg, lag_rule_enabled)
         lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
+        lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         membership_event, join_at_ms, leave_at_ms = membership_event_setting(
             sim, self.cfg.get("verification_batching", {})
@@ -481,6 +483,7 @@ class EdgeSpecSimulator:
                     hold_back_mode=lag_hold_back_mode,
                     aging_only=lag_aging_only,
                     target_rate_x=lag_target_rate_x,
+                    surplus_cap=lag_surplus_cap,
                 )
             else:
                 assert beta_fair_cfg is not None
@@ -495,6 +498,7 @@ class EdgeSpecSimulator:
                     eps=beta_fair_cfg["eps"],
                     scale=beta_fair_cfg["scale"],
                     alpha_age=beta_fair_cfg["alpha_age"],
+                    rate_window_ms=beta_fair_cfg["rate_window_ms"],
                     join_at=self._join_at_ms,
                     leave_at=self._leave_at_ms,
                 )
@@ -508,14 +512,14 @@ class EdgeSpecSimulator:
                     f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
                     f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
                     f"hold_back_mode={info['hold_back_mode']} aging_only={info['aging_only']} "
-                    f"n_i_timing_mode={info['n_i_timing_mode']}"
+                    f"surplus_cap={info['surplus_cap']} n_i_timing_mode={info['n_i_timing_mode']}"
                 )
             else:
                 print(
                     f"beta_fair_ra enabled=true mode={info['controller_mode']} "
                     f"beta={info['beta']} eps={info['eps']} scale={info['scale']} "
-                    f"alpha_age={info['alpha_age']} theta={info['theta']} "
-                    f"K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
+                    f"alpha_age={info['alpha_age']} rate_window_ms={info['rate_window_ms']} "
+                    f"theta={info['theta']} K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
                 )
 
     @staticmethod
