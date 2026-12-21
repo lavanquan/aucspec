@@ -64,14 +64,28 @@ def test_ra_lists_match_generator_counts_and_naming():
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
 
-    # ra_fanout_dyn uses gsm8k/train + LAYOUT_SMALL (116 qpc x 64 = 7424) for 510s headroom;
-    # all other ra_* stages stay on gsm8k/test + paper_layout_for_n.
-    for fname in ("ra_fanout_dyn_1A.txt", "ra_fanout_dyn_1B.txt"):
+    # ra_fanout_dyn, ra_native_smoke, and ra_core_native use gsm8k/train + layout_for_n
+    # (LAYOUT_SMALL: 116 qpc x 64 = 7424 for N=64; LAYOUT_LARGE: 58 qpc x 128 = 7424 for N=128);
+    # ra_core_fanout, ra_wisp_diag, and ra_fanout_smoke stay on gsm8k/test + paper_layout_for_n.
+    for fname in (
+        "ra_fanout_dyn_1A.txt", "ra_fanout_dyn_1B.txt",
+        "ra_native_smoke_1A.txt",
+        "ra_core_native_1A.txt", "ra_core_native_1B.txt",
+        "ra_core_native_2A.txt", "ra_core_native_2B.txt",
+    ):
         for line in kc.read_list(kc.LISTS_DIR / fname):
             assert "--set dataset.split=train" in line, line
             assert "--set simulation.questions_per_client=116" in line, line
             assert "--set simulation.population_n_max=64" in line, line
-    for fname in ("ra_fanout_smoke_1B.txt", "ra_core_fanout_3A.txt"):
+    for fname in (
+        "ra_core_native_3A.txt", "ra_core_native_3B.txt",
+        "ra_core_native_4A.txt", "ra_core_native_4B.txt",
+    ):
+        for line in kc.read_list(kc.LISTS_DIR / fname):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=58" in line, line
+            assert "--set simulation.population_n_max=128" in line, line
+    for fname in ("ra_fanout_smoke_1A.txt", "ra_fanout_smoke_1B.txt", "ra_core_fanout_1A.txt", "ra_core_fanout_3A.txt", "ra_wisp_diag_1A.txt"):
         for line in kc.read_list(kc.LISTS_DIR / fname):
             assert "--set dataset.split=train" not in line, line
             assert "--set simulation.questions_per_client=20" in line, line

@@ -433,6 +433,7 @@ class Preflight:
         is_ra_stage = stage in kc.RA_STAGES
         is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES
         is_dyn = stage == "ra_fanout_dyn"
+        use_train_layout = is_dyn or stage in ("ra_core_native", "ra_native_smoke")
         if m["lag"] and not (is_lag_stage or is_ra_stage):
             p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES + kc.RA_STAGES)}")
             return
@@ -458,8 +459,8 @@ class Preflight:
             if x is None or m["x"] != f"{x:g}":
                 p.add(where, f"tag says x = {m['x']}, the second target rate of this arm and load is {x}")
                 return
-        layout = kc.layout_for_n(n) if is_dyn else kc.paper_layout_for_n(n)
-        split = kc.SPLIT if is_dyn else kc.PAPER_SPLIT
+        layout = kc.layout_for_n(n) if use_train_layout else kc.paper_layout_for_n(n)
+        split = kc.SPLIT if use_train_layout else kc.PAPER_SPLIT
         ref_lines = self.paper_reference.get(kc.paper_reference_key(mode, arm), [])
         if len(ref_lines) != 1:
             p.add(where, f"no row of the paper for arm {arm} with mode {mode}")
@@ -474,7 +475,7 @@ class Preflight:
             allowed |= {"controller.beta_fair_ra"}
         if is_smoke or is_dyn:
             allowed |= {"experiment.warmup_seconds", "capacity_search.warmup_seconds", "experiment.measurement_seconds"}
-        if is_dyn:
+        if use_train_layout:
             allowed |= {"dataset.split"}
         for name in diff_keys(cfg, ref):
             if name not in allowed:

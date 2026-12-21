@@ -103,8 +103,9 @@ def format_line(
         times = ",".join(str(t) for t in kc.WISP_BATCH_TIME_MS[mode])
         parts.append(f"--set verification_batching.wisp_batch_time_ms=[{times}]")
         parts.append("--set verification_batching.wisp_stop=true")
-    layout = kc.layout_for_n(n) if window_kind == "dyn" else kc.paper_layout_for_n(n)
-    if window_kind == "dyn":
+    use_train_layout = window_kind == "dyn" or mode == "native"
+    layout = kc.layout_for_n(n) if use_train_layout else kc.paper_layout_for_n(n)
+    if use_train_layout:
         parts.append(f"--set dataset.split={kc.SPLIT}")
     for key, value in layout.items():
         parts.append(f"--set simulation.{key}={value}")
