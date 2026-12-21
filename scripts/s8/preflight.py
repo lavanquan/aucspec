@@ -461,8 +461,6 @@ class Preflight:
         if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
             if is_s11_stage and arm == "wisp_stop":
                 x = kc.S11_WISP_TUNED_X.get((mode, n))
-            elif is_s11_stage and is_dyn and arm == "lift":
-                x = kc.S11_LIFT_DYN_X.get((mode, n))
             elif is_dyn and arm == "lift":
                 x = kc.RA_LIFT_DYN_X.get((mode, n))
             elif (is_lag_stage or is_ra_stage) and arm == "lift":

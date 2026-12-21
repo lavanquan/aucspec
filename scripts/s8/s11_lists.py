@@ -17,7 +17,7 @@ SEEDS_EVAL = kc.S11_EVAL_SEEDS
 SEEDS_DYN = kc.S11_DYN_SEEDS
 
 # Each arm entry is (arm_kind, tag_words, x_mode)
-# x_mode: "paper" | "wisp_tuned" | "lift_dyn"
+# x_mode: "paper" | "wisp_tuned"
 ARMS_CORE_NATIVE64 = [
     ("lag", ("sync",), "paper"),
     ("lag", ("sync", "cap20"), "paper"),
@@ -40,7 +40,7 @@ ARMS_DYN_NATIVE = [
     ("lag", ("sync", "natdyn510"), "paper"),
     ("lag", ("sync", "cap20", "natdyn510"), "paper"),
     ("beta1", ("sync", "beta1e5", "natdyn510"), "paper"),
-    ("lift", ("sync", "natdyn510"), "lift_dyn"),
+    ("wisp_stop", ("sync", "natdyn510"), "wisp_tuned"),
 ]
 
 # (stage, job_num) -> (mode, n, seeds, arms, window_kind)
@@ -67,8 +67,6 @@ def format_line(
 ) -> str:
     if x_mode == "wisp_tuned":
         x = kc.S11_WISP_TUNED_X[(mode, n)]
-    elif x_mode == "lift_dyn":
-        x = kc.S11_LIFT_DYN_X[(mode, n)]
     else:
         x = kc.paper_x(mode, n, arm)
     assert x is not None, (mode, n, arm, x_mode)
@@ -101,7 +99,7 @@ def format_line(
             val_str = str(value).lower() if isinstance(value, bool) else str(value)
             parts.append(f"--set {key}={val_str}")
         tag += f"_{word}"
-    if x_mode in ("wisp_tuned", "lift_dyn"):
+    if x_mode == "wisp_tuned":
         tag += f"_x{x:g}"
     if window_kind == "smoke":
         parts.append(f"--measurement-seconds {int(kc.SMOKE_WINDOW['measurement_seconds'])}")

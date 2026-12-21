@@ -184,8 +184,7 @@ S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
-S11_WISP_TUNED_X = {("native", 64): 10.8}
-S11_LIFT_DYN_X = {("native", 128): 12.0}
+S11_WISP_TUNED_X = {("native", 64): 10.8, ("native", 128): 10.8}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -284,7 +283,7 @@ STAGE_TAGS = {
         {f"native_lag_n128_tail8_sync_natdyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_lag_n128_tail8_sync_cap20_natdyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_beta1_n128_tail8_sync_beta1e5_natdyn510_s{s}" for s in S11_DYN_SEEDS}
-        | {f"native_lift_n128_tail8_sync_natdyn510_x12_s{s}" for s in S11_DYN_SEEDS}
+        | {f"native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s{s}" for s in S11_DYN_SEEDS}
     ),
 }
 # Config file of an agreement run, by the word in its tag

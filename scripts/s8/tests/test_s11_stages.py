@@ -74,11 +74,16 @@ def test_s11_lists_match_generator_counts_and_layouts():
             assert "--set simulation.population_n_max=64" in line, line
 
     # gsm8k/train LAYOUT_LARGE (58 qpc x 128) for native_dyn_510s
+    dyn_native_tags: set[str] = set()
     for fname in ("s11_dyn_native_1A.txt", "s11_dyn_native_1B.txt"):
         for line in kc.read_list(kc.LISTS_DIR / fname):
             assert "--set dataset.split=train" in line, line
             assert "--set simulation.questions_per_client=58" in line, line
             assert "--set simulation.population_n_max=128" in line, line
+            dyn_native_tags.add(kc.tag_of(kc.split_words(line)))
+    for seed in kc.S11_DYN_SEEDS:
+        assert f"native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s{seed}" in dyn_native_tags
+    assert not any("native_lift_n128" in t for t in dyn_native_tags)
 
     # gsm8k/test paper_layout_for_n(40) (20 qpc x 64) for fanout/40
     for fname in ("s11_smoke_1A.txt", "s11_core_fanout40_1A.txt", "s11_core_fanout40_1B.txt"):
@@ -109,6 +114,7 @@ def test_check_draft_overlap_supports_s11_stages(tmp_path):
         ("s11_smoke", "native_wisp_stop_n64_tail8_sync_x10.8_s3300"),
         ("s11_core_native64", "native_beta1_n64_tail8_sync_betatuned_s3301"),
         ("s11_dyn_native", "native_lag_n128_tail8_sync_cap20_natdyn510_s3301"),
+        ("s11_dyn_native", "native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s3301"),
     ):
         run_dir = tmp_path / stage / tag
         raw = run_dir / "raw"
@@ -133,3 +139,36 @@ def test_check_draft_overlap_supports_s11_stages(tmp_path):
 def test_package_runs_s11_sanity_keys_no_outcome_words():
     for key in ("surplus_cap", "beta_fair_scale", "beta_fair_window_ms", "beta_fair_alpha_age"):
         assert not any(w in key for w in OUTCOME_WORDS), key
+
+
+def test_wisp_stop_initializes_cleanly_with_native_dyn_510s():
+    sys.path.insert(0, str(REPO / "legacy" / "src"))
+    from edge_specsim.lag_rule import (
+        beta_fair_ra_setting,
+        lag_rule_setting,
+        membership_event_setting,
+    )
+    from edge_specsim.verification_queue import WispSettings
+
+    vb_cfg = {
+        "scheduler": "wisp",
+        "dispatch_mode": "continuous",
+        "wisp_service_ms": kc.WISP_FULL_BATCH_MS["native"],
+        "wisp_batch_time_ms": list(kc.WISP_BATCH_TIME_MS["native"]),
+        "wisp_stop": True,
+        "causal_batching": True,
+        "wait_for_all_drafts": True,
+    }
+    ctl_cfg = {"policy": "wisp"}
+    sim_cfg = {"membership_event": "native_dyn_510s"}
+
+    ws = WispSettings.from_config(vb_cfg)
+    assert ws is not None and ws.stop is True
+    assert lag_rule_setting(ctl_cfg, vb_cfg) is False
+    assert beta_fair_ra_setting(ctl_cfg, vb_cfg) is None
+    ev, join_at, leave_at = membership_event_setting(sim_cfg, vb_cfg)
+    assert ev == "native_dyn_510s"
+    assert len(join_at) == 112 and len(leave_at) == 96
+
+    r = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native")
+    assert r.returncode == 0 and "PREFLIGHT OK (12 runs)" in r.stdout, r.stdout + r.stderr
