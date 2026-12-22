@@ -65,3 +65,5 @@ s11_dyn_fanout         1  fanout  14:00:00  go      s11_dyn_fanout_1A.txt    s11
 s11_dyn_native         1  native  10:00:00  go      s11_dyn_native_1A.txt    s11_dyn_native_1B.txt
 s11_dyn_native         2  native  10:00:00  go      s11_dyn_native_2A.txt    s11_dyn_native_2B.txt
 s11_dyn_native         3  native  10:00:00  go      s11_dyn_native_3A.txt    s11_dyn_native_3B.txt
+s11_gs_native128       1  native  08:00:00  go      s11_gs_native128_1A.txt  s11_gs_native128_1B.txt
+s11_llama_ra           1  native  08:00:00  go      s11_llama_ra_1A.txt      s11_llama_ra_1B.txt

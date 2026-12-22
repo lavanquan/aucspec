@@ -47,6 +47,14 @@ ARMS_DYN_NATIVE = [
     ("lift", ("sync", "liftjoin", "natdyn510"), "lift_const"),
     ("beta1", ("sync", "betatuned", "joinwarm3s", "natdyn510"), "paper"),
 ]
+ARMS_GS_NATIVE128 = [
+    ("lag", ("sync", "cap20"), "paper"),
+    ("goodspeed", ("sync", "gs600"), "paper"),
+]
+ARMS_LLAMA_RA = [
+    ("lag", ("sync", "cap20", "llama"), "paper"),
+    ("lift", ("sync", "llama"), "paper"),
+]
 
 # (stage, job_num) -> (mode, n, seeds, arms, window_kind)
 # Every seed keeps all its arms inside the SAME SLURM job (strict in-job pairing).
@@ -61,6 +69,7 @@ S11_JOBS: dict[
     ("s11_dyn_native", 1): ("native", 128, (SEEDS_DYN[0],), ARMS_DYN_NATIVE, "dyn"),
     ("s11_dyn_native", 2): ("native", 128, (SEEDS_DYN[1],), ARMS_DYN_NATIVE, "dyn"),
     ("s11_dyn_native", 3): ("native", 128, (SEEDS_DYN[2],), ARMS_DYN_NATIVE, "dyn"),
+    ("s11_gs_native128", 1): ("native", 128, SEEDS_EVAL, ARMS_GS_NATIVE128, "std"),
 }
 
 
@@ -173,6 +182,17 @@ def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
                 for arm, wt, xm, seed in items
             ]
             out[f"{stage}_{job_num}{suffix}.txt"] = "\n".join(lines) + "\n"
+
+    # s11_llama_ra: 1 job, 2 loads (native/64 then native/16), 3 seeds x 2 paired arms = 12 runs (6A/6B).
+    llama_slot_a: list[str] = []
+    llama_slot_b: list[str] = []
+    for n_idx, n in enumerate((64, 16)):
+        for s_idx, seed in enumerate(SEEDS_DYN):
+            rotated = ARMS_LLAMA_RA[(s_idx + n_idx) % len(ARMS_LLAMA_RA):] + ARMS_LLAMA_RA[:(s_idx + n_idx) % len(ARMS_LLAMA_RA)]
+            llama_slot_a.append(format_line(reference, "native", n, rotated[0][0], rotated[0][1], rotated[0][2], seed, window_kind="std"))
+            llama_slot_b.append(format_line(reference, "native", n, rotated[1][0], rotated[1][1], rotated[1][2], seed, window_kind="std"))
+    out["s11_llama_ra_1A.txt"] = "\n".join(llama_slot_a) + "\n"
+    out["s11_llama_ra_1B.txt"] = "\n".join(llama_slot_b) + "\n"
     return out
 
 

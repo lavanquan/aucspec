@@ -34,7 +34,7 @@ def _run_preflight(*args: str) -> subprocess.CompletedProcess:
 
 def test_s11_lists_match_generator_counts_and_layouts():
     generated = sl.all_lists()
-    assert len(generated) == 18
+    assert len(generated) == 22
     total = 0
     for name, expected in generated.items():
         actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_s11_lists_match_generator_counts_and_layouts():
         for line in lines:
             tag = kc.tag_of(kc.split_words(line))
             assert "wait" not in tag, tag
-    assert total == 85  # 4 smoke + 81 eval
+    assert total == 107  # 4 smoke + 103 eval
 
     expected_slot_counts = {
         "s11_smoke_1A.txt": 1,
@@ -65,6 +65,10 @@ def test_s11_lists_match_generator_counts_and_layouts():
         "s11_dyn_native_2B.txt": 3,
         "s11_dyn_native_3A.txt": 3,
         "s11_dyn_native_3B.txt": 3,
+        "s11_gs_native128_1A.txt": 5,
+        "s11_gs_native128_1B.txt": 5,
+        "s11_llama_ra_1A.txt": 6,
+        "s11_llama_ra_1B.txt": 6,
     }
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
@@ -126,6 +130,34 @@ def test_s11_lists_match_generator_counts_and_layouts():
         assert f"fanout_wisp_stop_n64_sync_dyn510_x10.8_s{seed}" in dyn_fanout_tags
         assert f"fanout_lift_n64_sync_liftjoin_dyn510_x11_s{seed}" in dyn_fanout_tags
 
+    # Check s11_gs_native128 (gsm8k/train 58 qpc x 128, n=5, RA_cap20 vs GoodSpeed_tuned)
+    gs128_tags: set[str] = set()
+    for fn in ("s11_gs_native128_1A.txt", "s11_gs_native128_1B.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fn):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=58" in line, line
+            assert "--set simulation.population_n_max=128" in line, line
+            gs128_tags.add(kc.tag_of(kc.split_words(line)))
+    for seed in kc.S11_EVAL_SEEDS:
+        assert f"native_lag_n128_tail8_sync_cap20_s{seed}" in gs128_tags
+        assert f"native_goodspeed_n128_tail8_sync_gs600_s{seed}" in gs128_tags
+
+    # Check s11_llama_ra (gsm8k/train 116 qpc x 64, Llama-3.1-8B/3.2-1B, max_batch_size=20, n=3, N in {16, 64})
+    llama_tags: set[str] = set()
+    for fn in ("s11_llama_ra_1A.txt", "s11_llama_ra_1B.txt"):
+        for line in kc.read_list(kc.LISTS_DIR / fn):
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=116" in line, line
+            assert "--set simulation.population_n_max=64" in line, line
+            assert "Meta-Llama-3.1-8B-Instruct" in line, line
+            assert "Llama-3.2-1B-Instruct" in line, line
+            assert "--set verification_batching.max_batch_size=20" in line, line
+            llama_tags.add(kc.tag_of(kc.split_words(line)))
+    for n in (16, 64):
+        for seed in kc.S11_DYN_SEEDS:
+            assert f"native_lag_n{n}_tail8_sync_cap20_llama_s{seed}" in llama_tags
+            assert f"native_lift_n{n}_tail8_sync_llama_s{seed}" in llama_tags
+
 
 def test_s11_seed_scoping_enforced(tmp_path):
     lists = tmp_path / "lists"
@@ -152,6 +184,8 @@ def test_check_draft_overlap_supports_s11_stages(tmp_path):
         ("s11_dyn_native", "native_lag_n128_tail8_sync_cap20_natdyn510_s3301"),
         ("s11_dyn_native", "native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s3301"),
         ("s11_dyn_native", "native_beta1_n128_tail8_sync_betatuned_joinwarm3s_natdyn510_s3301"),
+        ("s11_gs_native128", "native_goodspeed_n128_tail8_sync_gs600_s3301"),
+        ("s11_llama_ra", "native_lag_n64_tail8_sync_cap20_llama_s3301"),
     ):
         run_dir = tmp_path / stage / tag
         raw = run_dir / "raw"

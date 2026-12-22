@@ -149,12 +149,17 @@ VARIANTS = {
     "liftjoin": lambda depth: {"controller.lift_join_active_mean": True},
     "joinwarm3s": lambda depth: {"controller.beta_fair_join_warmup_ms": 3000.0},
     "gs600": lambda depth: {"controller.goodspeed_orig.budget_tokens": 600},
+    "llama": lambda depth: {
+        "models.target": f"{PAIR2_FOLDER}/Meta-Llama-3.1-8B-Instruct",
+        "models.draft": f"{PAIR2_FOLDER}/Llama-3.2-1B-Instruct",
+        "verification_batching.max_batch_size": 20,
+    },
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
-S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600")
+S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama")
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -182,7 +187,14 @@ RA_LIFT_DYN_X = {("fanout", 64): 9.7}
 
 # Follow-up surplus-cap & tuned baselines evaluation (s11-surplus-cap).
 S11_SMOKE_STAGES = ("s11_smoke",)
-S11_EVAL_STAGES = ("s11_core_native64", "s11_core_fanout16", "s11_dyn_fanout", "s11_dyn_native")
+S11_EVAL_STAGES = (
+    "s11_core_native64",
+    "s11_core_fanout16",
+    "s11_dyn_fanout",
+    "s11_dyn_native",
+    "s11_gs_native128",
+    "s11_llama_ra",
+)
 S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
@@ -294,6 +306,14 @@ STAGE_TAGS = {
         | {f"native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_lift_n128_tail8_sync_liftjoin_natdyn510_x7_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_beta1_n128_tail8_sync_betatuned_joinwarm3s_natdyn510_s{s}" for s in S11_DYN_SEEDS}
+    ),
+    "s11_gs_native128": (
+        {f"native_lag_n128_tail8_sync_cap20_s{s}" for s in S11_EVAL_SEEDS}
+        | {f"native_goodspeed_n128_tail8_sync_gs600_s{s}" for s in S11_EVAL_SEEDS}
+    ),
+    "s11_llama_ra": (
+        {f"native_lag_n{n}_tail8_sync_cap20_llama_s{s}" for n in (16, 64) for s in S11_DYN_SEEDS}
+        | {f"native_lift_n{n}_tail8_sync_llama_s{s}" for n in (16, 64) for s in S11_DYN_SEEDS}
     ),
 }
 # Config file of an agreement run, by the word in its tag
