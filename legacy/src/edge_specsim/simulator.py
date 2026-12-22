@@ -43,6 +43,7 @@ from .lag_rule import (
     lag_rule_hold_back_mode_setting,
     lag_rule_setting,
     lag_rule_surplus_cap_setting,
+    lift_join_active_mean_setting,
     membership_event_setting,
 )
 from .metrics import summarize_round_csv
@@ -194,6 +195,7 @@ class EdgeSpecSimulator:
         lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
         lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
+        self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
         membership_event, join_at_ms, leave_at_ms = membership_event_setting(
             sim, self.cfg.get("verification_batching", {})
         )
@@ -499,6 +501,7 @@ class EdgeSpecSimulator:
                     scale=beta_fair_cfg["scale"],
                     alpha_age=beta_fair_cfg["alpha_age"],
                     rate_window_ms=beta_fair_cfg["rate_window_ms"],
+                    join_warmup_ms=beta_fair_cfg["join_warmup_ms"],
                     join_at=self._join_at_ms,
                     leave_at=self._leave_at_ms,
                 )
@@ -519,6 +522,7 @@ class EdgeSpecSimulator:
                     f"beta_fair_ra enabled=true mode={info['controller_mode']} "
                     f"beta={info['beta']} eps={info['eps']} scale={info['scale']} "
                     f"alpha_age={info['alpha_age']} rate_window_ms={info['rate_window_ms']} "
+                    f"join_warmup_ms={info['join_warmup_ms']} "
                     f"theta={info['theta']} K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
                 )
 
@@ -1033,6 +1037,21 @@ class EdgeSpecSimulator:
             and client.client_id not in pending
         ]
 
+    def _init_joiner_active_mean_z(self, client: ClientProfile) -> None:
+        """Initialize a Target-LIFT joiner's deficit Z at the active-set mean with clean slot state."""
+        active_ids = getattr(self, "_active_client_ids", None)
+        if active_ids is None:
+            peers = [c for c in self.clients if c.client_id != client.client_id]
+        else:
+            peers = [
+                self._clients_by_id[cid]
+                for cid in sorted(active_ids)
+                if cid != client.client_id and cid in self._clients_by_id
+            ]
+        if peers:
+            client.z_queue = math.fsum(float(c.z_queue) for c in peers) / len(peers)
+            self.controller._slot_state.pop(client.client_id, None)
+
     async def _run_client(self, client: ClientProfile) -> None:
         try:
             pending = getattr(self, "_pending_joiners", None)
@@ -1042,6 +1061,8 @@ class EdgeSpecSimulator:
                     self._wake_ready_joiners()
                     await ev.wait()
                 pending.discard(client.client_id)
+                if getattr(self, "_lift_join_active_mean", False):
+                    self._init_joiner_active_mean_z(client)
                 if getattr(self, "_active_client_ids", None) is not None:
                     self._active_client_ids.add(client.client_id)
                 client.virtual_time_ms = float(
@@ -1654,6 +1675,8 @@ class EdgeSpecSimulator:
         }
         if getattr(self, "_lag_rule", None) is not None:
             payload["lag_rule_startup"] = self._lag_rule.startup_info()
+        if getattr(self, "_lift_join_active_mean", False):
+            payload["lift_join_active_mean"] = True
         if getattr(self, "_membership_event", "none") != "none":
             payload["membership_event"] = self._membership_event
         with path.open("w", encoding="utf-8") as handle:
@@ -1771,5 +1794,9 @@ class EdgeSpecSimulator:
         )
         if getattr(self, "_lag_rule", None) is not None:
             summary["lag_rule"] = self._lag_rule.summary()
+        if getattr(self, "_lift_join_active_mean", False):
+            summary["lift_join_active_mean"] = True
+        if getattr(getattr(self, "controller", None), "policy", None) == "goodspeed_orig":
+            summary["goodspeed_budget_tokens"] = int(self.controller.goodspeed_budget_tokens)
         with path.open("w", encoding="utf-8") as handle:
             json.dump(summary, handle, indent=2)

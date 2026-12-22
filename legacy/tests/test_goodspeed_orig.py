@@ -64,3 +64,16 @@ def test_per_second_goodput_penalizes_slow_rounds():
     c.observe_goodspeed_orig(types.SimpleNamespace(client_id=1), gamma=4, useful_tokens=5,
                              round_seconds=1.0)
     assert c._gs_goodput[0] == pytest.approx(10.0) and c._gs_goodput[1] == pytest.approx(5.0)
+
+
+def test_budget_600_saturates_native64_at_gamma_max():
+    # At N=64 and gamma_max=4, C_GS=100 caps sum(S_i) <= 100 (mean depth ~1.56),
+    # whereas C_GS=600 (>= 64 * 4 = 256) allows every client to draft at gamma_max=4.
+    pop = list(range(64))
+    c100 = _ctl(budget=100, gamma_max=4)
+    c600 = _ctl(budget=600, gamma_max=4)
+    alloc100 = c100._goodspeed_orig_allocation(pop)
+    alloc600 = c600._goodspeed_orig_allocation(pop)
+    assert sum(alloc100.values()) == 100
+    assert all(alloc600[cid] == 4 for cid in pop)
+    assert sum(alloc600.values()) == 256

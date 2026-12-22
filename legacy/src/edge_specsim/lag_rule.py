@@ -185,6 +185,36 @@ def lag_rule_surplus_cap_setting(
     return val
 
 
+def lift_join_active_mean_setting(controller_cfg: dict[str, Any]) -> bool:
+    """Parse optional controller.lift_join_active_mean (default false).
+
+    When true (Target-LIFT / capacity_dpp only), initializes a joiner's
+    deficit z_queue to the current active-set mean upon joiner admission.
+    """
+    cfg = controller_cfg or {}
+    raw = cfg.get("lift_join_active_mean", False)
+    if not isinstance(raw, bool):
+        raise ValueError(
+            f"controller.lift_join_active_mean must be true or false, got {raw!r}"
+        )
+    if not raw:
+        return False
+    if cfg.get("lag_rule", False) is True:
+        raise ValueError(
+            "controller.lift_join_active_mean: true requires controller.lag_rule: false"
+        )
+    if cfg.get("beta_fair_ra", False) is True:
+        raise ValueError(
+            "controller.lift_join_active_mean: true requires controller.beta_fair_ra: false"
+        )
+    policy = str(cfg.get("policy", "adaptive_ucb")).lower()
+    if policy != "capacity_dpp":
+        raise ValueError(
+            f"controller.lift_join_active_mean: true requires controller.policy: capacity_dpp, got {policy!r}"
+        )
+    return True
+
+
 def _parse_finite_float(cfg: dict[str, Any], key: str, default: float, *, strictly_positive: bool) -> float:
     raw = cfg.get(key, default)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
@@ -259,6 +289,9 @@ def beta_fair_ra_setting(
         ),
         "rate_window_ms": _parse_finite_float(
             cfg, "beta_fair_rate_window_ms", RATE_WINDOW_MS, strictly_positive=True
+        ),
+        "join_warmup_ms": _parse_finite_float(
+            cfg, "beta_fair_join_warmup_ms", 0.0, strictly_positive=False
         ),
     }
 
@@ -451,15 +484,45 @@ def compute_client_inv_rates(
     beta: float,
     eps: float,
     rate_window_ms: float = RATE_WINDOW_MS,
+    join_times: dict[int, float] | None = None,
+    join_warmup_ms: float = 0.0,
 ) -> tuple[dict[int, float], list[tuple[float, int, float]]]:
     """Sliding-window inverse rate 1 / max(r_hat_i, eps)**beta for each active client.
 
     Evicts receipt_time_ms < now - rate_window_ms and sums tokens over remaining
     entries with client_id in active_set and receipt_time_ms <= now.
+
+    When join_warmup_ms > 0, any active client within its first join_warmup_ms
+    since join_times.get(cid, 0.0) (or since t=0) uses the mean rate of
+    established active clients (or 1.0 if none are established yet).
     """
     cutoff = float(now) - float(rate_window_ms)
     kept: list[tuple[float, int, float]] = []
-    tok_by_c: dict[int, float] = {}
+    eps_f = float(eps)
+    beta_f = float(beta)
+    warmup_f = float(join_warmup_ms)
+    if warmup_f <= 0.0:
+        tok_by_c: dict[int, float] = {}
+        for entry in recent:
+            rec_t, cid, tokens = entry
+            if rec_t < cutoff:
+                continue
+            rec_f = float(rec_t)
+            cid_i = int(cid)
+            tok_f = float(tokens)
+            kept.append((rec_f, cid_i, tok_f))
+            if cid_i in active_set and rec_f <= now:
+                tok_by_c[cid_i] = tok_by_c.get(cid_i, 0.0) + tok_f
+        win_s = max(1.0, min(float(now) / 1000.0, float(rate_window_ms) / 1000.0))
+        inv_r: dict[int, float] = {}
+        for cid in active_set:
+            r_hat = tok_by_c.get(cid, 0.0) / win_s
+            r_tilde = max(r_hat, eps_f)
+            inv_r[cid] = 1.0 / (r_tilde ** beta_f)
+        return inv_r, kept
+
+    jmap = join_times or {}
+    tok_by_c = {}
     for entry in recent:
         rec_t, cid, tokens = entry
         if rec_t < cutoff:
@@ -469,14 +532,24 @@ def compute_client_inv_rates(
         tok_f = float(tokens)
         kept.append((rec_f, cid_i, tok_f))
         if cid_i in active_set and rec_f <= now:
-            tok_by_c[cid_i] = tok_by_c.get(cid_i, 0.0) + tok_f
-    win_s = max(1.0, min(float(now) / 1000.0, float(rate_window_ms) / 1000.0))
-    inv_r: dict[int, float] = {}
-    eps_f = float(eps)
-    beta_f = float(beta)
+            jt = float(jmap.get(cid_i, 0.0))
+            if rec_f >= jt:
+                tok_by_c[cid_i] = tok_by_c.get(cid_i, 0.0) + tok_f
+
+    rates: dict[int, float | None] = {}
+    for cid in sorted(active_set):
+        jt = float(jmap.get(cid, 0.0))
+        elapsed_ms = min(float(now), float(rate_window_ms), float(now) - jt)
+        if elapsed_ms >= warmup_f and elapsed_ms > 0.0:
+            rates[cid] = tok_by_c.get(cid, 0.0) / (elapsed_ms / 1000.0)
+        else:
+            rates[cid] = None
+    known = [v for v in rates.values() if v is not None]
+    mean_r = (math.fsum(known) / len(known)) if known else 1.0
+    inv_r = {}
     for cid in active_set:
-        r_hat = tok_by_c.get(cid, 0.0) / win_s
-        r_tilde = max(r_hat, eps_f)
+        r_eff = mean_r if rates[cid] is None else float(rates[cid])
+        r_tilde = max(r_eff, eps_f)
         inv_r[cid] = 1.0 / (r_tilde ** beta_f)
     return inv_r, kept
 
@@ -668,6 +741,8 @@ class LagRuleState:
         self.guard_batches = 0
         self.guard_overdue_placed = 0
         self.max_skipped = 0
+        self.surplus_cap_clamp_count = 0
+        self.surplus_cap_clipped_tokens = 0.0
         self.expired_events: list[list[float]] = []
         self.warnings: list[str] = []
 
@@ -706,8 +781,12 @@ class LagRuleState:
         if not act:
             return
         hi = self.mean_S(act, s_map) + self.surplus_cap
+        record_diag = sig is None
         for c in act:
             if s_map[c] > hi:
+                if record_diag:
+                    self.surplus_cap_clamp_count += 1
+                    self.surplus_cap_clipped_tokens += float(s_map[c] - hi)
                 s_map[c] = hi
 
     def mean_S(self, active: set[int] | None = None, sig: dict[int, float] | None = None) -> float:
@@ -1069,6 +1148,8 @@ class LagRuleState:
             "guard_batches": self.guard_batches,
             "guard_overdue_placed": self.guard_overdue_placed,
             "max_skipped": self.max_skipped,
+            "surplus_cap_clamp_count": self.surplus_cap_clamp_count,
+            "surplus_cap_clipped_tokens": self.surplus_cap_clipped_tokens,
             "expired_events": list(self.expired_events),
             "warnings": list(self.warnings),
             "final_active_set_size": len(self.active),
@@ -1100,6 +1181,7 @@ class BetaFairRAState(LagRuleState):
         scale: float = BETA_FAIR_DEFAULT_SCALE,
         alpha_age: float = BETA_FAIR_DEFAULT_ALPHA_AGE,
         rate_window_ms: float = RATE_WINDOW_MS,
+        join_warmup_ms: float = 0.0,
         join_at: dict[int, float] | None = None,
         leave_at: dict[int, float] | None = None,
         n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
@@ -1111,6 +1193,13 @@ class BetaFairRAState(LagRuleState):
             or float(rate_window_ms) <= 0.0
         ):
             raise ValueError(f"rate_window_ms must be a finite number > 0, got {rate_window_ms!r}")
+        if (
+            isinstance(join_warmup_ms, bool)
+            or not isinstance(join_warmup_ms, (int, float))
+            or not math.isfinite(float(join_warmup_ms))
+            or float(join_warmup_ms) < 0.0
+        ):
+            raise ValueError(f"join_warmup_ms must be a finite number >= 0, got {join_warmup_ms!r}")
         super().__init__(
             client_ids=client_ids,
             theta=theta,
@@ -1127,6 +1216,8 @@ class BetaFairRAState(LagRuleState):
         self.scale_beta = float(scale)
         self.alpha_age = float(alpha_age)
         self.rate_window_ms = float(rate_window_ms)
+        self.join_warmup_ms = float(join_warmup_ms)
+        self.join_time: dict[int, float] = {}
 
     def startup_info(self) -> dict[str, Any]:
         info = super().startup_info()
@@ -1140,9 +1231,37 @@ class BetaFairRAState(LagRuleState):
                 "scale": self.scale_beta,
                 "alpha_age": self.alpha_age,
                 "rate_window_ms": self.rate_window_ms,
+                "join_warmup_ms": self.join_warmup_ms,
             }
         )
         return info
+
+    def expire_idle(self, now: float) -> list[int]:
+        expired = super().expire_idle(now)
+        for c in expired:
+            self.join_time.pop(c, None)
+        return expired
+
+    def admit_joiners(self, queue: Sequence[Any], now: float) -> list[int]:
+        admitted = super().admit_joiners(queue, now)
+        for c in admitted:
+            self.join_time[c] = float(now)
+        return admitted
+
+    def commit_batch(
+        self,
+        plan: LagBatchPlan,
+        eligible: Sequence[Any],
+        actual_selected: Sequence[Any],
+    ) -> dict[str, Any]:
+        before_present = set(self.present)
+        diag = super().commit_batch(plan, eligible, actual_selected)
+        for c in plan.expired_ids:
+            self.join_time.pop(c, None)
+        for c, _lifted_s in plan.admitted_ids:
+            if c not in before_present and c in self.present:
+                self.join_time[c] = float(plan.now)
+        return diag
 
     def choose_depth(
         self,
@@ -1166,7 +1285,14 @@ class BetaFairRAState(LagRuleState):
             z = 0.0
         else:
             inv_r, pruned_recent = compute_client_inv_rates(
-                self.recent, self.active, now, self.beta, self.eps, rate_window_ms=self.rate_window_ms
+                self.recent,
+                self.active,
+                now,
+                self.beta,
+                self.eps,
+                rate_window_ms=self.rate_window_ms,
+                join_times=self.join_time,
+                join_warmup_ms=self.join_warmup_ms,
             )
             self.recent = pruned_recent
             mean_inv = math.fsum(inv_r[cid] for cid in sorted(inv_r)) / len(inv_r)
@@ -1222,6 +1348,7 @@ class BetaFairRAState(LagRuleState):
             key=lambda item: (item[0], item[1]),
         )
         admitted: list[tuple[int, float]] = []
+        sim_join_time = {c: t for c, t in self.join_time.items() if c in sim_active}
         for _t_arr, c in joiners:
             if c in sim_present:
                 continue
@@ -1229,10 +1356,18 @@ class BetaFairRAState(LagRuleState):
             sim_S[c] = lifted_s
             sim_present.add(c)
             sim_active.add(c)
+            sim_join_time[c] = float(now)
             admitted.append((c, lifted_s))
 
         inv_r, pruned_recent = compute_client_inv_rates(
-            self.recent, sim_active, now, self.beta, self.eps, rate_window_ms=self.rate_window_ms
+            self.recent,
+            sim_active,
+            now,
+            self.beta,
+            self.eps,
+            rate_window_ms=self.rate_window_ms,
+            join_times=sim_join_time,
+            join_warmup_ms=self.join_warmup_ms,
         )
         if not eligible:
             return LagBatchPlan(

@@ -385,6 +385,13 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["beta_fair_window_ms"] = ctl["beta_fair_rate_window_ms"]
     if "beta_fair_alpha_age" in ctl:
         out["beta_fair_alpha_age"] = ctl["beta_fair_alpha_age"]
+    if "beta_fair_join_warmup_ms" in ctl:
+        out["beta_fair_join_warmup_ms"] = ctl["beta_fair_join_warmup_ms"]
+    if "lift_join_active_mean" in ctl:
+        out["lift_join_active_mean"] = bool(ctl["lift_join_active_mean"])
+    gs_orig = ctl.get("goodspeed_orig")
+    if isinstance(gs_orig, dict) and "budget_tokens" in gs_orig:
+        out["goodspeed_budget_tokens"] = gs_orig["budget_tokens"]
     if "membership_event" in sim:
         out["membership_event"] = sim["membership_event"]
     try:

@@ -34,7 +34,7 @@ def _run_preflight(*args: str) -> subprocess.CompletedProcess:
 
 def test_s11_lists_match_generator_counts_and_layouts():
     generated = sl.all_lists()
-    assert len(generated) == 11
+    assert len(generated) == 18
     total = 0
     for name, expected in generated.items():
         actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
@@ -44,28 +44,36 @@ def test_s11_lists_match_generator_counts_and_layouts():
         for line in lines:
             tag = kc.tag_of(kc.split_words(line))
             assert "wait" not in tag, tag
-    assert total == 67
+    assert total == 85  # 4 smoke + 81 eval
 
     expected_slot_counts = {
         "s11_smoke_1A.txt": 1,
+        "s11_smoke_1B.txt": 1,
         "s11_smoke_2A.txt": 1,
         "s11_smoke_2B.txt": 1,
-        "s11_core_native64_1A.txt": 10,
-        "s11_core_native64_1B.txt": 10,
-        "s11_core_fanout40_1A.txt": 10,
-        "s11_core_fanout40_1B.txt": 10,
-        "s11_dyn_fanout_1A.txt": 6,
-        "s11_dyn_fanout_1B.txt": 6,
-        "s11_dyn_native_1A.txt": 6,
-        "s11_dyn_native_1B.txt": 6,
+        "s11_core_native64_1A.txt": 8,
+        "s11_core_native64_1B.txt": 7,
+        "s11_core_native64_2A.txt": 5,
+        "s11_core_native64_2B.txt": 5,
+        "s11_core_fanout16_1A.txt": 10,
+        "s11_core_fanout16_1B.txt": 10,
+        "s11_dyn_fanout_1A.txt": 9,
+        "s11_dyn_fanout_1B.txt": 9,
+        "s11_dyn_native_1A.txt": 3,
+        "s11_dyn_native_1B.txt": 3,
+        "s11_dyn_native_2A.txt": 3,
+        "s11_dyn_native_2B.txt": 3,
+        "s11_dyn_native_3A.txt": 3,
+        "s11_dyn_native_3B.txt": 3,
     }
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
 
-    # gsm8k/train LAYOUT_SMALL (116 qpc x 64) for native/64 and fanout_dyn_510s
+    # gsm8k/train LAYOUT_SMALL (116 qpc x 64) for native/64, fanout_dyn_510s, and dynsmoke
     for fname in (
-        "s11_smoke_2A.txt", "s11_smoke_2B.txt",
+        "s11_smoke_1B.txt", "s11_smoke_2A.txt", "s11_smoke_2B.txt",
         "s11_core_native64_1A.txt", "s11_core_native64_1B.txt",
+        "s11_core_native64_2A.txt", "s11_core_native64_2B.txt",
         "s11_dyn_fanout_1A.txt", "s11_dyn_fanout_1B.txt",
     ):
         for line in kc.read_list(kc.LISTS_DIR / fname):
@@ -75,7 +83,11 @@ def test_s11_lists_match_generator_counts_and_layouts():
 
     # gsm8k/train LAYOUT_LARGE (58 qpc x 128) for native_dyn_510s
     dyn_native_tags: set[str] = set()
-    for fname in ("s11_dyn_native_1A.txt", "s11_dyn_native_1B.txt"):
+    for fname in (
+        "s11_dyn_native_1A.txt", "s11_dyn_native_1B.txt",
+        "s11_dyn_native_2A.txt", "s11_dyn_native_2B.txt",
+        "s11_dyn_native_3A.txt", "s11_dyn_native_3B.txt",
+    ):
         for line in kc.read_list(kc.LISTS_DIR / fname):
             assert "--set dataset.split=train" in line, line
             assert "--set simulation.questions_per_client=58" in line, line
@@ -83,13 +95,36 @@ def test_s11_lists_match_generator_counts_and_layouts():
             dyn_native_tags.add(kc.tag_of(kc.split_words(line)))
     for seed in kc.S11_DYN_SEEDS:
         assert f"native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s{seed}" in dyn_native_tags
-    assert not any("native_lift_n128" in t for t in dyn_native_tags)
+        assert f"native_lift_n128_tail8_sync_liftjoin_natdyn510_x7_s{seed}" in dyn_native_tags
+        assert f"native_beta1_n128_tail8_sync_betatuned_joinwarm3s_natdyn510_s{seed}" in dyn_native_tags
 
-    # gsm8k/test paper_layout_for_n(40) (20 qpc x 64) for fanout/40
-    for fname in ("s11_smoke_1A.txt", "s11_core_fanout40_1A.txt", "s11_core_fanout40_1B.txt"):
+    # gsm8k/test paper_layout_for_n(16) (80 qpc x 16) for fanout/16
+    for fname in ("s11_smoke_1A.txt", "s11_core_fanout16_1A.txt", "s11_core_fanout16_1B.txt"):
         for line in kc.read_list(kc.LISTS_DIR / fname):
             assert "--set dataset.split=train" not in line, line
-            assert "--set simulation.questions_per_client=20" in line, line
+            assert "--set simulation.questions_per_client=80" in line, line
+            assert "--set simulation.population_n_max=16" in line, line
+
+    # Check goodspeed C_GS=600 in s11_core_native64 and wisp/lift_join in s11_dyn_fanout
+    native64_tags = {
+        kc.tag_of(kc.split_words(line))
+        for fn in (
+            "s11_core_native64_1A.txt", "s11_core_native64_1B.txt",
+            "s11_core_native64_2A.txt", "s11_core_native64_2B.txt",
+        )
+        for line in kc.read_list(kc.LISTS_DIR / fn)
+    }
+    for seed in kc.S11_EVAL_SEEDS:
+        assert f"native_goodspeed_n64_tail8_sync_gs600_s{seed}" in native64_tags
+
+    dyn_fanout_tags = {
+        kc.tag_of(kc.split_words(line))
+        for fn in ("s11_dyn_fanout_1A.txt", "s11_dyn_fanout_1B.txt")
+        for line in kc.read_list(kc.LISTS_DIR / fn)
+    }
+    for seed in kc.S11_DYN_SEEDS:
+        assert f"fanout_wisp_stop_n64_sync_dyn510_x10.8_s{seed}" in dyn_fanout_tags
+        assert f"fanout_lift_n64_sync_liftjoin_dyn510_x11_s{seed}" in dyn_fanout_tags
 
 
 def test_s11_seed_scoping_enforced(tmp_path):
@@ -110,17 +145,19 @@ def test_s11_seed_scoping_enforced(tmp_path):
 
 def test_check_draft_overlap_supports_s11_stages(tmp_path):
     for stage, tag in (
-        ("s11_smoke", "fanout_lag_n40_sync_cap20_s3300"),
-        ("s11_smoke", "native_wisp_stop_n64_tail8_sync_x10.8_s3300"),
+        ("s11_smoke", "fanout_lag_n16_sync_cap20_s3300"),
+        ("s11_smoke", "native_goodspeed_n64_tail8_sync_gs600_s3300"),
         ("s11_core_native64", "native_beta1_n64_tail8_sync_betatuned_s3301"),
+        ("s11_dyn_fanout", "fanout_lift_n64_sync_liftjoin_dyn510_x11_s3301"),
         ("s11_dyn_native", "native_lag_n128_tail8_sync_cap20_natdyn510_s3301"),
         ("s11_dyn_native", "native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s3301"),
+        ("s11_dyn_native", "native_beta1_n128_tail8_sync_betatuned_joinwarm3s_natdyn510_s3301"),
     ):
         run_dir = tmp_path / stage / tag
         raw = run_dir / "raw"
         art = raw / f"{tag}_artifacts"
         art.mkdir(parents=True)
-        sched = "wisp" if "wisp_stop" in tag else "capacity_knapsack"
+        sched = "wisp" if "wisp_stop" in tag else ("fcfs" if "goodspeed" in tag else "capacity_knapsack")
         cfg = {"verification_batching": {"scheduler": sched, "wait_for_all_drafts": True}}
         (raw / f"{tag}.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
         (art / "run_config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -137,7 +174,15 @@ def test_check_draft_overlap_supports_s11_stages(tmp_path):
 
 
 def test_package_runs_s11_sanity_keys_no_outcome_words():
-    for key in ("surplus_cap", "beta_fair_scale", "beta_fair_window_ms", "beta_fair_alpha_age"):
+    for key in (
+        "surplus_cap",
+        "beta_fair_scale",
+        "beta_fair_window_ms",
+        "beta_fair_alpha_age",
+        "beta_fair_join_warmup_ms",
+        "lift_join_active_mean",
+        "goodspeed_budget_tokens",
+    ):
         assert not any(w in key for w in OUTCOME_WORDS), key
 
 
@@ -171,4 +216,4 @@ def test_wisp_stop_initializes_cleanly_with_native_dyn_510s():
     assert len(join_at) == 112 and len(leave_at) == 96
 
     r = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native")
-    assert r.returncode == 0 and "PREFLIGHT OK (12 runs)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "PREFLIGHT OK (18 runs)" in r.stdout, r.stdout + r.stderr

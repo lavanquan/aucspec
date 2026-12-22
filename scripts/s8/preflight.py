@@ -441,7 +441,7 @@ class Preflight:
         is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES or stage in kc.S11_SMOKE_STAGES
         is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native")
         use_train_layout = is_dyn or stage in ("ra_core_native", "ra_native_smoke", "s11_core_native64") or (
-            stage == "s11_smoke" and mode == "native"
+            stage == "s11_smoke" and (mode == "native" or "dynsmoke" in kc.tag_words(m))
         )
         if m["lag"] and not (is_lag_stage or is_ra_stage or is_s11_stage):
             p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES + kc.RA_STAGES + kc.S11_STAGES)}")
@@ -461,6 +461,8 @@ class Preflight:
         if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
             if is_s11_stage and arm == "wisp_stop":
                 x = kc.S11_WISP_TUNED_X.get((mode, n))
+            elif is_s11_stage and arm == "lift":
+                x = kc.S11_LIFT_CONST_X.get((mode, n))
             elif is_dyn and arm == "lift":
                 x = kc.RA_LIFT_DYN_X.get((mode, n))
             elif (is_lag_stage or is_ra_stage) and arm == "lift":

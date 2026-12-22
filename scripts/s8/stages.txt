@@ -56,9 +56,12 @@ ra_core_native         4  native  16:00:00  go      ra_core_native_4A.txt    ra_
 ra_wisp_diag           1  fanout  08:00:00  go      ra_wisp_diag_1A.txt      ra_wisp_diag_1B.txt
 ra_fanout_dyn          1  fanout  10:00:00  go      ra_fanout_dyn_1A.txt     ra_fanout_dyn_1B.txt
 # Follow-up surplus-cap & tuned baselines evaluation (s11-surplus-cap).
-s11_smoke              1  fanout  00:30:00  open    s11_smoke_1A.txt         -
+s11_smoke              1  fanout  00:30:00  open    s11_smoke_1A.txt         s11_smoke_1B.txt
 s11_smoke              2  native  00:30:00  open    s11_smoke_2A.txt         s11_smoke_2B.txt
-s11_core_native64      1  native  14:00:00  go      s11_core_native64_1A.txt s11_core_native64_1B.txt
-s11_core_fanout40      1  fanout  08:00:00  go      s11_core_fanout40_1A.txt s11_core_fanout40_1B.txt
-s11_dyn_fanout         1  fanout  12:00:00  go      s11_dyn_fanout_1A.txt    s11_dyn_fanout_1B.txt
-s11_dyn_native         1  native  14:00:00  go      s11_dyn_native_1A.txt    s11_dyn_native_1B.txt
+s11_core_native64      1  native  10:00:00  go      s11_core_native64_1A.txt s11_core_native64_1B.txt
+s11_core_native64      2  native  08:00:00  go      s11_core_native64_2A.txt s11_core_native64_2B.txt
+s11_core_fanout16      1  fanout  08:00:00  go      s11_core_fanout16_1A.txt s11_core_fanout16_1B.txt
+s11_dyn_fanout         1  fanout  14:00:00  go      s11_dyn_fanout_1A.txt    s11_dyn_fanout_1B.txt
+s11_dyn_native         1  native  10:00:00  go      s11_dyn_native_1A.txt    s11_dyn_native_1B.txt
+s11_dyn_native         2  native  10:00:00  go      s11_dyn_native_2A.txt    s11_dyn_native_2B.txt
+s11_dyn_native         3  native  10:00:00  go      s11_dyn_native_3A.txt    s11_dyn_native_3B.txt

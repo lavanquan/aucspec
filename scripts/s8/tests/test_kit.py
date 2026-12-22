@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (561 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (579 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (561 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (579 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (660 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (678 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -94,12 +94,12 @@ def test_shipped_lists_follow_the_stage_table():
         "lag_fanout_smoke": 1, "lag_native_smoke": 1, "lag_fanout_eval": 66, "lag_native_eval": 21,
         "ra_fanout_smoke": 2, "ra_native_smoke": 1, "ra_core_fanout": 66, "ra_core_native": 64,
         "ra_wisp_diag": 12, "ra_fanout_dyn": 9,
-        "s11_smoke": 3, "s11_core_native64": 20, "s11_core_fanout40": 20,
-        "s11_dyn_fanout": 12, "s11_dyn_native": 12}
+        "s11_smoke": 4, "s11_core_native64": 25, "s11_core_fanout16": 20,
+        "s11_dyn_fanout": 18, "s11_dyn_native": 18}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 67
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 85
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1018,7 +1018,10 @@ def test_values_of_the_words():
                 "controller.beta_fair_rate_window_ms": 60000.0,
                 "controller.beta_fair_alpha_age": 0.1,
             },
-            "natdyn510": {"simulation.membership_event": "native_dyn_510s"}}
+            "natdyn510": {"simulation.membership_event": "native_dyn_510s"},
+            "liftjoin": {"controller.lift_join_active_mean": True},
+            "joinwarm3s": {"controller.beta_fair_join_warmup_ms": 3000.0},
+            "gs600": {"controller.goodspeed_orig.budget_tokens": 600}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])

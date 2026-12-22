@@ -510,3 +510,39 @@ def test_lift_active_client_mask_for_relative_z():
     assert math.isclose(ctrl.capacity_dpp_gamma_z(clients[0]), 10.0 - 15.0, abs_tol=1e-12)
     assert math.isclose(ctrl.capacity_dpp_gamma_z(clients[1]), 20.0 - 15.0, abs_tol=1e-12)
 
+
+def test_lift_join_active_mean_setting_and_joiner_z_init():
+    from edge_specsim.lag_rule import lift_join_active_mean_setting
+
+    assert lift_join_active_mean_setting({}) is False
+    assert lift_join_active_mean_setting({"lift_join_active_mean": False}) is False
+    assert lift_join_active_mean_setting({"lift_join_active_mean": True, "policy": "capacity_dpp"}) is True
+
+    with pytest.raises(ValueError, match="lift_join_active_mean must be true or false"):
+        lift_join_active_mean_setting({"lift_join_active_mean": "true"})
+    with pytest.raises(ValueError, match="lag_rule: false"):
+        lift_join_active_mean_setting({"lift_join_active_mean": True, "policy": "capacity_dpp", "lag_rule": True})
+    with pytest.raises(ValueError, match="beta_fair_ra: false"):
+        lift_join_active_mean_setting({"lift_join_active_mean": True, "policy": "capacity_dpp", "beta_fair_ra": True})
+    with pytest.raises(ValueError, match="capacity_dpp"):
+        lift_join_active_mean_setting({"lift_join_active_mean": True, "policy": "wisp"})
+
+    # Verify _init_joiner_active_mean_z sets joiner's z_queue to active-set mean and clears _slot_state
+    sim = EdgeSpecSimulator.__new__(EdgeSpecSimulator)
+    sim.clients = [_make_client(i) for i in range(4)]
+    sim._clients_by_id = {c.client_id: c for c in sim.clients}
+    sim.clients[0].z_queue = 12.0
+    sim.clients[1].z_queue = 24.0
+    sim.clients[2].z_queue = 0.0   # joiner
+    sim.clients[3].z_queue = 999.0  # inactive
+    sim._active_client_ids = {0, 1}
+    sim.controller = OnlineController([0, 1, 2, 3, 4], V=1100.0, min_tps=11.0, server_price_scale=0.02, policy="capacity_dpp")
+    sim.controller._slot_state[2] = (5, 0.0, 0)
+
+    sim._init_joiner_active_mean_z(sim.clients[2])
+    assert math.isclose(sim.clients[2].z_queue, 18.0, abs_tol=1e-12)
+    assert 2 not in sim.controller._slot_state
+    # Subsequent observe_completion starts cleanly from z_queue=18.0
+    sim.controller.observe_completion(sim.clients[2], client_receive_ms=150100.0, useful_tokens=2)
+    assert sim.controller._slot_state[2][1] == pytest.approx(18.0)
+

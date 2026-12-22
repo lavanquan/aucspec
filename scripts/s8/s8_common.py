@@ -146,12 +146,15 @@ VARIANTS = {
         "controller.beta_fair_alpha_age": 0.1,
     },
     "natdyn510": lambda depth: {"simulation.membership_event": "native_dyn_510s"},
+    "liftjoin": lambda depth: {"controller.lift_join_active_mean": True},
+    "joinwarm3s": lambda depth: {"controller.beta_fair_join_warmup_ms": 3000.0},
+    "gs600": lambda depth: {"controller.goodspeed_orig.budget_tokens": 600},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
-S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510")
+S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600")
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -179,12 +182,13 @@ RA_LIFT_DYN_X = {("fanout", 64): 9.7}
 
 # Follow-up surplus-cap & tuned baselines evaluation (s11-surplus-cap).
 S11_SMOKE_STAGES = ("s11_smoke",)
-S11_EVAL_STAGES = ("s11_core_native64", "s11_core_fanout40", "s11_dyn_fanout", "s11_dyn_native")
+S11_EVAL_STAGES = ("s11_core_native64", "s11_core_fanout16", "s11_dyn_fanout", "s11_dyn_native")
 S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
-S11_WISP_TUNED_X = {("native", 64): 10.8, ("native", 128): 10.8}
+S11_WISP_TUNED_X = {("native", 64): 10.8, ("fanout", 64): 10.8, ("native", 128): 10.8}
+S11_LIFT_CONST_X = {("fanout", 64): 11.0, ("native", 128): 7.0}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -257,33 +261,39 @@ STAGE_TAGS = {
     ),
     # Follow-up surplus-cap & tuned baselines evaluation (s11-surplus-cap)
     "s11_smoke": {
-        "fanout_lag_n40_sync_cap20_s3300",
-        "native_wisp_stop_n64_tail8_sync_x10.8_s3300",
-        "native_beta1_n64_tail8_sync_betatuned_s3300",
+        "fanout_lag_n16_sync_cap20_s3300",
+        "fanout_lift_n64_sync_liftjoin_dynsmoke_x11_s3300",
+        "native_goodspeed_n64_tail8_sync_gs600_s3300",
+        "native_beta1_n64_tail8_sync_betatuned_joinwarm3s_s3300",
     },
     "s11_core_native64": (
         {f"native_lag_n64_tail8_sync_s{s}" for s in S11_EVAL_SEEDS}
         | {f"native_lag_n64_tail8_sync_cap20_s{s}" for s in S11_EVAL_SEEDS}
         | {f"native_beta1_n64_tail8_sync_betatuned_s{s}" for s in S11_EVAL_SEEDS}
         | {f"native_wisp_stop_n64_tail8_sync_x10.8_s{s}" for s in S11_EVAL_SEEDS}
+        | {f"native_goodspeed_n64_tail8_sync_gs600_s{s}" for s in S11_EVAL_SEEDS}
     ),
-    "s11_core_fanout40": (
-        {f"fanout_lag_n40_sync_s{s}" for s in S11_EVAL_SEEDS}
-        | {f"fanout_lag_n40_sync_cap20_s{s}" for s in S11_EVAL_SEEDS}
-        | {f"fanout_beta1_n40_sync_betatuned_s{s}" for s in S11_EVAL_SEEDS}
-        | {f"fanout_beta1_n40_sync_beta1e5_s{s}" for s in S11_EVAL_SEEDS}
+    "s11_core_fanout16": (
+        {f"fanout_lag_n16_sync_s{s}" for s in S11_EVAL_SEEDS}
+        | {f"fanout_lag_n16_sync_cap20_s{s}" for s in S11_EVAL_SEEDS}
+        | {f"fanout_beta1_n16_sync_betatuned_s{s}" for s in S11_EVAL_SEEDS}
+        | {f"fanout_beta1_n16_sync_beta1e5_s{s}" for s in S11_EVAL_SEEDS}
     ),
     "s11_dyn_fanout": (
         {f"fanout_lag_n64_sync_dyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"fanout_lag_n64_sync_cap20_dyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"fanout_beta1_n64_sync_beta1e5_dyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"fanout_beta1_n64_sync_betatuned_dyn510_s{s}" for s in S11_DYN_SEEDS}
+        | {f"fanout_wisp_stop_n64_sync_dyn510_x10.8_s{s}" for s in S11_DYN_SEEDS}
+        | {f"fanout_lift_n64_sync_liftjoin_dyn510_x11_s{s}" for s in S11_DYN_SEEDS}
     ),
     "s11_dyn_native": (
         {f"native_lag_n128_tail8_sync_natdyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_lag_n128_tail8_sync_cap20_natdyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_beta1_n128_tail8_sync_beta1e5_natdyn510_s{s}" for s in S11_DYN_SEEDS}
         | {f"native_wisp_stop_n128_tail8_sync_natdyn510_x10.8_s{s}" for s in S11_DYN_SEEDS}
+        | {f"native_lift_n128_tail8_sync_liftjoin_natdyn510_x7_s{s}" for s in S11_DYN_SEEDS}
+        | {f"native_beta1_n128_tail8_sync_betatuned_joinwarm3s_natdyn510_s{s}" for s in S11_DYN_SEEDS}
     ),
 }
 # Config file of an agreement run, by the word in its tag

@@ -58,6 +58,7 @@ def test_beta_fair_ra_setting_default_off_and_validation():
         "scale": 1000.0,
         "alpha_age": 1.0,
         "rate_window_ms": 10000.0,
+        "join_warmup_ms": 0.0,
     }
 
     custom = {
@@ -68,6 +69,7 @@ def test_beta_fair_ra_setting_default_off_and_validation():
         "beta_fair_scale": 600000.0,
         "beta_fair_alpha_age": 0.1,
         "beta_fair_rate_window_ms": 60000.0,
+        "beta_fair_join_warmup_ms": 3000.0,
     }
     assert beta_fair_ra_setting(custom, _valid_batching()) == {
         "beta": 2.0,
@@ -75,6 +77,7 @@ def test_beta_fair_ra_setting_default_off_and_validation():
         "scale": 600000.0,
         "alpha_age": 0.1,
         "rate_window_ms": 60000.0,
+        "join_warmup_ms": 3000.0,
     }
 
     with pytest.raises(ValueError, match="beta_fair_ra must be true or false"):
@@ -99,6 +102,10 @@ def test_beta_fair_ra_setting_default_off_and_validation():
         beta_fair_ra_setting({**cfg, "beta_fair_rate_window_ms": 0.0}, _valid_batching())
     with pytest.raises(ValueError, match="beta_fair_rate_window_ms"):
         beta_fair_ra_setting({**cfg, "beta_fair_rate_window_ms": True}, _valid_batching())
+    with pytest.raises(ValueError, match="beta_fair_join_warmup_ms"):
+        beta_fair_ra_setting({**cfg, "beta_fair_join_warmup_ms": -1.0}, _valid_batching())
+    with pytest.raises(ValueError, match="beta_fair_join_warmup_ms"):
+        beta_fair_ra_setting({**cfg, "beta_fair_join_warmup_ms": True}, _valid_batching())
 
 
 def test_compute_client_inv_rates_eviction_and_floor():
@@ -280,3 +287,69 @@ def test_beta1_ra_configurable_window_scale_alpha_age_and_r014():
     assert len(plan.admitted_ids) == 1 and plan.admitted_ids[0][0] == 0
     st_60s.commit_batch(plan, [r0], plan.selected)
     assert 0 in st_60s.active and 0 in st_60s.present
+
+
+def test_beta1_ra_join_warmup_uses_active_mean_then_own_rate():
+    # Established clients 0 and 1 have rates 10 tok/s and 6 tok/s over 60 s -> mean = 8 tok/s.
+    # Joiner 2 joins at t=150000 ms with join_warmup_ms=3000.0.
+    st = BetaFairRAState(
+        client_ids=[0, 1, 2],
+        theta=2.15,
+        gmax=4,
+        budget=100,
+        bmax=32,
+        client_draft_profiles={0: (5.0, 20.0), 1: (5.0, 20.0), 2: (5.0, 20.0)},
+        beta=1.0,
+        eps=1.0,
+        scale=600000.0,
+        alpha_age=0.1,
+        rate_window_ms=60000.0,
+        join_warmup_ms=3000.0,
+        join_at={2: 150000.0},
+    )
+    assert st.startup_info()["join_warmup_ms"] == 3000.0
+    assert st.summary()["join_warmup_ms"] == 3000.0
+
+    # Feed established receipts inside (90000, 150000]
+    st.on_receipt(0, n_tok=600.0, rec_t=140000.0, arrival_ms=139990.0, uplink_ms=5.0)
+    st.on_receipt(1, n_tok=360.0, rec_t=140000.0, arrival_ms=139990.0, uplink_ms=5.0)
+    st.in_flight[0] = True
+    st.in_flight[1] = True
+
+    # Admit joiner 2 at t=150000 via plan_batch + commit_batch
+    r2 = _req(2, arrival=150000.0, gamma=4, phi=3.0)
+    plan = st.plan_batch([r2], now=150000.0, budget=100, bmax=32, knapsack_fn=_knapsack_fn())
+    assert [cid for cid, _ in plan.admitted_ids] == [2]
+    st.commit_batch(plan, [r2], plan.selected)
+    assert st.join_time[2] == 150000.0
+
+    # At t=151000 ms (1s < 3s warmup), joiner 2 has 0 tokens -> gets mean_r = (10+6)/2 = 8 -> inv2 = 1/8 = 0.125
+    # inv0 = 0.1, inv1 = 1/6, inv2 = 0.125; mean_inv = (0.1 + 1/6 + 0.125) / 3
+    inv_warm, _ = compute_client_inv_rates(
+        st.recent, st.active, now=151000.0, beta=1.0, eps=1.0,
+        rate_window_ms=60000.0, join_times=st.join_time, join_warmup_ms=3000.0,
+    )
+    assert math.isclose(inv_warm[0], 1.0 / 10.0, rel_tol=1e-12)
+    assert math.isclose(inv_warm[1], 1.0 / 6.0, rel_tol=1e-12)
+    assert math.isclose(inv_warm[2], 1.0 / 8.0, rel_tol=1e-12)
+    # Without warmup (default 0.0), joiner 2 would have inv=1/eps=1.0
+    inv_nowarm, _ = compute_client_inv_rates(
+        st.recent, st.active, now=151000.0, beta=1.0, eps=1.0,
+        rate_window_ms=60000.0, join_times=st.join_time, join_warmup_ms=0.0,
+    )
+    assert math.isclose(inv_nowarm[2], 1.0, rel_tol=1e-12)
+
+    # Give joiner 2 15 tokens at t=152000; at t=153000 (3s >= warmup), own rate = 15 / 3 = 5 -> inv2 = 0.2
+    st.on_receipt(2, n_tok=15.0, rec_t=152000.0, arrival_ms=151990.0, uplink_ms=5.0)
+    st.in_flight[2] = True
+    inv_post, _ = compute_client_inv_rates(
+        st.recent, st.active, now=153000.0, beta=1.0, eps=1.0,
+        rate_window_ms=60000.0, join_times=st.join_time, join_warmup_ms=3000.0,
+    )
+    assert math.isclose(inv_post[2], 1.0 / 5.0, rel_tol=1e-12)
+
+    # Expiry clears join_time so a returning client gets a fresh join timestamp
+    st.in_flight[2] = False
+    st.idle_since[2] = 153000.0
+    st.expire_idle(156000.0)
+    assert 2 not in st.join_time
