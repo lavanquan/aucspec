@@ -16,6 +16,7 @@ SEEDS_SMOKE = kc.S11_SMOKE_SEEDS
 SEEDS_EVAL = kc.S11_EVAL_SEEDS
 SEEDS_DYN = kc.S11_DYN_SEEDS
 SEEDS_G12 = kc.S11_G12_SEEDS
+SEEDS_G3 = kc.S11_G3_SEEDS
 
 # Each arm entry is (arm_kind, tag_words, x_mode)
 # x_mode: "paper" | "wisp_tuned" | "lift_const"
@@ -70,6 +71,10 @@ ARMS_G2_FANOUT64 = [
     ("lag", ("sync", "cap20"), "paper"),
     ("beta1", ("sync", "betatuned"), "paper"),
 ]
+ARMS_G3_DYNFAIR = [
+    ("lag", ("sync", "cap20", "dyn510"), "paper"),
+    ("beta1", ("sync", "betatuned", "joinwarm3s", "dyn510"), "paper"),
+]
 
 # (stage, job_num) -> (mode, n, seeds, arms, window_kind)
 # Every seed keeps all its arms inside the SAME SLURM job (strict in-job pairing).
@@ -90,6 +95,7 @@ S11_JOBS: dict[
     ("s11_gs_native128", 1): ("native", 128, SEEDS_EVAL, ARMS_GS_NATIVE128, "std"),
     ("s11_g1_fanout40", 1): ("fanout", 40, SEEDS_G12, ARMS_G1_FANOUT40, "std"),
     ("s11_g2_fanout64", 1): ("fanout", 64, SEEDS_G12, ARMS_G2_FANOUT64, "std"),
+    ("s11_g3_dynfair", 1): ("fanout", 64, SEEDS_G3, ARMS_G3_DYNFAIR, "dyn"),
 }
 
 

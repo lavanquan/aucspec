@@ -198,12 +198,14 @@ S11_EVAL_STAGES = (
     "s11_dyn_native_cyc",
     "s11_g1_fanout40",
     "s11_g2_fanout64",
+    "s11_g3_dynfair",
 )
 S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
 S11_G12_SEEDS = (3401, 3402, 3403, 3404, 3405)
+S11_G3_SEEDS = (3501, 3502, 3503)
 S11_WISP_TUNED_X = {("native", 64): 10.8, ("fanout", 64): 10.8, ("native", 128): 10.8}
 S11_LIFT_CONST_X = {("fanout", 64): 11.0, ("native", 128): 7.0}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
@@ -342,6 +344,10 @@ STAGE_TAGS = {
         {f"fanout_lag_n64_sync_s{s}" for s in S11_G12_SEEDS}
         | {f"fanout_lag_n64_sync_cap20_s{s}" for s in S11_G12_SEEDS}
         | {f"fanout_beta1_n64_sync_betatuned_s{s}" for s in S11_G12_SEEDS}
+    ),
+    "s11_g3_dynfair": (
+        {f"fanout_lag_n64_sync_cap20_dyn510_s{s}" for s in S11_G3_SEEDS}
+        | {f"fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510_s{s}" for s in S11_G3_SEEDS}
     ),
 }
 # Config file of an agreement run, by the word in its tag

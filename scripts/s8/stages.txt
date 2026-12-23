@@ -73,3 +73,4 @@ s11_dyn_native_cyc     2  native  10:00:00  go      s11_dyn_native_cyc_2A.txt   
 s11_dyn_native_cyc     3  native  10:00:00  go      s11_dyn_native_cyc_3A.txt        s11_dyn_native_cyc_3B.txt
 s11_g1_fanout40        1  fanout  06:00:00  go      s11_g1_fanout40_1A.txt   s11_g1_fanout40_1B.txt
 s11_g2_fanout64        1  fanout  06:00:00  go      s11_g2_fanout64_1A.txt   s11_g2_fanout64_1B.txt
+s11_g3_dynfair         1  fanout  06:00:00  go      s11_g3_dynfair_1A.txt    s11_g3_dynfair_1B.txt
