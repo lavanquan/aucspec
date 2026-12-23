@@ -71,3 +71,5 @@ s11_dyn_native_cyc_smoke  1  native  00:30:00  open    s11_dyn_native_cyc_smoke_
 s11_dyn_native_cyc     1  native  10:00:00  go      s11_dyn_native_cyc_1A.txt        s11_dyn_native_cyc_1B.txt
 s11_dyn_native_cyc     2  native  10:00:00  go      s11_dyn_native_cyc_2A.txt        s11_dyn_native_cyc_2B.txt
 s11_dyn_native_cyc     3  native  10:00:00  go      s11_dyn_native_cyc_3A.txt        s11_dyn_native_cyc_3B.txt
+s11_g1_fanout40        1  fanout  06:00:00  go      s11_g1_fanout40_1A.txt   s11_g1_fanout40_1B.txt
+s11_g2_fanout64        1  fanout  06:00:00  go      s11_g2_fanout64_1A.txt   s11_g2_fanout64_1B.txt

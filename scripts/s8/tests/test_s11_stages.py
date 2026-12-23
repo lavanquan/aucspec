@@ -34,7 +34,7 @@ def _run_preflight(*args: str) -> subprocess.CompletedProcess:
 
 def test_s11_lists_match_generator_counts_and_layouts():
     generated = sl.all_lists()
-    assert len(generated) == 30
+    assert len(generated) == 34
     total = 0
     for name, expected in generated.items():
         actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_s11_lists_match_generator_counts_and_layouts():
         for line in lines:
             tag = kc.tag_of(kc.split_words(line))
             assert "wait" not in tag, tag
-    assert total == 127  # 6 smoke + 121 eval
+    assert total == 162  # 6 smoke + 156 eval
 
     expected_slot_counts = {
         "s11_smoke_1A.txt": 1,
@@ -77,6 +77,10 @@ def test_s11_lists_match_generator_counts_and_layouts():
         "s11_dyn_native_cyc_2B.txt": 3,
         "s11_dyn_native_cyc_3A.txt": 3,
         "s11_dyn_native_cyc_3B.txt": 3,
+        "s11_g1_fanout40_1A.txt": 10,
+        "s11_g1_fanout40_1B.txt": 10,
+        "s11_g2_fanout64_1A.txt": 8,
+        "s11_g2_fanout64_1B.txt": 7,
     }
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
@@ -312,3 +316,70 @@ def test_s11_dyn_native_cyc_stages_counts_pairing_and_preflight():
 
     r_eval = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native_cyc")
     assert r_eval.returncode == 0 and "PREFLIGHT OK (18 runs)" in r_eval.stdout, r_eval.stdout + r_eval.stderr
+
+
+def test_s11_g1_g2_fanout_stages_counts_pairing_and_preflight(tmp_path):
+    # s11_g1_fanout40: 1 job, 20 runs (10A/10B), 4 arms x 5 seeds (3401..3405), gsm8k/test 20 qpc x 64
+    g1_a = kc.read_list(kc.LISTS_DIR / "s11_g1_fanout40_1A.txt")
+    g1_b = kc.read_list(kc.LISTS_DIR / "s11_g1_fanout40_1B.txt")
+    assert len(g1_a) == 10 and len(g1_b) == 10
+    g1_tags: set[str] = set()
+    g1_seed_arms: dict[int, set[str]] = {}
+    for line in g1_a + g1_b:
+        assert "--set dataset.split=train" not in line, line
+        assert "--set simulation.questions_per_client=20" in line, line
+        assert "--set simulation.population_n_max=64" in line, line
+        assert "--cells 6.3:40" in line, line
+        words = kc.split_words(line)
+        tag = kc.tag_of(words)
+        g1_tags.add(tag)
+        seed = int(kc.option_values(words, "--seeds")[0])
+        g1_seed_arms.setdefault(seed, set()).add(tag.removesuffix(f"_s{seed}"))
+    assert g1_tags == kc.STAGE_TAGS["s11_g1_fanout40"]
+    assert set(g1_seed_arms) == set(kc.S11_G12_SEEDS)
+    for seed, arms in g1_seed_arms.items():
+        assert arms == {
+            "fanout_lag_n40_sync",
+            "fanout_lag_n40_sync_cap20",
+            "fanout_lag_n40_sync_holdnever",
+            "fanout_beta1_n40_sync_betatuned",
+        }, (seed, arms)
+
+    # s11_g2_fanout64: 1 job, 15 runs (8A/7B), 3 arms x 5 seeds (3401..3405), gsm8k/test 20 qpc x 64
+    g2_a = kc.read_list(kc.LISTS_DIR / "s11_g2_fanout64_1A.txt")
+    g2_b = kc.read_list(kc.LISTS_DIR / "s11_g2_fanout64_1B.txt")
+    assert len(g2_a) == 8 and len(g2_b) == 7
+    g2_tags: set[str] = set()
+    g2_seed_arms: dict[int, set[str]] = {}
+    for line in g2_a + g2_b:
+        assert "--set dataset.split=train" not in line, line
+        assert "--set simulation.questions_per_client=20" in line, line
+        assert "--set simulation.population_n_max=64" in line, line
+        assert "--cells 5.1:64" in line, line
+        words = kc.split_words(line)
+        tag = kc.tag_of(words)
+        g2_tags.add(tag)
+        seed = int(kc.option_values(words, "--seeds")[0])
+        g2_seed_arms.setdefault(seed, set()).add(tag.removesuffix(f"_s{seed}"))
+    assert g2_tags == kc.STAGE_TAGS["s11_g2_fanout64"]
+    assert set(g2_seed_arms) == set(kc.S11_G12_SEEDS)
+    for seed, arms in g2_seed_arms.items():
+        assert arms == {
+            "fanout_lag_n64_sync",
+            "fanout_lag_n64_sync_cap20",
+            "fanout_beta1_n64_sync_betatuned",
+        }, (seed, arms)
+
+    # Seed scoping: reject s3301 in s11_g1_fanout40
+    lists = tmp_path / "lists"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    p = lists / "s11_g1_fanout40_1A.txt"
+    p.write_text(p.read_text().replace("_s3401", "_s3301").replace("--seeds 3401", "--seeds 3301"), encoding="utf-8")
+    r_bad = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_g1_fanout40", "--lists-dir", str(lists))
+    assert r_bad.returncode == 1 and "PREFLIGHT FAILED" in r_bad.stdout
+
+    r_g1 = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_g1_fanout40")
+    assert r_g1.returncode == 0 and "PREFLIGHT OK (20 runs)" in r_g1.stdout, r_g1.stdout + r_g1.stderr
+
+    r_g2 = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_g2_fanout64")
+    assert r_g2.returncode == 0 and "PREFLIGHT OK (15 runs)" in r_g2.stdout, r_g2.stdout + r_g2.stderr

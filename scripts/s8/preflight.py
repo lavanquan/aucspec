@@ -553,6 +553,8 @@ class Preflight:
             allowed_seeds = kc.S11_SMOKE_SEEDS
         elif stage in ("s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc", "s11_llama_ra"):
             allowed_seeds = kc.S11_DYN_SEEDS
+        elif stage in ("s11_g1_fanout40", "s11_g2_fanout64"):
+            allowed_seeds = kc.S11_G12_SEEDS
         elif is_s11_stage:
             allowed_seeds = kc.S11_EVAL_SEEDS
         else:
