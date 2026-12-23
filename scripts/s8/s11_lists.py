@@ -47,6 +47,9 @@ ARMS_DYN_NATIVE = [
     ("lift", ("sync", "liftjoin", "natdyn510"), "lift_const"),
     ("beta1", ("sync", "betatuned", "joinwarm3s", "natdyn510"), "paper"),
 ]
+ARMS_DYN_NATIVE_CYC = [
+    (arm, (*words, "cyc"), x_mode) for arm, words, x_mode in ARMS_DYN_NATIVE
+]
 ARMS_GS_NATIVE128 = [
     ("lag", ("sync", "cap20"), "paper"),
     ("goodspeed", ("sync", "gs600"), "paper"),
@@ -69,6 +72,9 @@ S11_JOBS: dict[
     ("s11_dyn_native", 1): ("native", 128, (SEEDS_DYN[0],), ARMS_DYN_NATIVE, "dyn"),
     ("s11_dyn_native", 2): ("native", 128, (SEEDS_DYN[1],), ARMS_DYN_NATIVE, "dyn"),
     ("s11_dyn_native", 3): ("native", 128, (SEEDS_DYN[2],), ARMS_DYN_NATIVE, "dyn"),
+    ("s11_dyn_native_cyc", 1): ("native", 128, (SEEDS_DYN[0],), ARMS_DYN_NATIVE_CYC, "dyn"),
+    ("s11_dyn_native_cyc", 2): ("native", 128, (SEEDS_DYN[1],), ARMS_DYN_NATIVE_CYC, "dyn"),
+    ("s11_dyn_native_cyc", 3): ("native", 128, (SEEDS_DYN[2],), ARMS_DYN_NATIVE_CYC, "dyn"),
     ("s11_gs_native128", 1): ("native", 128, SEEDS_EVAL, ARMS_GS_NATIVE128, "std"),
 }
 
@@ -165,6 +171,16 @@ def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
     out["s11_smoke_2B.txt"] = (
         format_line(
             reference, "native", 64, "beta1", ("sync", "betatuned", "joinwarm3s"), "paper", SEEDS_SMOKE[0], window_kind="smoke"
+        ) + "\n"
+    )
+    out["s11_dyn_native_cyc_smoke_1A.txt"] = (
+        format_line(
+            reference, "native", 128, "lag", ("sync", "cap20", "natdyn510", "cyc"), "paper", SEEDS_SMOKE[0], window_kind="smoke"
+        ) + "\n"
+    )
+    out["s11_dyn_native_cyc_smoke_1B.txt"] = (
+        format_line(
+            reference, "native", 128, "lift", ("sync", "liftjoin", "natdyn510", "cyc"), "lift_const", SEEDS_SMOKE[0], window_kind="smoke"
         ) + "\n"
     )
     for (stage, job_num), (mode, n, seeds, arms, window_kind) in S11_JOBS.items():

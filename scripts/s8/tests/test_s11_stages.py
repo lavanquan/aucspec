@@ -34,7 +34,7 @@ def _run_preflight(*args: str) -> subprocess.CompletedProcess:
 
 def test_s11_lists_match_generator_counts_and_layouts():
     generated = sl.all_lists()
-    assert len(generated) == 22
+    assert len(generated) == 30
     total = 0
     for name, expected in generated.items():
         actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_s11_lists_match_generator_counts_and_layouts():
         for line in lines:
             tag = kc.tag_of(kc.split_words(line))
             assert "wait" not in tag, tag
-    assert total == 107  # 4 smoke + 103 eval
+    assert total == 127  # 6 smoke + 121 eval
 
     expected_slot_counts = {
         "s11_smoke_1A.txt": 1,
@@ -69,6 +69,14 @@ def test_s11_lists_match_generator_counts_and_layouts():
         "s11_gs_native128_1B.txt": 5,
         "s11_llama_ra_1A.txt": 6,
         "s11_llama_ra_1B.txt": 6,
+        "s11_dyn_native_cyc_smoke_1A.txt": 1,
+        "s11_dyn_native_cyc_smoke_1B.txt": 1,
+        "s11_dyn_native_cyc_1A.txt": 3,
+        "s11_dyn_native_cyc_1B.txt": 3,
+        "s11_dyn_native_cyc_2A.txt": 3,
+        "s11_dyn_native_cyc_2B.txt": 3,
+        "s11_dyn_native_cyc_3A.txt": 3,
+        "s11_dyn_native_cyc_3B.txt": 3,
     }
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
@@ -216,6 +224,7 @@ def test_package_runs_s11_sanity_keys_no_outcome_words():
         "beta_fair_join_warmup_ms",
         "lift_join_active_mean",
         "goodspeed_budget_tokens",
+        "cycle_prompts",
     ):
         assert not any(w in key for w in OUTCOME_WORDS), key
 
@@ -251,3 +260,55 @@ def test_wisp_stop_initializes_cleanly_with_native_dyn_510s():
 
     r = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native")
     assert r.returncode == 0 and "PREFLIGHT OK (18 runs)" in r.stdout, r.stdout + r.stderr
+
+
+def test_s11_dyn_native_cyc_stages_counts_pairing_and_preflight():
+    # Smoke stage: 2 runs (1A + 1B), seed 3300, simulation.cycle_prompts=true
+    smoke_lines = (
+        kc.read_list(kc.LISTS_DIR / "s11_dyn_native_cyc_smoke_1A.txt")
+        + kc.read_list(kc.LISTS_DIR / "s11_dyn_native_cyc_smoke_1B.txt")
+    )
+    assert len(smoke_lines) == 2
+    smoke_tags = set()
+    for line in smoke_lines:
+        assert "--set simulation.cycle_prompts=true" in line, line
+        assert "--set dataset.split=train" in line, line
+        assert "--set simulation.questions_per_client=58" in line, line
+        assert "--set simulation.population_n_max=128" in line, line
+        smoke_tags.add(kc.tag_of(kc.split_words(line)))
+    assert smoke_tags == {
+        "native_lag_n128_tail8_sync_cap20_natdyn510_cyc_s3300",
+        "native_lift_n128_tail8_sync_liftjoin_natdyn510_cyc_x7_s3300",
+    }
+
+    # Eval stage: 18 runs across 3 jobs, strict in-job per-seed pairing (1 seed x 6 arms per job)
+    all_cyc_tags: set[str] = set()
+    for job_idx, expected_seed in enumerate(kc.S11_DYN_SEEDS, 1):
+        lines_a = kc.read_list(kc.LISTS_DIR / f"s11_dyn_native_cyc_{job_idx}A.txt")
+        lines_b = kc.read_list(kc.LISTS_DIR / f"s11_dyn_native_cyc_{job_idx}B.txt")
+        assert len(lines_a) == 3 and len(lines_b) == 3
+        job_lines = lines_a + lines_b
+        job_seeds = set()
+        for line in job_lines:
+            assert "--set simulation.cycle_prompts=true" in line, line
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=58" in line, line
+            assert "--set simulation.population_n_max=128" in line, line
+            words = kc.split_words(line)
+            job_seeds.update(kc.option_values(words, "--seeds"))
+            all_cyc_tags.add(kc.tag_of(words))
+        assert job_seeds == {str(expected_seed)}, (job_idx, job_seeds)
+    assert len(all_cyc_tags) == 18
+    assert all_cyc_tags == kc.STAGE_TAGS["s11_dyn_native_cyc"]
+
+    # Ensure prior s11_dyn_native lists do NOT have simulation.cycle_prompts=true
+    for job_idx in (1, 2, 3):
+        for slot in ("A", "B"):
+            text = (kc.LISTS_DIR / f"s11_dyn_native_{job_idx}{slot}.txt").read_text(encoding="utf-8")
+            assert "cycle_prompts" not in text
+
+    r_smoke = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native_cyc_smoke")
+    assert r_smoke.returncode == 0 and "PREFLIGHT OK (2 runs)" in r_smoke.stdout, r_smoke.stdout + r_smoke.stderr
+
+    r_eval = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_dyn_native_cyc")
+    assert r_eval.returncode == 0 and "PREFLIGHT OK (18 runs)" in r_eval.stdout, r_eval.stdout + r_eval.stderr

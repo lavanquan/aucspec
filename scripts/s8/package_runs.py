@@ -394,6 +394,8 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["goodspeed_budget_tokens"] = gs_orig["budget_tokens"]
     if "membership_event" in sim:
         out["membership_event"] = sim["membership_event"]
+    if "cycle_prompts" in sim:
+        out["cycle_prompts"] = bool(sim["cycle_prompts"])
     try:
         catalog = catalog_fn(ds, n_max * qpc)
         out["catalog_prompts"] = len(catalog)

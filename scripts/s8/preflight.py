@@ -439,8 +439,11 @@ class Preflight:
         is_ra_stage = stage in kc.RA_STAGES
         is_s11_stage = stage in kc.S11_STAGES
         is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES or stage in kc.S11_SMOKE_STAGES
-        is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native")
-        use_train_layout = is_dyn or stage in ("ra_core_native", "ra_native_smoke", "s11_core_native64", "s11_gs_native128", "s11_llama_ra") or (
+        is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc")
+        use_train_layout = is_dyn or stage in (
+            "ra_core_native", "ra_native_smoke", "s11_core_native64",
+            "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke",
+        ) or (
             stage == "s11_smoke" and (mode == "native" or "dynsmoke" in kc.tag_words(m))
         )
         if m["lag"] and not (is_lag_stage or is_ra_stage or is_s11_stage):
@@ -548,7 +551,7 @@ class Preflight:
             allowed_seeds = kc.RA_EVAL_SEEDS
         elif stage in kc.S11_SMOKE_STAGES:
             allowed_seeds = kc.S11_SMOKE_SEEDS
-        elif stage in ("s11_dyn_fanout", "s11_dyn_native", "s11_llama_ra"):
+        elif stage in ("s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc", "s11_llama_ra"):
             allowed_seeds = kc.S11_DYN_SEEDS
         elif is_s11_stage:
             allowed_seeds = kc.S11_EVAL_SEEDS

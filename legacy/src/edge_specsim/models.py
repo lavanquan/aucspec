@@ -85,6 +85,7 @@ class ClientProfile:
     history_token_ids: list[int] = field(default_factory=list)
     generated_for_sample: int = 0
     draft_speed_multiplier: float = 1.0
+    cycle_prompts: bool = False
     alpha_recent_events: Deque[tuple[int, int, bool]] = field(default_factory=deque)
 
     def _normalized_learning_mode(self) -> str:
@@ -269,7 +270,10 @@ class ClientProfile:
         if not self.prompt_queue:
             self.current_sample = None
             return False
-        self.current_sample = self.prompt_queue.popleft()
+        sample = self.prompt_queue.popleft()
+        if self.cycle_prompts:
+            self.prompt_queue.append(sample)
+        self.current_sample = sample
         self.history_token_ids.clear()
         self.generated_for_sample = 0
         self.virtual_start_time_ms = self.virtual_time_ms

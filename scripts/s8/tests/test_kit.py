@@ -67,14 +67,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (601 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (621 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (601 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (621 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (700 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (720 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -96,11 +96,12 @@ def test_shipped_lists_follow_the_stage_table():
         "ra_wisp_diag": 12, "ra_fanout_dyn": 9,
         "s11_smoke": 4, "s11_core_native64": 25, "s11_core_fanout16": 20,
         "s11_dyn_fanout": 18, "s11_dyn_native": 18,
-        "s11_gs_native128": 10, "s11_llama_ra": 12}
+        "s11_gs_native128": 10, "s11_llama_ra": 12,
+        "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 107
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 127
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -112,7 +113,7 @@ def test_shipped_lists_follow_the_stage_table():
     loads = sorted({int(kc.TAG_RE.match(t)["n"]) for t in tags["loadsweep"] if not t.endswith("_repeat")})
     assert loads == [8, 32, 48, 56, 96]
     assert sorted(int(kc.TAG_RE.match(t)["tail"]) for t in tags["tailcheck"]) == [8, 16]
-    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES)] == ["open"] * 9
+    assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES)] == ["open"] * 10
     assert [(g.stage, g.gate) for g in jobs if g.stage in PACKED_AGAIN] == [
         ("wisp_fanout_grid", "repack"), ("wisp_fanout_grid", "repack"), ("wisp_native_rest", "repack")]
     assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES, *PACKED_AGAIN))
@@ -982,11 +983,14 @@ def test_one_model_pair_per_stage():
         for name in filter(None, (job.list_a, job.list_b)):
             for line in kc.read_list(kc.LISTS_DIR / name):
                 tag, second = kc.tag_of(kc.split_words(line)), job.stage.startswith("pair2_")
+                llama = job.stage == "s11_llama_ra"
                 assert ("pair2" in tag.split("_")) == second and (PAIR2_CONFIG.strip() in line) == second, tag
-                assert "models.target=" not in line and "models.draft=" not in line, tag
+                assert ("llama" in tag.split("_")) == llama, tag
+                if not llama:
+                    assert "models.target=" not in line and "models.draft=" not in line, tag
                 if job.mode != "agreement" and job.stage in kc.STAGE_TAGS:
                     models = _native_yaml(kc.split_words(line))["models"]
-                    assert (models["target"], models["draft"]) == (SECOND_PAIR if second else FIRST_PAIR), tag
+                    assert (models["target"], models["draft"]) == (SECOND_PAIR if (second or llama) else FIRST_PAIR), tag
 
 
 def test_values_of_the_words():
@@ -1022,7 +1026,10 @@ def test_values_of_the_words():
             "natdyn510": {"simulation.membership_event": "native_dyn_510s"},
             "liftjoin": {"controller.lift_join_active_mean": True},
             "joinwarm3s": {"controller.beta_fair_join_warmup_ms": 3000.0},
-            "gs600": {"controller.goodspeed_orig.budget_tokens": 600}}
+            "gs600": {"controller.goodspeed_orig.budget_tokens": 600},
+            "llama": {"models.target": SECOND_PAIR[0], "models.draft": SECOND_PAIR[1],
+                      "verification_batching.max_batch_size": 20},
+            "cyc": {"simulation.cycle_prompts": True}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])

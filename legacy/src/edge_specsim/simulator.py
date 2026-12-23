@@ -199,6 +199,23 @@ class EdgeSpecSimulator:
         membership_event, join_at_ms, leave_at_ms = membership_event_setting(
             sim, self.cfg.get("verification_batching", {})
         )
+        self.stop_at_measurement_end = bool(
+            experiment_cfg.get("stop_at_measurement_end", False)
+        )
+        raw_cycle = sim.get("cycle_prompts", False)
+        if not isinstance(raw_cycle, bool):
+            raise ValueError(
+                f"simulation.cycle_prompts must be a boolean, got {raw_cycle!r}"
+            )
+        if raw_cycle and (
+            not self.stop_at_measurement_end
+            or experiment_cfg.get("measurement_seconds") is None
+        ):
+            raise ValueError(
+                "simulation.cycle_prompts: true requires experiment.stop_at_measurement_end: true "
+                "and a finite experiment.measurement_seconds"
+            )
+        self._cycle_prompts = raw_cycle
         # Initialize the target first so vLLM reserves GPU 0.
         self.target = VLLMCandidateVerifier(
             model_name=model_cfg["target"],
@@ -412,15 +429,6 @@ class EdgeSpecSimulator:
         # in client-index order. We therefore load population_n_max * Q
         # prompts regardless of the requested num_clients.
         self._nested_population = bool(sim.get("nested_population", False))
-        # Stop each client once its virtual clock passes the measurement
-        # window: any round it would start afterwards receives after
-        # measurement_end_ms, so it can never be counted, and under
-        # batch_wall it cannot join a batch that serves an in-window round
-        # (those batches start before measurement_end_ms). Without this the
-        # run continues until every client finishes questions_per_client.
-        self.stop_at_measurement_end = bool(
-            experiment_cfg.get("stop_at_measurement_end", False)
-        )
         self._nested_qpc = int(sim.get("questions_per_client", 5))
         self._nested_n_max = int(sim.get("population_n_max", sim["num_clients"]))
         self.population_fingerprint = ""
@@ -953,6 +961,7 @@ class EdgeSpecSimulator:
                     alpha_min_value=float(self.learning_cfg.get("alpha_min", 1e-6)),
                     alpha_max_value=float(self.learning_cfg.get("alpha_max", 1.0 - 1e-6)),
                     draft_speed_multiplier=draft_slowdown,
+                    cycle_prompts=bool(getattr(self, "_cycle_prompts", False)),
                 )
             )
         return clients
