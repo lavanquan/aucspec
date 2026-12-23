@@ -34,7 +34,7 @@ def _run_preflight(*args: str) -> subprocess.CompletedProcess:
 
 def test_s11_lists_match_generator_counts_and_layouts():
     generated = sl.all_lists()
-    assert len(generated) == 36
+    assert len(generated) == 38
     total = 0
     for name, expected in generated.items():
         actual = (kc.LISTS_DIR / name).read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_s11_lists_match_generator_counts_and_layouts():
         for line in lines:
             tag = kc.tag_of(kc.split_words(line))
             assert "wait" not in tag, tag
-    assert total == 168  # 6 smoke + 162 eval
+    assert total == 172  # 6 smoke + 166 eval
 
     expected_slot_counts = {
         "s11_smoke_1A.txt": 1,
@@ -83,6 +83,8 @@ def test_s11_lists_match_generator_counts_and_layouts():
         "s11_g2_fanout64_1B.txt": 7,
         "s11_g3_dynfair_1A.txt": 3,
         "s11_g3_dynfair_1B.txt": 3,
+        "s11_g3_dynfair_2A.txt": 2,
+        "s11_g3_dynfair_2B.txt": 2,
     }
     for fname, count in expected_slot_counts.items():
         assert len(kc.read_list(kc.LISTS_DIR / fname)) == count, fname
@@ -388,56 +390,70 @@ def test_s11_g1_g2_fanout_stages_counts_pairing_and_preflight(tmp_path):
 
 
 def test_s11_g3_dynfair_stage_counts_pairing_and_preflight(tmp_path):
-    # s11_g3_dynfair: 1 job, 6 runs (3A/3B), 2 arms x 3 seeds (3501..3503), gsm8k/train 116 qpc x 64, dyn window 30/480
-    g3_a = kc.read_list(kc.LISTS_DIR / "s11_g3_dynfair_1A.txt")
-    g3_b = kc.read_list(kc.LISTS_DIR / "s11_g3_dynfair_1B.txt")
-    assert len(g3_a) == 3 and len(g3_b) == 3
+    # s11_g3_dynfair: 2 jobs, 10 runs (Job 1: 3A/3B seeds 3501..3503, 06:00:00; Job 2: 2A/2B seeds 3504..3505, 04:00:00),
+    # 2 arms x 5 seeds (3501..3505), gsm8k/train 116 qpc x 64, dyn window 30/480
+    expected_arms = {
+        "fanout_lag_n64_sync_cap20_dyn510",
+        "fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510",
+    }
+    job_specs = [
+        ("1", (3501, 3502, 3503), 3, 3, "06:00:00"),
+        ("2", (3504, 3505), 2, 2, "04:00:00"),
+    ]
     g3_tags: set[str] = set()
-    g3_seed_arms: dict[int, set[str]] = {}
-    for line in g3_a + g3_b:
-        assert "--set dataset.split=train" in line, line
-        assert "--set simulation.questions_per_client=116" in line, line
-        assert "--set simulation.population_n_max=64" in line, line
-        assert "--warmup-seconds 30" in line, line
-        assert "--measurement-seconds 480" in line, line
-        assert "--set simulation.membership_event=fanout_dyn_510s" in line, line
-        assert "--set verification_batching.wait_for_all_drafts=true" in line, line
-        assert "--cells 5.1:64" in line, line
-        words = kc.split_words(line)
-        tag = kc.tag_of(words)
-        g3_tags.add(tag)
-        if "_lag_" in tag:
-            assert "--set controller.lag_rule_surplus_cap=20.0" in line, line
-            assert "--set controller.beta_fair_join_warmup_ms=" not in line, line
-        else:
-            assert "--set controller.beta_fair_join_warmup_ms=3000.0" in line, line
-            assert "--set controller.lag_rule_surplus_cap=" not in line, line
-        seed = int(kc.option_values(words, "--seeds")[0])
-        g3_seed_arms.setdefault(seed, set()).add(tag.removesuffix(f"_s{seed}"))
+    all_seeds: set[int] = set()
+    for job_num, expected_seeds, exp_a, exp_b, _ in job_specs:
+        g3_a = kc.read_list(kc.LISTS_DIR / f"s11_g3_dynfair_{job_num}A.txt")
+        g3_b = kc.read_list(kc.LISTS_DIR / f"s11_g3_dynfair_{job_num}B.txt")
+        assert len(g3_a) == exp_a and len(g3_b) == exp_b, (job_num, len(g3_a), len(g3_b))
+        job_seed_arms: dict[int, set[str]] = {}
+        for line in g3_a + g3_b:
+            assert "--set dataset.split=train" in line, line
+            assert "--set simulation.questions_per_client=116" in line, line
+            assert "--set simulation.population_n_max=64" in line, line
+            assert "--warmup-seconds 30" in line, line
+            assert "--measurement-seconds 480" in line, line
+            assert "--set simulation.membership_event=fanout_dyn_510s" in line, line
+            assert "--set verification_batching.wait_for_all_drafts=true" in line, line
+            assert "--cells 5.1:64" in line, line
+            words = kc.split_words(line)
+            tag = kc.tag_of(words)
+            g3_tags.add(tag)
+            if "_lag_" in tag:
+                assert "--set controller.lag_rule_surplus_cap=20.0" in line, line
+                assert "--set controller.beta_fair_join_warmup_ms=" not in line, line
+            else:
+                assert "--set controller.beta_fair_join_warmup_ms=3000.0" in line, line
+                assert "--set controller.lag_rule_surplus_cap=" not in line, line
+            seed = int(kc.option_values(words, "--seeds")[0])
+            job_seed_arms.setdefault(seed, set()).add(tag.removesuffix(f"_s{seed}"))
+        # Strict in-job per-seed pairing: every seed in this job runs both arms in the same job
+        assert set(job_seed_arms) == set(expected_seeds), (job_num, job_seed_arms)
+        for seed, arms in job_seed_arms.items():
+            assert arms == expected_arms, (job_num, seed, arms)
+        all_seeds.update(job_seed_arms)
+
+    assert all_seeds == set(kc.S11_G3_SEEDS) == {3501, 3502, 3503, 3504, 3505}
     assert g3_tags == kc.STAGE_TAGS["s11_g3_dynfair"]
-    assert set(g3_seed_arms) == set(kc.S11_G3_SEEDS)
-    for seed, arms in g3_seed_arms.items():
-        assert arms == {
-            "fanout_lag_n64_sync_cap20_dyn510",
-            "fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510",
-        }, (seed, arms)
+    assert len(g3_tags) == 10
 
-    # Strict in-job pairing: all 6 runs (both arms x all 3 seeds) live in the single SLURM job 1
     g3_jobs = [j for j in kc.read_stages() if j.stage == "s11_g3_dynfair"]
-    assert len(g3_jobs) == 1
-    assert (g3_jobs[0].job, g3_jobs[0].mode, g3_jobs[0].time, g3_jobs[0].gate) == ("1", "fanout", "06:00:00", "go")
+    assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in g3_jobs] == [
+        ("1", "fanout", "06:00:00", "go", "s11_g3_dynfair_1A.txt", "s11_g3_dynfair_1B.txt"),
+        ("2", "fanout", "04:00:00", "go", "s11_g3_dynfair_2A.txt", "s11_g3_dynfair_2B.txt"),
+    ]
 
-    # Seed scoping: reject s3301 and s3401 in s11_g3_dynfair
-    for bad_seed in (3301, 3401):
+    # Seed scoping: reject out-of-range seeds (3301, 3401, 3506) in s11_g3_dynfair
+    for bad_seed in (3301, 3401, 3506):
         lists = tmp_path / f"lists_{bad_seed}"
         shutil.copytree(kc.LISTS_DIR, lists)
-        p = lists / "s11_g3_dynfair_1A.txt"
+        p = lists / "s11_g3_dynfair_2A.txt"
         p.write_text(
-            p.read_text().replace("_s3501", f"_s{bad_seed}").replace("--seeds 3501", f"--seeds {bad_seed}"),
+            p.read_text().replace("_s3504", f"_s{bad_seed}").replace("--seeds 3504", f"--seeds {bad_seed}"),
             encoding="utf-8",
         )
         r_bad = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_g3_dynfair", "--lists-dir", str(lists))
         assert r_bad.returncode == 1 and "PREFLIGHT FAILED" in r_bad.stdout
 
     r_g3 = _run_preflight("--split-rows", "train=7473,test=1319", "--stage", "s11_g3_dynfair")
-    assert r_g3.returncode == 0 and "PREFLIGHT OK (6 runs)" in r_g3.stdout, r_g3.stdout + r_g3.stderr
+    assert r_g3.returncode == 0 and "PREFLIGHT OK (10 runs)" in r_g3.stdout, r_g3.stdout + r_g3.stderr

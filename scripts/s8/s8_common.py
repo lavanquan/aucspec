@@ -205,7 +205,7 @@ S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
 S11_G12_SEEDS = (3401, 3402, 3403, 3404, 3405)
-S11_G3_SEEDS = (3501, 3502, 3503)
+S11_G3_SEEDS = (3501, 3502, 3503, 3504, 3505)
 S11_WISP_TUNED_X = {("native", 64): 10.8, ("fanout", 64): 10.8, ("native", 128): 10.8}
 S11_LIFT_CONST_X = {("fanout", 64): 11.0, ("native", 128): 7.0}
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
