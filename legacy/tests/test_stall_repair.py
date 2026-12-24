@@ -244,10 +244,16 @@ def test_setting():
     waits = {"wait_for_all_drafts": True}
     assert stall_repair_setting({}, {}) is False
     assert stall_repair_setting({"stall_repair": False}, {}) is False
-    for rule in ("lag_rule", "beta_fair_ra"):
-        assert stall_repair_setting({"stall_repair": True, rule: True}, waits) is True
+    for rule in ({"lag_rule": True}, {"beta_fair_ra": True, "beta_fair_join_warmup_ms": 3000.0}):
+        assert stall_repair_setting({"stall_repair": True, **rule}, waits) is True
         with pytest.raises(ValueError, match="wait_for_all_drafts"):
-            stall_repair_setting({"stall_repair": True, rule: True}, {})
+            stall_repair_setting({"stall_repair": True, **rule}, {})
+    for joining in ({}, {"beta_fair_join_warmup_ms": 0}, {"beta_fair_join_warmup_ms": 0.0}):
+        with pytest.raises(ValueError, match="beta_fair_join_warmup_ms"):
+            stall_repair_setting({"stall_repair": True, "beta_fair_ra": True, **joining}, waits)
+        # without the repair, and for the lag rule, the joining rule does not matter
+        assert stall_repair_setting({"stall_repair": False, "beta_fair_ra": True, **joining}, waits) is False
+        assert stall_repair_setting({"stall_repair": True, "lag_rule": True, **joining}, waits) is True
     with pytest.raises(ValueError, match="lag_rule or"):
         stall_repair_setting({"stall_repair": True}, waits)
     for value in ("true", 1, 2000.0, None, "away"):

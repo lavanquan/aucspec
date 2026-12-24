@@ -196,6 +196,11 @@ def stall_repair_setting(
     receipt. It needs a controller with an active set (lag_rule or
     beta_fair_ra). It also needs wait_for_all_drafts: only then is every
     receipt of the batch before known when the next batch is planned.
+
+    With beta_fair_ra it also needs the joining rule, beta_fair_join_warmup_ms
+    > 0. Without that rule the rate of a client that returns is its tokens over
+    the whole rate window, which holds the time it was away. It then looks slow,
+    and the depths of all other clients fall.
     """
     cfg = controller_cfg or {}
     raw = cfg.get("stall_repair", False)
@@ -210,6 +215,13 @@ def stall_repair_setting(
     if (batching_cfg or {}).get("wait_for_all_drafts", False) is not True:
         raise ValueError(
             "controller.stall_repair: true requires verification_batching.wait_for_all_drafts: true"
+        )
+    if cfg.get("beta_fair_ra", False) is True and not _parse_finite_float(
+        cfg, "beta_fair_join_warmup_ms", 0.0, strictly_positive=False
+    ) > 0.0:
+        raise ValueError(
+            "controller.stall_repair: true with controller.beta_fair_ra: true requires "
+            "controller.beta_fair_join_warmup_ms > 0"
         )
     return True
 
@@ -1213,6 +1225,9 @@ class LagRuleState:
             "final_active_set_size": len(self.active),
         }
         if self.stall_repair:
+            # These removals are in expired_events too, which holds every
+            # removal at a batch start. Never add the two lists: each of these
+            # removals would count twice.
             info["stall_removed_events"] = list(self.stall_removed_events)
         return info
 

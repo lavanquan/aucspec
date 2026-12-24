@@ -126,11 +126,13 @@ class StallEvent:
 
 
 def stall_event_setting(
-    sim_cfg: dict, num_clients: int, window_end_ms: float | None
+    sim_cfg: dict, num_clients: int, window_start_ms: float, window_end_ms: float | None
 ) -> StallEvent | None:
     """Parse optional simulation.stall_event (default none): client, start_ms and
-    delay_ms (or never). window_end_ms is the time at which the clients stop, or
-    None for a run without stop_at_measurement_end, which cannot have the event."""
+    delay_ms (or never). The event starts within the measurement window: not
+    before window_start_ms, the end of the warmup. window_end_ms is the time at
+    which the clients stop, or None for a run without stop_at_measurement_end,
+    which cannot have the event."""
     raw = (sim_cfg or {}).get("stall_event")
     if raw is None or raw == "none":
         return None
@@ -148,8 +150,11 @@ def stall_event_setting(
     client, start, delay = raw["client"], raw["start_ms"], raw["delay_ms"]
     if isinstance(client, bool) or not isinstance(client, int) or not 0 <= client < num_clients:
         raise ValueError(f"simulation.stall_event.client must be a client of the run, got {client!r}")
-    if not is_time(start) or not 0.0 <= start < window_end_ms:
-        raise ValueError(f"simulation.stall_event.start_ms must lie within the run, got {start!r}")
+    if not is_time(start) or not window_start_ms <= start < window_end_ms:
+        raise ValueError(
+            "simulation.stall_event.start_ms must lie within the measurement window, "
+            f"from {window_start_ms:g} to {window_end_ms:g} ms, got {start!r}"
+        )
     if delay != "never" and (not is_time(delay) or delay <= 0.0):
         raise ValueError(f"simulation.stall_event.delay_ms must be > 0 or never, got {delay!r}")
     return StallEvent(client, float(start), None if delay == "never" else float(delay))
@@ -244,11 +249,13 @@ class EdgeSpecSimulator:
         self.stop_at_measurement_end = bool(
             experiment_cfg.get("stop_at_measurement_end", False)
         )
+        warmup_ms = 1000.0 * max(0.0, float(experiment_cfg.get("warmup_seconds", 0.0)))
         measured_s = experiment_cfg.get("measurement_seconds")
         self._stall_event = stall_event_setting(
             sim,
             int(sim["num_clients"] if num_clients is None else num_clients),
-            1000.0 * (max(0.0, float(experiment_cfg.get("warmup_seconds", 0.0))) + max(0.0, float(measured_s)))
+            warmup_ms,
+            warmup_ms + 1000.0 * max(0.0, float(measured_s))
             if self.stop_at_measurement_end and measured_s is not None
             else None,
         )

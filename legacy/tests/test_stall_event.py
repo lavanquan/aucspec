@@ -127,6 +127,8 @@ def _config(method, output, event=None, repair=False):
         "nested_population": True, "questions_per_client": 40, "population_n_max": CLIENTS}
     if repair:
         controller["stall_repair"] = True
+        if method == "windowed_fairness":   # the repair needs its joining rule
+            controller["beta_fair_join_warmup_ms"] = 3000.0
     if event is not None:
         simulation["stall_event"] = event
     return {
@@ -159,8 +161,20 @@ def _simulator(monkeypatch, folder, method, worker=_Worker, event=None, repair=F
 
 
 def _run(sim, seconds=1800.0):
-    """The limit only ends a run that hangs. A run takes about a second, but minutes at low priority on a busy machine."""
-    asyncio.run(asyncio.wait_for(sim.run(), seconds))
+    """The limit only ends a run that hangs. A run takes about a second, but minutes at low priority on a busy machine.
+    A run that is stopped can end with an error of the batcher, which says nothing about the time: the limit is named."""
+    async def limited():
+        run = asyncio.ensure_future(sim.run())
+        done, _ = await asyncio.wait({run}, timeout=seconds)
+        if not done:
+            run.cancel()
+            await asyncio.wait({run})
+            if not run.cancelled():
+                run.exception()   # read, so that it is not printed later
+            pytest.fail(f"time limit reached: the run did not end in {seconds} s")
+        run.result()
+
+    asyncio.run(limited())
     return sim
 
 
@@ -231,6 +245,11 @@ def _check_event(sim, event):
     return row
 
 
+def _heavier(cfg):
+    """A higher price per position, at which the depth is not at its limit."""
+    cfg["verification_batching"]["theta_f_fixed_ms"] = 4.0
+
+
 def _check_the_others_go_on(sim, client):
     """Nobody waits for the stalled client: every other client has a receipt at least every 2 s until the end."""
     for other in set(range(CLIENTS)) - {client}:
@@ -266,8 +285,10 @@ def test_a_request_that_never_arrives(monkeypatch, tmp_path, method):
 @pytest.mark.parametrize("event", [LATE, NEVER])
 @pytest.mark.parametrize("method", RATE_AGNOSTIC)
 def test_the_repair_removes_the_stalled_client_and_nobody_else(monkeypatch, tmp_path, method, event):
-    def heavier(cfg):   # a higher price per position, at which the depth is not at its limit
-        cfg["verification_batching"]["theta_f_fixed_ms"] = 4.0
+    def heavier(cfg):
+        _heavier(cfg)
+        if method == "windowed_fairness":   # both runs differ in the repair only
+            cfg["controller"]["beta_fair_join_warmup_ms"] = 3000.0
 
     without = _run(_simulator(monkeypatch, tmp_path / "without", method, event=event, change=heavier))
     assert without._lag_rule.expired_events == []
@@ -285,6 +306,55 @@ def test_the_repair_removes_the_stalled_client_and_nobody_else(monkeypatch, tmp_
         away = [r["gamma"] for r in run.records if r["client_id"] != 3 and removed < r["draft_start_ms"] < 30000.0]
         return sum(away) / len(away)
     assert depth(sim) > depth(without)
+
+
+def _depth_after_the_return(monkeypatch, folder, method, repair=True, change=_heavier):
+    """Mean depth of the seven others in the 5 s after client 3 is back: from its late arrival at the server."""
+    late = _run(_simulator(monkeypatch, folder / "late", method, event=LATE, repair=repair, change=change))
+    calm = _run(_simulator(monkeypatch, folder / "calm", method, repair=repair, change=change))
+    back = _delayed(late)[0]["server_arrival_ms"]
+
+    def depth(sim):
+        depths = [r["gamma"] for r in sim.records if r["client_id"] != 3 and back < r["draft_start_ms"] <= back + 5000.0]
+        assert len(depths) > 50
+        return sum(depths) / len(depths)
+    return depth(late), depth(calm)
+
+
+def _check_the_return_does_no_harm(depths):
+    after_the_return, without_a_stall = depths
+    assert after_the_return >= 0.9 * without_a_stall
+
+
+@pytest.mark.parametrize("method", RATE_AGNOSTIC)
+def test_the_return_of_the_client_does_not_lower_the_depth_of_the_others(monkeypatch, tmp_path, method):
+    _check_the_return_does_no_harm(_depth_after_the_return(monkeypatch, tmp_path, method))
+
+
+def test_without_its_joining_rule_windowed_fairness_would_lower_the_depth_after_the_return(monkeypatch, tmp_path):
+    """Why the program refuses this pair of settings. The rate of the client over the whole window holds its stall, so it
+    looks slow and all others look too fast. The check of the settings is switched off here."""
+    monkeypatch.setattr(sim_mod, "stall_repair_setting", lambda controller, batching: controller["stall_repair"])
+
+    def no_joining_rule(cfg):
+        _heavier(cfg)
+        cfg["controller"]["beta_fair_join_warmup_ms"] = 0.0
+
+    depths = _depth_after_the_return(monkeypatch, tmp_path, "windowed_fairness", change=no_joining_rule)
+    with pytest.raises(AssertionError):
+        _check_the_return_does_no_harm(depths)
+
+
+def test_a_request_that_would_arrive_after_the_end_anyway_keeps_its_own_time(monkeypatch, tmp_path):
+    """The event starts with the last round of a client. Its request arrives after the end of the window by itself, so
+    "never" moves nothing: no request may arrive before its own time."""
+    plain = _run(_simulator(monkeypatch, tmp_path / "plain", "lag_rule"))
+    last = max((r for r in plain.records if _own_arrival(r) > END_MS), key=_own_arrival)
+    assert last["draft_start_ms"] < END_MS
+    event = {"client": last["client_id"], "start_ms": last["draft_start_ms"], "delay_ms": "never"}
+    sim = _run(_simulator(monkeypatch, tmp_path / "event", "lag_rule", event=event))
+    assert {r["stall_delay_ms"] for r in sim.records} == {0.0}
+    assert [r["server_arrival_ms"] for r in sim.records] == [r["server_arrival_ms"] for r in plain.records]
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -332,6 +402,9 @@ def test_a_client_that_hangs_in_real_time_stops_the_run(monkeypatch, tmp_path):
     asyncio.run(watch())
     assert 0 < rounds[0] == rounds[1] < 500   # nobody has had a round in the last 2 s, and the run does not end
 
+    with pytest.raises(pytest.fail.Exception, match="time limit reached"):
+        _run(_simulator(monkeypatch, tmp_path / "limit", "lag_rule", worker=Hangs), seconds=1.0)
+
 
 # --- wrong events must fail the check ----------------------------------------------------------------------------------
 
@@ -352,6 +425,7 @@ def test_a_wrong_event_fails(monkeypatch, tmp_path):
     ({**LATE, "delay_ms": "Never"}, "delay_ms"), ({**LATE, "delay_ms": float("inf")}, "delay_ms"),
     ({**LATE, "delay_ms": True}, "delay_ms"), ({**LATE, "delay_ms": None}, "delay_ms"),
     ({**LATE, "start_ms": -1}, "start_ms"), ({**LATE, "start_ms": 45000}, "start_ms"),
+    ({**LATE, "start_ms": 0}, "start_ms"), ({**LATE, "start_ms": 4999.9}, "start_ms"),
     ({**LATE, "start_ms": float("nan")}, "start_ms"),
     ({"client": 3, "start_ms": 10000}, "stall_event"), ({**LATE, "until_ms": 1}, "stall_event"),
     ("client_3", "stall_event"), (True, "stall_event"),
@@ -361,6 +435,13 @@ def test_a_wrong_value_stops_the_run_before_the_models_load(monkeypatch, tmp_pat
     with pytest.raises(ValueError, match=message):
         _simulator(monkeypatch, tmp_path, "lag_rule", event=event)
     assert _Target.made == 0
+
+
+@pytest.mark.parametrize("start", [5000, 44000, 44999.9])
+def test_every_start_within_the_window_is_accepted(monkeypatch, tmp_path, start):
+    """The window begins with the end of the warmup at 5,000 ms and ends at 5,000 + 40,000 ms."""
+    sim = _simulator(monkeypatch, tmp_path, "lag_rule", event={**LATE, "start_ms": start})
+    assert sim._stall_event == sim_mod.StallEvent(3, float(start), 20000.0)
 
 
 @pytest.mark.parametrize("experiment", [
@@ -382,3 +463,16 @@ def test_none_is_no_event(monkeypatch, tmp_path, event):
 def test_the_repair_stops_the_run_with_a_method_without_an_active_set(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="stall_repair"):
         _simulator(monkeypatch, tmp_path, "deficit", repair=True)
+
+
+@pytest.mark.parametrize("warmup", [None, 0.0])
+def test_the_repair_stops_windowed_fairness_without_its_joining_rule(monkeypatch, tmp_path, warmup):
+    def change(cfg):
+        cfg["controller"].pop("beta_fair_join_warmup_ms")
+        if warmup is not None:
+            cfg["controller"]["beta_fair_join_warmup_ms"] = warmup
+
+    _Target.made = 0
+    with pytest.raises(ValueError, match="beta_fair_join_warmup_ms"):
+        _simulator(monkeypatch, tmp_path, "windowed_fairness", repair=True, change=change)
+    assert _Target.made == 0

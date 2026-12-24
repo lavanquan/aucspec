@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import yaml
 
 KIT = Path(__file__).resolve().parents[1]
 REPO = KIT.parents[1]
@@ -62,6 +64,63 @@ def test_the_sanity_file_names_both_options_only_if_the_run_sets_them():
     cfg["controller"]["stall_repair"] = True
     fields = _sanity(cfg)
     assert fields["stall_event"] == "client 7, start_ms 60000, delay_ms 20000" and fields["stall_repair"] is True
+
+
+def _package(tmp_path, startup=None, repair=None, event=None, rounds=((0, 0.0), (7, 0.0))):
+    """One whole run through the packager: rounds of (client, delay). Returns the problems in its sanity.txt."""
+    raw = tmp_path / "out" / "runs" / "x" / "raw"
+    (raw / "run_artifacts").mkdir(parents=True)
+    for name in ("x.log", "x.meta"):
+        (raw.parents[1] / name).write_text("exit=0\n")
+    cfg = _config(**({} if event is None else {"stall_event": event}))
+    cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, **({} if repair is None else {"stall_repair": repair})}
+    (raw / "run.yaml").write_text(yaml.safe_dump(cfg))
+    columns = {name: [1.0, 2.0] for name in pr.PAPER_COLUMNS + pr.WAIT_COLUMNS + pr.LAG_COLUMNS}
+    if event is not None:
+        columns["stall_delay_ms"] = [delay for _, delay in rounds]
+    df = _rounds(**columns)
+    df["client_id"] = [client for client, _ in rounds]
+    df.to_csv(raw / "run.csv", index=False)
+    if startup is not None:
+        (raw / "run_artifacts" / "run_config.json").write_text(
+            startup if isinstance(startup, str) else json.dumps(startup))
+    fields, problems = pr.package_run("some_stage", "native", "x", tmp_path / "out", tmp_path / "staging",
+                                      lambda ds, count: [], None)
+    lines = (tmp_path / "staging" / "x" / "sanity.txt").read_text().splitlines()
+    assert f"problems={'; '.join(problems) or 'none'}" in lines
+    return problems
+
+
+ON = {"lag_rule_startup": {"lag_rule": True, "stall_repair": True}}
+
+
+@pytest.mark.parametrize("repair, startup", [(True, ON), (False, {"lag_rule_startup": {}}), (None, {"lag_rule_startup": {}}),
+                                             (None, None)])
+def test_no_problem_if_the_program_had_the_repair_as_set(tmp_path, repair, startup):
+    assert _package(tmp_path, startup, repair) == []
+
+
+@pytest.mark.parametrize("startup", [
+    {"lag_rule_startup": {"lag_rule": True}},   # a program that does not know the option
+    {"lag_rule_startup": {"lag_rule": True, "stall_repair": False}},
+    {"lag_rule_startup": {"lag_rule": True, "stall_repair": "true"}},
+    {"controller": {"stall_repair": True}}, {"lag_rule_startup": None}, [], None,
+    json.dumps(ON)[:-9]])   # a file that was cut off
+def test_a_repair_that_was_set_but_not_on_in_the_program_is_a_problem(tmp_path, startup):
+    problem, = _package(tmp_path, startup, repair=True)
+    assert problem == "controller.stall_repair is true, but the program did not report it at its start"
+
+
+def test_exactly_one_late_round_of_the_client_that_was_set_is_no_problem(tmp_path):
+    assert _package(tmp_path, event=EVENT, rounds=((0, 0.0), (7, 20000.0))) == []
+
+
+@pytest.mark.parametrize("rounds, found", [
+    (((0, 0.0), (7, 0.0)), "none"), (((7, 20000.0), (7, 20000.0)), "7, 7"), (((0, 20000.0), (7, 0.0)), "0"),
+    (((0, 20000.0), (7, 20000.0)), "0, 7")])
+def test_a_stall_event_without_exactly_one_late_round_of_its_client_is_a_problem(tmp_path, rounds, found):
+    problem, = _package(tmp_path, event=EVENT, rounds=rounds)
+    assert problem == f"stall event: expected one late round, of client 7, found late rounds of clients: {found}"
 
 
 @pytest.mark.parametrize("words, key", [

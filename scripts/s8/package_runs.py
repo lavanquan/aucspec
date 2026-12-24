@@ -17,6 +17,12 @@ results/s8/<stage>/runs/:
   models, limits, target x and device speeds of the run YAML), and at the
   end the pandas version and the sha256 of this file. It holds
   no rate, goodput, batch size, wait, accepted length or question count.
+* runs with controller.stall_repair or simulation.stall_event: sanity.txt has a
+  problem if the program did not report the repair at its start (lag_rule_startup
+  in run_config.json), or if the run does not have exactly one late round, of the
+  client that was set. A program without these options ignores them silently.
+  In summary.json, stall_removed_events is a part of expired_events: a reader
+  that adds the two lists counts every removal by the repair twice.
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
@@ -139,6 +145,26 @@ def stall_event_of(run_cfg: dict | None) -> dict | None:
     """simulation.stall_event of a run, None if it has none."""
     event = (run_cfg or {}).get("simulation", {}).get("stall_event")
     return None if event in (None, "none") else event
+
+
+def stall_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
+    """What was set against what the program did: the repair that it reported at its start, and its late rounds."""
+    problems = []
+    if cfg.get("controller", {}).get("stall_repair") is True:
+        try:
+            report = json.loads(run_config.read_text(encoding="utf-8"))
+        except (OSError, ValueError):   # missing, or cut off: no report
+            report = None
+        startup = report.get("lag_rule_startup") if isinstance(report, dict) else None
+        if not isinstance(startup, dict) or startup.get("stall_repair") is not True:
+            problems.append("controller.stall_repair is true, but the program did not report it at its start")
+    event = stall_event_of(cfg)
+    if event is not None:
+        late = df[df["stall_delay_ms"] > 0]["client_id"].tolist() if "stall_delay_ms" in df.columns else []
+        if late != [event["client"]]:
+            problems.append(f"stall event: expected one late round, of client {event['client']}, "
+                            f"found late rounds of clients: {', '.join(map(str, late)) or 'none'}")
+    return problems
 
 
 # --- reduction ---------------------------------------------------------------
@@ -550,6 +576,8 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
             for name in UNREAD_FILES:
                 if (artifacts / name).is_file():
                     shutil.copy2(artifacts / name, dest / name)
+            if cfg is not None:
+                problems += stall_problems(cfg, df, artifacts / "run_config.json")
             if cfg is not None and cfg.get("verification_batching", {}).get("scheduler") == "wisp":
                 counts, found = package_decisions(artifacts / DECISION_LOG, dest, len(df))
                 fields.update(counts)
