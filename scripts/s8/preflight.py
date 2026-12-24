@@ -276,6 +276,7 @@ class Preflight:
             builder = YamlBuilder(Path(tmp))
             for stage in dict.fromkeys(j.stage for j in jobs):
                 tags: set[str] = set()
+                tags_by_job: dict[str, set[str]] = {}
                 for job in (j for j in jobs if j.stage == stage):
                     for name in (job.list_a, job.list_b):
                         if name is None:
@@ -298,6 +299,7 @@ class Preflight:
                             if tag in tags:
                                 self.problems.add(where, f"tag {tag} appears twice in stage {stage}")
                             tags.add(tag)
+                            tags_by_job.setdefault(job.job, set()).add(tag)
                             if "--out-dir" in words:
                                 self.problems.add(where, "the launcher sets --out-dir; remove it from the line")
                                 continue
@@ -313,6 +315,8 @@ class Preflight:
                                                       words, tag, builder)
                             except Exception as exc:  # noqa: BLE001 - every failure is a problem to list
                                 self.problems.add(where, f"{type(exc).__name__}: {exc}")
+                if stage in kc.S12_STAGES:
+                    self.check_jobs(stage, tags_by_job)
         if self.split_rows is None:
             for model, where in self.models.items():
                 problem = weights_problem(model, os.environ.get("HF_HUB_CACHE"))
@@ -329,6 +333,14 @@ class Preflight:
                 self.problems.add(where, f"tag {tag}: the word {words[0]} is not allowed in stage {stage}")
         elif tag not in kc.STAGE_TAGS[stage]:
             self.problems.add(where, f"tag {tag} is not a run of stage {stage}")
+
+    def check_jobs(self, stage: str, tags_by_job: dict[str, set[str]]) -> None:
+        """Every run of a stage in S12_STAGES is in the job of its seed and in no other: the arms are compared within a job."""
+        for tag, (job, _) in kc.S12_RUNS[stage].items():
+            found = [number for number, tags in tags_by_job.items() if tag in tags]
+            if found != [job]:
+                place = f"in job {' and '.join(found)}" if found else "in no job"
+                self.problems.add(stage, f"tag {tag} is {place}, all runs of its seed belong to job {job}")
 
     # --- launcher environment ---------------------------------------------
     def check_exports(self, mode: str) -> None:
@@ -405,6 +417,7 @@ class Preflight:
                 and word not in kc.LAG_WORDS
                 and word not in kc.RA_WORDS
                 and word not in kc.S11_WORDS
+                and word not in kc.S12_WORDS
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
@@ -442,7 +455,7 @@ class Preflight:
         is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc", "s11_g3_dynfair")
         use_train_layout = is_dyn or stage in (
             "ra_core_native", "ra_native_smoke", "s11_core_native64",
-            "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke",
+            "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke", kc.S12_LIMITS,
         ) or (
             stage == "s11_smoke" and (mode == "native" or "dynsmoke" in kc.tag_words(m))
         )
@@ -457,11 +470,23 @@ class Preflight:
             or ("lag" if m["lag"] else "beta1" if m["beta1"] else "goodspeed" if m["goodspeed"]
                 else "lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
         )
+        # The stages in S12_STAGES alone have other depths and target rates than the rows of the paper: exactly those of the arm
+        # that the tag names. Their fixed depths are compared with the row at depth 4, the only one of the paper.
+        s12_arm, tail = None, kc.PAPER_TAIL
+        if stage in kc.S12_STAGES:
+            if m.group(0) not in kc.S12_RUNS[stage]:
+                return   # check_words has named the tag
+            _, s12_arm = kc.S12_RUNS[stage][m.group(0)]
+            tail = s12_arm.tail
+            if m["fixed"]:
+                arm = f"{m['fixed']}_depth{kc.PAPER_DEPTH}"
         x = kc.paper_x(mode, n, arm)
         if x is None:
             p.add(where, f"no row of the paper at N = {n} with mode {mode}")
             return
-        if m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
+        if s12_arm is not None:
+            x = x if s12_arm.x is None else s12_arm.x
+        elif m["x"]:    # an arm at its second target rate, which for lift can depend on the stage
             if is_s11_stage and arm == "wisp_stop":
                 x = kc.S11_WISP_TUNED_X.get((mode, n))
             elif is_s11_stage and arm == "lift":
@@ -493,6 +518,8 @@ class Preflight:
             allowed |= {"experiment.warmup_seconds", "capacity_search.warmup_seconds", "experiment.measurement_seconds"}
         if use_train_layout:
             allowed |= {"dataset.split"}
+        if s12_arm is not None:
+            allowed |= {"controller.gamma_choices", "simulation.gamma_max"} | ({"controller.fixed_gamma"} if m["fixed"] else set())
         for name in diff_keys(cfg, ref):
             if name not in allowed:
                 p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
@@ -532,8 +559,10 @@ class Preflight:
                          "verification_batching.wisp_batch_time_ms": kc.WISP_BATCH_TIME_MS[mode],
                          "verification_batching.wisp_stop": m["wisp"] == "wisp_stop"}
         expected |= declared
+        if s12_arm is not None:
+            expected |= {"controller.gamma_choices": list(range(s12_arm.largest + 1)), "simulation.gamma_max": s12_arm.largest}
         native = mode == "native"
-        expected["models.target_native_tail"] = kc.PAPER_TAIL if native else "<absent>"
+        expected["models.target_native_tail"] = tail if native else "<absent>"
         have = flatten(cfg)
         for name, value in expected.items():
             found = have.get(name, "<absent>")
@@ -557,6 +586,8 @@ class Preflight:
             allowed_seeds = kc.S11_G12_SEEDS
         elif stage == "s11_g3_dynfair":
             allowed_seeds = kc.S11_G3_SEEDS
+        elif stage in kc.S12_STAGES:
+            allowed_seeds = tuple(seed for seeds in kc.S12_JOB_SEEDS[stage].values() for seed in seeds)
         elif is_s11_stage:
             allowed_seeds = kc.S11_EVAL_SEEDS
         else:
@@ -564,8 +595,8 @@ class Preflight:
         if int(m["seed"]) not in allowed_seeds or m["repeat"]:
             seed_desc = ", ".join(str(s) for s in allowed_seeds)
             p.add(where, f"seeds are {seed_desc}, each once")
-        if m["tail"] != (str(kc.PAPER_TAIL) if native else None):
-            p.add(where, f"tag tail {m['tail']}: native runs have tail {kc.PAPER_TAIL}, fan-out runs none")
+        if m["tail"] != (str(tail) if native else None):
+            p.add(where, f"tag tail {m['tail']}: native runs have tail {tail}, fan-out runs none")
         if (have.get("models.target_verify_mode") == "v1_native") != native:
             p.add(where, f"{mode} run with verify mode {have.get('models.target_verify_mode')}")
         catalog = layout["questions_per_client"] * layout["population_n_max"]

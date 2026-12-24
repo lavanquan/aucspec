@@ -155,12 +155,18 @@ VARIANTS = {
         "verification_batching.max_batch_size": 20,
     },
     "cyc": lambda depth: {"simulation.cycle_prompts": True},
+    # words of S12_STAGES: at most this many requests in a batch, and a depth set of 0 to 8
+    "max12": lambda depth: {"verification_batching.max_batch_size": 12},
+    "max10": lambda depth: {"verification_batching.max_batch_size": 10},
+    "max6": lambda depth: {"verification_batching.max_batch_size": 6},
+    "gmax8": lambda depth: {"controller.gamma_choices": list(range(9)), "simulation.gamma_max": 8},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama", "cyc")
+S12_WORDS = ("max12", "max10", "max6", "gmax8")
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -200,7 +206,12 @@ S11_EVAL_STAGES = (
     "s11_g2_fanout64",
     "s11_g3_dynfair",
 )
-S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES
+# Two stages with the lag rule at a surplus cap of 20 and its rivals: request limits and a larger depth set under the native
+# verifier, fixed depths under the fan-out verifier. They are also in S11_STAGES, because package_runs.py and the general
+# checks treat them as the stages with the same arms.
+S12_LIMITS, S12_DEPTHS = "s12_limits_native64", "s12_depths_fanout"
+S12_STAGES = (S12_LIMITS, S12_DEPTHS)
+S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES + S12_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
@@ -208,6 +219,63 @@ S11_G12_SEEDS = (3401, 3402, 3403, 3404, 3405)
 S11_G3_SEEDS = (3501, 3502, 3503, 3504, 3505)
 S11_WISP_TUNED_X = {("native", 64): 10.8, ("fanout", 64): 10.8, ("native", 128): 10.8}
 S11_LIFT_CONST_X = {("fanout", 64): 11.0, ("native", 128): 7.0}
+
+# Every seed belongs to one job, with all runs of the seed.
+S12_JOB_SEEDS = {
+    S12_LIMITS: {"1": (3701,), "2": (3702,), "3": (3703,)},
+    S12_DEPTHS: {"1": (3751, 3752, 3753), "2": (3754, 3755)},
+}
+# Tuned target rate of a fixed depth under the fan-out verifier, by load and depth
+S12_FIXED_DEPTH_X = {
+    (40, 2): 12.6,
+    (40, 3): 5.04,
+    (64, 2): 7.65,
+    (64, 3): 5.61,
+}
+
+
+@dataclass(frozen=True)
+class S12Arm:
+    """One arm of a stage in S12_STAGES at one load."""
+    arm: str                     # as in the tag
+    words: tuple[str, ...]
+    x: float | None = None       # target rate, also in the tag; None: the rules of the arm use none, and its runs have the x of PAPER_X
+    largest: int = PAPER_DEPTH   # the depth set is 0 to this depth
+
+    @property
+    def tail(self) -> int:
+        """Native tail: that of the rows of the paper at depth 4, else the shortest that the depth set allows."""
+        return PAPER_TAIL if self.largest == PAPER_DEPTH else self.largest + 1
+
+
+S12_ARMS = {
+    S12_LIMITS: {64: (
+        S12Arm("lag", ("sync", "cap20")),
+        S12Arm("lag", ("sync", "cap20", "max12")),
+        S12Arm("lag", ("sync", "cap20", "max10")),
+        S12Arm("wisp_stop", ("sync",), x=10.8),
+        S12Arm("lag", ("sync", "cap20", "gmax8"), largest=8),
+        S12Arm("lag", ("sync", "cap20", "gmax8", "max6"), largest=8),
+        S12Arm("static_depth8", ("sync",), x=15.0, largest=8),
+        S12Arm("wisp_stop", ("sync", "gmax8"), x=12.6, largest=8),
+    )},
+    S12_DEPTHS: {n: (
+        S12Arm("lag", ("sync", "cap20")),
+        *(S12Arm(f"static_depth{depth}", ("sync",), x=S12_FIXED_DEPTH_X[n, depth]) for depth in (2, 3)),
+    ) for n in (40, 64)},
+}
+
+
+def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
+    head = f"native_{arm.arm}_n{n}_tail{arm.tail}" if stage == S12_LIMITS else f"fanout_{arm.arm}_n{n}"
+    x = "" if arm.x is None else f"_x{arm.x:g}"
+    return f"{head}_{'_'.join(arm.words)}{x}_s{seed}"
+
+
+# stage -> tag -> (number of its job, arm)
+S12_RUNS = {stage: {s12_tag(stage, n, arm, seed): (job, arm) for job, seeds in S12_JOB_SEEDS[stage].items() for seed in seeds
+                    for n, arms in S12_ARMS[stage].items() for arm in arms} for stage in S12_STAGES}
+
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
@@ -349,6 +417,7 @@ STAGE_TAGS = {
         {f"fanout_lag_n64_sync_cap20_dyn510_s{s}" for s in S11_G3_SEEDS}
         | {f"fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510_s{s}" for s in S11_G3_SEEDS}
     ),
+    **{stage: set(runs) for stage, runs in S12_RUNS.items()},
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}

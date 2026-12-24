@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import zlib
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ import compare_run_config as crc  # noqa: E402
 import package_runs as pr  # noqa: E402
 import paper_lists  # noqa: E402
 import preflight as pf  # noqa: E402
+import s12_lists  # noqa: E402
 import s8_common as kc  # noqa: E402
 
 PREFLIGHT = [sys.executable, str(KIT / "preflight.py")]
@@ -67,14 +69,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (666 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (720 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (666 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (765 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (819 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -98,11 +100,12 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_dyn_fanout": 18, "s11_dyn_native": 18,
         "s11_gs_native128": 10, "s11_llama_ra": 12,
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
-        "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10}
+        "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
+        "s12_depths_fanout": 30, "s12_limits_native64": 24}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1030,7 +1033,11 @@ def test_values_of_the_words():
             "gs600": {"controller.goodspeed_orig.budget_tokens": 600},
             "llama": {"models.target": SECOND_PAIR[0], "models.draft": SECOND_PAIR[1],
                       "verification_batching.max_batch_size": 20},
-            "cyc": {"simulation.cycle_prompts": True}}
+            "cyc": {"simulation.cycle_prompts": True},
+            "max12": {"verification_batching.max_batch_size": 12},
+            "max10": {"verification_batching.max_batch_size": 10},
+            "max6": {"verification_batching.max_batch_size": 6},
+            "gmax8": {"controller.gamma_choices": [0, 1, 2, 3, 4, 5, 6, 7, 8], "simulation.gamma_max": 8}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])
@@ -2861,3 +2868,377 @@ def test_dropped_export_fails(tmp_path):
                       env={"S8_TEST": "1", "S8_NATIVE_LAUNCHER": str(doctored)})
     assert r.returncode == 1
     assert "VLLM_ENABLE_V1_MULTIPROCESSING" in r.stdout
+
+
+# --- request limits under the native verifier, fixed depths under the fan-out verifier -------------------
+
+LIMITS, DEPTHS = "s12_limits_native64", "s12_depths_fanout"
+S12_ROWS = ("--split-rows", "train=7473,test=1319")
+S12_JOB_SEEDS = {(LIMITS, "1"): (3701,), (LIMITS, "2"): (3702,), (LIMITS, "3"): (3703,),
+                 (DEPTHS, "1"): (3751, 3752, 3753), (DEPTHS, "2"): (3754, 3755)}
+# Target rate of fixed depth 2 and of fixed depth 3 at N = 40 and at N = 64
+X40_2, X40_3, X64_2, X64_3 = 12.6, 5.04, 7.65, 5.61
+# Written out, not computed. By tag without the seed: policy, largest depth of the set, tail, request limit, target rate x, fixed depth.
+# The rules of the lag arms use no target rate; their x is the one of the earlier runs of the same arm and load.
+S12_SETTINGS = {
+    LIMITS: {
+        "native_lag_n64_tail8_sync_cap20": ("capacity_dpp", 4, 8, 32, 9.0, None),
+        "native_lag_n64_tail8_sync_cap20_max12": ("capacity_dpp", 4, 8, 12, 9.0, None),
+        "native_lag_n64_tail8_sync_cap20_max10": ("capacity_dpp", 4, 8, 10, 9.0, None),
+        "native_wisp_stop_n64_tail8_sync_x10.8": ("wisp", 4, 8, 32, 10.8, None),
+        "native_lag_n64_tail9_sync_cap20_gmax8": ("capacity_dpp", 8, 9, 32, 9.0, None),
+        "native_lag_n64_tail9_sync_cap20_gmax8_max6": ("capacity_dpp", 8, 9, 6, 9.0, None),
+        "native_static_depth8_n64_tail9_sync_x15": ("fixed_gamma", 8, 9, 32, 15.0, 8),
+        "native_wisp_stop_n64_tail9_sync_gmax8_x12.6": ("wisp", 8, 9, 32, 12.6, None),
+    },
+    DEPTHS: {
+        "fanout_lag_n40_sync_cap20": ("capacity_dpp", 4, None, 32, 6.3, None),
+        f"fanout_static_depth2_n40_sync_x{X40_2}": ("fixed_gamma", 4, None, 32, X40_2, 2),
+        f"fanout_static_depth3_n40_sync_x{X40_3}": ("fixed_gamma", 4, None, 32, X40_3, 3),
+        "fanout_lag_n64_sync_cap20": ("capacity_dpp", 4, None, 32, 5.1, None),
+        f"fanout_static_depth2_n64_sync_x{X64_2}": ("fixed_gamma", 4, None, 32, X64_2, 2),
+        f"fanout_static_depth3_n64_sync_x{X64_3}": ("fixed_gamma", 4, None, 32, X64_3, 3),
+    },
+}
+
+
+def _s12_jobs() -> dict[tuple[str, str], tuple[list[str], list[str]]]:
+    """(stage, job) -> the list lines of slot A and of slot B."""
+    return {(job.stage, job.job): tuple(kc.read_list(kc.LISTS_DIR / name) for name in (job.list_a, job.list_b))
+            for job in kc.read_stages() if job.stage in S12_SETTINGS}
+
+
+def _s12_tag(line: str) -> str:
+    return kc.tag_of(kc.split_words(line))
+
+
+def test_s12_lists_are_those_of_the_generator():
+    lists = s12_lists.all_lists()
+    assert sorted(lists) == sorted(path.name for path in kc.LISTS_DIR.glob("s12_*.txt")) and len(lists) == 10
+    for name, text in lists.items():
+        assert (kc.LISTS_DIR / name).read_bytes() == text.encode("utf-8"), name
+
+
+def test_s12_jobs_seeds_and_order():
+    """54 runs. Every arm of a seed is in the one job of the seed, and two runs of the same arm never start together."""
+    jobs = _s12_jobs()
+    assert list(jobs) == [(DEPTHS, "1"), (DEPTHS, "2"), (LIMITS, "1"), (LIMITS, "2"), (LIMITS, "3")]
+    seen = []
+    for (stage, job), slots in jobs.items():
+        tags = [[_s12_tag(line) for line in slot] for slot in slots]
+        assert sorted(tags[0] + tags[1]) == sorted(f"{arm}_s{seed}" for arm in S12_SETTINGS[stage] for seed in S12_JOB_SEEDS[stage, job])
+        assert len(tags[0]) == len(tags[1])
+        for one, two in zip(*tags):
+            a, b = (re.sub(r"_n\d+|_s\d+$|_x[\d.]+", "", tag) for tag in (one, two))
+            assert a != b, (one, two)
+        for slot in tags:
+            if stage == LIMITS:      # equal wall time in the two slots
+                assert sorted("_tail9_" in tag for tag in slot) == [False, False, True, True]
+            else:                     # the runs of a seed one after the other, every arm once in each slot
+                for k, seed in enumerate(S12_JOB_SEEDS[stage, job]):
+                    three = slot[3 * k:3 * k + 3]
+                    assert all(tag.endswith(f"_s{seed}") for tag in three)
+                    assert sorted(re.search(r"lag|depth\d", tag)[0] for tag in three) == ["depth2", "depth3", "lag"]
+        seen += tags[0] + tags[1]
+    assert len(seen) == len(set(seen)) == 54
+
+
+def test_s12_arms_change_slot_and_place():
+    for stage, arms in S12_SETTINGS.items():
+        for arm in arms:
+            where = [(slot, place % (4 if stage == LIMITS else 3)) for slots in (v for (s, _), v in _s12_jobs().items() if s == stage)
+                     for slot, lines in zip("AB", slots) for place, line in enumerate(lines) if _s12_tag(line).rsplit("_s", 1)[0] == arm]
+            assert {slot for slot, _ in where} == {"A", "B"} and len({place for _, place in where}) == 3, arm
+
+
+def test_s12_rows_of_the_stage_table():
+    """The jobs have names, lists and output folders of their own: submit_s8.sh makes all three from the stage and the job number."""
+    rows = [(j.stage, j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in kc.read_stages() if j.stage.startswith("s12_")]
+    assert rows == [(stage, job, mode, "07:00:00", "go", f"{stage}_{job}A.txt", f"{stage}_{job}B.txt")
+                    for stage, mode, count in ((DEPTHS, "fanout", 2), (LIMITS, "native", 3)) for job in map(str, range(1, count + 1))]
+
+
+@pytest.mark.parametrize("stage", [LIMITS, DEPTHS])
+def test_s12_settings_of_every_run(stage):
+    native = stage == LIMITS
+    lines = {_s12_tag(line): line for (s, _), slots in _s12_jobs().items() if s == stage for slot in slots for line in slot}
+    absent = "<absent>"
+    for tag, line in lines.items():
+        arm, seed = tag.rsplit("_s", 1)
+        policy, largest, tail, limit, x, depth = S12_SETTINGS[stage][arm]
+        lag = "_lag_" in tag
+        have = pf.flatten(crc.config_of_line("native" if native else "fanout", line))
+        wisp = policy == "wisp"
+        expected = {
+            "controller.policy": policy, "verification_batching.scheduler": "wisp" if wisp else "capacity_knapsack",
+            "controller.gamma_choices": list(range(largest + 1)), "simulation.gamma_max": largest,
+            "models.target_native_tail": tail or absent, "verification_batching.max_batch_size": limit,
+            "simulation.min_interactivity_tps": x, "controller.min_interactivity_tps": x,
+            "controller.fixed_gamma": depth or 4, "simulation.seed": int(seed),
+            "simulation.num_clients": int(re.search(r"_n(\d+)_", tag)[1]),
+            "controller.lag_rule": True if lag else absent, "controller.lag_rule_surplus_cap": 20.0 if lag else absent,
+            "controller.beta_fair_ra": absent, "controller.lag_rule_hold_back_mode": absent, "controller.lag_rule_aging_only": absent,
+            "controller.lift_join_active_mean": absent, "simulation.membership_event": absent, "simulation.cycle_prompts": absent,
+            "verification_batching.verify_token_budget": 100, "verification_batching.wait_for_all_drafts": True,
+            "verification_batching.wisp_stop": True if wisp else absent,
+            "verification_batching.wisp_service_ms": 148 if wisp else absent,
+            "verification_batching.wisp_batch_time_ms": [20.0, 3.86, 0.03] if wisp else absent,
+            "controller.capacity_dpp.z_weight": 500 if lag else 50,
+            "dataset.name": "gsm8k", "dataset.split": "train" if native else "test", "dataset.max_new_tokens": 96,
+            "simulation.questions_per_client": 116 if native else 20, "simulation.population_n_max": 64,
+            "simulation.require_full_catalog": True, "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0,
+        }
+        assert {key: have.get(key, absent) for key in expected} == expected, tag
+
+
+@pytest.mark.parametrize("new, stage, old", [
+    ("native_lag_n64_tail8_sync_cap20_s3701", "s11_core_native64", "native_lag_n64_tail8_sync_cap20_s3301"),
+    ("native_wisp_stop_n64_tail8_sync_x10.8_s3701", "s11_core_native64", "native_wisp_stop_n64_tail8_sync_x10.8_s3301"),
+    ("fanout_lag_n40_sync_cap20_s3751", "s11_g1_fanout40", "fanout_lag_n40_sync_cap20_s3401"),
+    ("fanout_lag_n64_sync_cap20_s3751", "s11_g2_fanout64", "fanout_lag_n64_sync_cap20_s3401"),
+])
+def test_s12_arms_that_ran_before_differ_in_the_seed_only(new, stage, old):
+    line = crc.line_of_tag(old, stage)[2]
+    assert crc.line_of_tag(new)[2] == line.replace(old.rsplit("_s", 1)[1], new.rsplit("_s", 1)[1])
+
+
+@pytest.mark.parametrize("tag, base, keys", [
+    ("native_lag_n64_tail8_sync_cap20_max12_s3701", "native_lag_n64_tail8_sync_cap20_s3701", ["verification_batching.max_batch_size"]),
+    ("native_lag_n64_tail8_sync_cap20_max10_s3701", "native_lag_n64_tail8_sync_cap20_s3701", ["verification_batching.max_batch_size"]),
+    ("native_lag_n64_tail9_sync_cap20_gmax8_s3701", "native_lag_n64_tail8_sync_cap20_s3701",
+     ["controller.gamma_choices", "models.target_native_tail", "simulation.gamma_max"]),
+    ("native_lag_n64_tail9_sync_cap20_gmax8_max6_s3701", "native_lag_n64_tail9_sync_cap20_gmax8_s3701",
+     ["verification_batching.max_batch_size"]),
+])
+def test_s12_a_word_changes_its_settings_and_nothing_else(tag, base, keys):
+    one, two = (_native_yaml(kc.split_words(crc.line_of_tag(name)[2])) for name in (tag, base))
+    assert [key for key in pf.diff_keys(one, two) if key != "simulation.output_csv"] == keys
+
+
+@pytest.mark.parametrize("stage, runs", [(LIMITS, 24), (DEPTHS, 30)])
+def test_s12_preflight_accepts_the_stage(stage, runs):
+    r = run_preflight(*S12_ROWS, "--stage", stage)
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == f"PREFLIGHT OK ({runs} runs)", r.stdout + r.stderr
+
+
+EIGHT = "--gamma-choices 0,1,2,3,4,5,6,7,8 "
+L12, L8, L86 = (f"native_lag_n64_{arm}_s3701" for arm in ("tail8_sync_cap20_max12", "tail9_sync_cap20_gmax8", "tail9_sync_cap20_gmax8_max6"))
+W4, W8, S8 = "native_wisp_stop_n64_tail8_sync_x10.8_s3701", "native_wisp_stop_n64_tail9_sync_gmax8_x12.6_s3701", "native_static_depth8_n64_tail9_sync_x15_s3701"
+F2 = f"fanout_static_depth2_n40_sync_x{X40_2}_s3751"
+LAG40 = "fanout_lag_n40_sync_cap20_s3751"
+
+
+@pytest.mark.parametrize("stage, tag, edits, message", [
+    # the request limit
+    (LIMITS, L12, [("max_batch_size=12", "max_batch_size=32")], "verification_batching.max_batch_size = 32, expected 12"),
+    (LIMITS, L86, [("max_batch_size=6", "max_batch_size=32")], "verification_batching.max_batch_size = 32, expected 6"),
+    (LIMITS, L8, [("--tag ", "--set verification_batching.max_batch_size=6 --tag ")], "verification_batching.max_batch_size = 6, expected 32"),
+    (LIMITS, W4, [("max_batch_size=32", "max_batch_size=12")], "verification_batching.max_batch_size = 12, expected 32"),
+    (LIMITS, W4, [("max_batch_size=32", "max_batch_size=12"), ("_sync_x", "_sync_max12_x")], f"is not a run of stage {LIMITS}"),
+    (LIMITS, S8, [("max_batch_size=32", "max_batch_size=12")], "verification_batching.max_batch_size = 12, expected 32"),
+    (DEPTHS, F2, [("max_batch_size=32", "max_batch_size=12")], "verification_batching.max_batch_size = 12, expected 32"),
+    # the depth and the tail
+    (LIMITS, L8, [("target_native_tail=9", "target_native_tail=8")], "models.target_native_tail = 8, expected 9"),
+    (LIMITS, L8, [("target_native_tail=9", "target_native_tail=8"), ("_tail9_", "_tail8_")], f"is not a run of stage {LIMITS}"),
+    (LIMITS, S8, [("target_native_tail=9", "target_native_tail=8")], "models.target_native_tail = 8, expected 9"),
+    (LIMITS, W4, [("target_native_tail=8", "target_native_tail=9")], "models.target_native_tail = 9, expected 8"),
+    (LIMITS, L8, [(EIGHT, "")], "controller.gamma_choices = [0, 1, 2, 3, 4], expected"),
+    (LIMITS, W8, [(EIGHT, "")], "simulation.gamma_max = 4, expected 8"),
+    (LIMITS, L12, [("--tag ", f"{EIGHT}--tag ")], "simulation.gamma_max = 8, expected 4"),
+    (LIMITS, S8, [("fixed_gamma=8", "fixed_gamma=6")], "controller.fixed_gamma = 6, expected 8"),
+    (DEPTHS, LAG40, [("--tag ", f"{EIGHT}--tag ")], "simulation.gamma_max = 8, expected 4"),
+    (DEPTHS, F2, [("--tag ", f"{EIGHT}--tag ")], "simulation.gamma_max = 8, expected 4"),
+    (DEPTHS, F2, [("--tag ", f"{EIGHT}--tag "), ("fixed_gamma=2", "fixed_gamma=8"), ("_depth2_", "_depth8_")], f"is not a run of stage {DEPTHS}"),
+    (DEPTHS, F2, [("fixed_gamma=2", "fixed_gamma=3")], "controller.fixed_gamma = 3, expected 2"),
+    # the target rate
+    (LIMITS, W4, [("--cells 10.8:", "--cells 12.6:")], "simulation.min_interactivity_tps = 12.6, expected 10.8"),
+    (LIMITS, W8, [("--cells 12.6:", "--cells 10.8:"), ("_x12.6_", "_x10.8_")], f"is not a run of stage {LIMITS}"),
+    (LIMITS, S8, [("--cells 15.0:", "--cells 9.0:")], "simulation.min_interactivity_tps = 9.0, expected 15.0"),
+    (DEPTHS, F2, [(f"--cells {X40_2}:", "--cells 5.0:")], f"simulation.min_interactivity_tps = 5.0, expected {X40_2}"),
+    (DEPTHS, F2, [(f"_x{X40_2}_", "_x5_"), (f"--cells {X40_2}:", "--cells 5.0:")], f"is not a run of stage {DEPTHS}"),
+    # the rest of a run
+    (LIMITS, L12, [("surplus_cap=20.0", "surplus_cap=40.0")], "controller.lag_rule_surplus_cap = 40.0, expected 20.0"),
+    (DEPTHS, F2, [("wait_for_all_drafts=true", "wait_for_all_drafts=false")], "verification_batching.wait_for_all_drafts = False, expected True"),
+    (DEPTHS, F2, [("--tag ", "--set dataset.split=train --tag ")], "dataset.split = 'train', "),
+    (DEPTHS, F2, [("--tag ", "--measurement-seconds 60 --tag ")], "experiment.measurement_seconds = 60.0, expected 120.0"),
+    (LIMITS, L12, [("3701", "3704")], f"_s3704 is not a run of stage {LIMITS}"),
+])
+def test_s12_preflight_refuses_a_wrong_line(tmp_path, stage, tag, edits, message):
+    lists = tmp_path / "lists"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    path, = (p for p in lists.glob(f"{stage}_*.txt") if f"--tag {tag} " in p.read_text(encoding="utf-8"))
+    lines = path.read_text(encoding="utf-8").splitlines()
+    at, = (i for i, line in enumerate(lines) if f"--tag {tag} " in line)
+    for old, new in edits:
+        assert old in lines[at], old
+        lines[at] = lines[at].replace(old, new)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    r = run_preflight(*S12_ROWS, "--stage", stage, "--lists-dir", str(lists))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("stage, source, target", [(LIMITS, "1A", "2A"), (DEPTHS, "1B", "2B")])
+def test_s12_preflight_refuses_a_seed_in_two_jobs(tmp_path, stage, source, target):
+    lists = tmp_path / "lists"
+    shutil.copytree(kc.LISTS_DIR, lists)
+    one, two = lists / f"{stage}_{source}.txt", lists / f"{stage}_{target}.txt"
+    first, rest = one.read_text(encoding="utf-8").split("\n", 1)
+    one.write_text(rest, encoding="utf-8")
+    two.write_text(two.read_text(encoding="utf-8") + first + "\n", encoding="utf-8")
+    r = run_preflight(*S12_ROWS, "--stage", stage, "--lists-dir", str(lists))
+    assert r.returncode == 1 and f"tag {_s12_tag(first)} is in job 2, all runs of its seed belong to job 1" in r.stdout, r.stdout
+    two.write_text((kc.LISTS_DIR / two.name).read_text(encoding="utf-8"), encoding="utf-8")   # now the run is in no job
+    r = run_preflight(*S12_ROWS, "--stage", stage, "--lists-dir", str(lists))
+    assert r.returncode == 1 and f"tag {_s12_tag(first)} is in no job, all runs of its seed belong to job 1" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("name, edits, message", [
+    ("s11_gs_native128_1A.txt", [("_cap20_", "_cap20_max12_"), ("max_batch_size=32", "max_batch_size=12")], "is not a run of stage s11_gs_native128"),
+    ("s11_gs_native128_1A.txt", [("_cap20_", "_cap20_gmax8_"), ("--tag ", f"{EIGHT}--tag ")], "is not a run of stage s11_gs_native128"),
+    ("s11_g3_dynfair_1A.txt", [("_cap20_", "_cap20_max10_"), ("max_batch_size=32", "max_batch_size=10")], "is not a run of stage s11_g3_dynfair"),
+    ("wisp_fanout_mid_load_1A.txt", [("_n56_", "_n56_max6_"), ("max_batch_size=32", "max_batch_size=6")],
+     "the word max6 is not allowed in stage wisp_fanout_mid_load"),
+    # without the word the settings of an old stage are as fixed as before
+    ("s11_gs_native128_1A.txt", [("--tag ", f"{EIGHT}--tag ")], "controller.gamma_choices = [0, 1, 2, 3, 4, 5, 6, 7, 8], row of the paper"),
+    ("s11_gs_native128_1A.txt", [("max_batch_size=32", "max_batch_size=12")], "verification_batching.max_batch_size = 12, expected 32"),
+    ("s11_gs_native128_1A.txt", [("target_native_tail=8", "target_native_tail=9")], "models.target_native_tail = 9, expected 8"),
+])
+def test_s12_words_and_settings_stay_out_of_the_other_stages(tmp_path, name, edits, message):
+    def edit(line):
+        for old, new in edits:
+            assert old in line, old
+            line = line.replace(old, new)
+        return line
+    r = run_preflight(*S12_ROWS, "--stage", name.rsplit("_", 1)[0], "--lists-dir", str(_lists_with(tmp_path, name, edit)))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
+
+
+def test_s12_submit_and_the_tools_after_the_runs(tmp_path):
+    repo, env = _submit_repo(tmp_path)
+    env["AUCSPEC_REPO"] = str(repo)
+    for stage, runs in ((DEPTHS, 30), (LIMITS, 24)):
+        r = _submit(repo, env, stage)
+        assert r.returncode == 2 and "only after a go message" in r.stderr
+        r = _submit(repo, env, stage, "go")
+        assert r.returncode == 0 and f"PREFLIGHT OK ({runs} runs)" in r.stdout, r.stdout + r.stderr
+        (tmp_path / stage / "runs").mkdir(parents=True)
+        for script, code, word, args in (("check_draft_overlap.py", 2, "absent", ["--stage", stage, str(tmp_path / stage / "runs")]),
+                                         ("package_runs.py", 3, "missing", [stage, "--outdir", str(tmp_path / stage), "--dest", str(tmp_path / "p")])):
+            r = subprocess.run([sys.executable, str(repo / "scripts/s8" / script), *args], capture_output=True, text=True, cwd=str(repo), check=False)
+            assert r.returncode == code and len([line for line in r.stdout.splitlines() if line.endswith(word)]) == runs, r.stdout + r.stderr
+    # singleton holds a job back only behind an earlier job of the same name
+    assert (tmp_path / "sbatch.log").read_text(encoding="utf-8").splitlines() == [
+        f"{repo.resolve()} --parsable --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --dependency=singleton --time=07:00:00 "
+        f"--job-name=s8_{stage}_{job} --output=results/s8/{stage}/jobs/{stage}_{job}_%j.out scripts/s8/seq_slots_s8.sh {mode} "
+        f"results/s8/{stage} scripts/s8/lists/{stage}_{job}A.txt scripts/s8/lists/{stage}_{job}B.txt"
+        for stage, mode, jobs in ((DEPTHS, "fanout", (1, 2)), (LIMITS, "native", (1, 2, 3))) for job in jobs]
+
+
+def test_s12_package_keeps_the_columns_of_the_lag_rule(tmp_path, capsys):
+    """The packager treats these stages as the earlier stages with the same arms: it names the columns of the queue and of the policy."""
+    tag = "native_static_depth8_n64_tail9_sync_x15_s3701"
+    status, dest = _package(tmp_path, LIMITS, [tag], df=_rounds(8))
+    sanity = _sanity(_members(dest / f"s8_{LIMITS}_all.tar.gz"), tag, LIMITS)
+    assert sanity["surplus_cap"] == "none" and sanity["static_depth"] == "8" and sanity["tail"] == "9"
+    assert sanity["missing_columns"] == ",".join(pr.WAIT_COLUMNS)   # asked for, and not in the made-up rounds
+
+
+def _s12_client():
+    from edge_specsim.models import ClientProfile, PromptSample
+    return ClientProfile(
+        client_id=0, prompt_queue=deque([PromptSample("s", "gsm8k", "q", 96)]), draft_model_id="d", draft_device_class="default",
+        draft_tokens_per_second=40.0, draft_fixed_latency_ms=10.0, rtt_ms=50.0, uplink_mbps=25.0, downlink_mbps=50.0,
+        uplink_base_snr_db=12.0, downlink_base_snr_db=15.0, uplink_snr_jitter_db=0.0, downlink_snr_jitter_db=0.0,
+        snr_period_ms=1000.0, snr_phase_rad=0.0, wireless_weight=1.0, packet_loss=0.0)
+
+
+@pytest.mark.parametrize("largest, limit, k0", [(4, 32, 20), (4, 12, 12), (4, 10, 10), (8, 32, 11), (8, 6, 6)])
+def test_s12_the_program_takes_each_depth_and_limit(monkeypatch, largest, limit, k0):
+    """Single decisions, no run: a client whose tokens are all accepted gets the largest depth of the set from every policy."""
+    monkeypatch.syspath_prepend(str(REPO / "legacy" / "src"))
+    from edge_specsim.controller import OnlineController
+    from edge_specsim.lag_rule import LagRuleState
+
+    client = _s12_client()
+    for _ in range(200):
+        client.observe_acceptance_feedback(proposed_tokens=largest, accepted_length=largest, inspected_tokens=largest)
+    client.refresh_learning_stats(200)
+    rule = LagRuleState(client_ids=[0, 1], theta=0.03, gmax=largest, budget=100, bmax=limit, surplus_cap=20.0,
+                        client_draft_profiles={0: (10.0, 25.0), 1: (10.0, 25.0)})
+    assert rule.k0 == k0
+    for policy in ("capacity_dpp", "wisp", "fixed_gamma"):
+        controller = OnlineController(list(range(largest + 1)), V=1100.0, min_tps=9.0, server_price_scale=0.02, policy=policy, fixed_gamma=largest)
+        if policy == "capacity_dpp":
+            controller.lag_rule = rule
+        assert controller.choose_gamma(client, 1) == largest, policy
+
+
+def test_s12_readme():
+    """Both stages are submitted one after the other, the fixed depths first; the counts and the tags are those of the kit."""
+    text = _readme_section("## Request limits at native N = 64, fixed depths at fan-out N = 40 and 64")
+    lines = [line.split("#")[0].strip() for line in text.splitlines()]
+    submits = [k for k, line in enumerate(lines) if line.startswith("bash scripts/s8/submit_s8.sh ")]
+    assert [lines[k] for k in submits] == [f"bash scripts/s8/submit_s8.sh {stage} go" for stage in (DEPTHS, LIMITS)] and submits[1] == submits[0] + 1
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["720", "30", "24"]
+    assert set(re.findall(r"^\| `(\S+)` \|", text, re.M)) == {arm for arms in S12_SETTINGS.values() for arm in arms}
+
+
+def _s12_readme_block(start: str) -> str:
+    """The commands of the block that starts with these words in the section of the new stages."""
+    blocks = _readme_section("## Request limits at native N = 64, fixed depths at fan-out N = 40 and 64").split("```")[1::2]
+    block, = (b.removeprefix("bash\n") for b in blocks if b.removeprefix("bash\n").lstrip().startswith(start))
+    return block
+
+
+def test_s12_readme_sets_aside_every_run_of_a_dead_job(tmp_path):
+    """The commands as they stand in the README: every file of the job is kept and packed, and the runs of the other job stay."""
+    stage = DEPTHS
+    shutil.copytree(kc.LISTS_DIR, tmp_path / "scripts/s8/lists")
+    out = tmp_path / "results/s8" / stage
+    for name in ("runs", "jobs", "logs"):
+        (out / name).mkdir(parents=True)
+    tags = {job: [_s12_tag(line) for slot in slots for line in slot] for (s, job), slots in _s12_jobs().items() if s == stage}
+    started, stopped = tags["1"][:-1], tags["1"][-2]        # the last run had not started, the one before was stopped: no .meta file
+    for tag in started + tags["2"]:
+        (out / "runs" / tag / "raw").mkdir(parents=True)
+        (out / "runs" / f"{tag}.log").write_text(tag, encoding="utf-8")
+        if tag != stopped:
+            (out / "runs" / f"{tag}.meta").write_text(tag, encoding="utf-8")
+    kept = [f"{stage}_1_77.out", "run_meta_77_A.txt", "run_meta_77_B.txt"]
+    for folder, name in zip(("jobs", "logs", "logs"), kept):
+        (out / folder / name).write_text(name, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("sacct", 'echo "$*"'), ("sha256sum", 'echo "hash  $1"')):
+        (bin_dir / name).write_text(f"#!/bin/bash\n{text}\n", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    block = _s12_readme_block("st=<stage>;").replace("<stage>", stage).replace("<jobid>", "77").replace("<job>", "1")
+    r = subprocess.run(["bash", "-e", "-c", block], capture_output=True, text=True, cwd=str(tmp_path), check=False,
+                       env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "COPYFILE_DISABLE": "1"})   # no ._ files from tar on macOS
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    files ={name for tag in started for name in (tag, f"{tag}.log", f"{tag}.meta")} - {f"{stopped}.meta"}
+    aside = {path.name for path in (out / "set_aside/77").iterdir()}
+    assert aside == files | {"sacct.txt", *kept}
+    assert {path.name for path in (out / "runs").iterdir()} == {name for tag in tags["2"] for name in (tag, f"{tag}.log", f"{tag}.meta")}
+    assert (out / "set_aside/77/sacct.txt").read_text(encoding="utf-8").startswith("-j 77 --format=JobID")
+    archive = tmp_path / f"results/s8/packages/s8_{stage}_set_aside_77.tar.gz"
+    with tarfile.open(archive) as tar:
+        assert {name.split("/")[1] for name in tar.getnames() if "/" in name} == aside
+    assert archive.with_name(archive.name + ".sha256").read_text(encoding="utf-8") == f"hash  {archive.name}\n"
+
+
+@pytest.mark.parametrize("stage", [DEPTHS, LIMITS])
+def test_s12_readme_checks_and_packs_one_stage(tmp_path, stage):
+    """The output of the overlap check is a file beside the archive, with one line per run of this stage and nothing else."""
+    repo, env = _submit_repo(tmp_path)
+    (repo / "scripts/s8/python_env_s8.sh").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    tag = min(kc.STAGE_TAGS[stage])
+    _write_raw(repo / "results/s8" / stage / "runs" / tag, tag)
+    block = _s12_readme_block(f"st={DEPTHS} ")
+    block = block.replace(f"st={DEPTHS} ", f"st={stage} ", 1).replace(" --population <population file>", "")
+    r = subprocess.run(["bash", "-c", block], capture_output=True, text=True, cwd=str(repo), env=env, check=False)
+    assert "overlap exit=2" in r.stdout and f"{tag} packaged" in r.stdout, r.stdout + r.stderr   # the other runs are absent
+    packages = repo / "results/s8/packages"
+    assert sorted(path.name for path in packages.iterdir()) == [f"s8_{stage}_all.tar.gz", f"s8_{stage}_all.tar.gz.sha256", f"s8_{stage}_overlap.txt"]
+    lines = (packages / f"s8_{stage}_overlap.txt").read_text(encoding="utf-8").splitlines()
+    assert sorted(line.partition(": ")[0] for line in lines) == sorted(kc.STAGE_TAGS[stage])
