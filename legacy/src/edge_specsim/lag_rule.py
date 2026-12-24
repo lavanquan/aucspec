@@ -185,6 +185,35 @@ def lag_rule_surplus_cap_setting(
     return val
 
 
+def stall_repair_setting(
+    controller_cfg: dict[str, Any],
+    batching_cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Parse optional controller.stall_repair (default false).
+
+    When true, a client also leaves the active set at a batch start if the
+    server holds no request of it and T_OUT_MS have passed since its last
+    receipt. It needs a controller with an active set (lag_rule or
+    beta_fair_ra). It also needs wait_for_all_drafts: only then is every
+    receipt of the batch before known when the next batch is planned.
+    """
+    cfg = controller_cfg or {}
+    raw = cfg.get("stall_repair", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"controller.stall_repair must be true or false, got {raw!r}")
+    if not raw:
+        return False
+    if cfg.get("lag_rule", False) is not True and cfg.get("beta_fair_ra", False) is not True:
+        raise ValueError(
+            "controller.stall_repair: true requires controller.lag_rule or controller.beta_fair_ra: true"
+        )
+    if (batching_cfg or {}).get("wait_for_all_drafts", False) is not True:
+        raise ValueError(
+            "controller.stall_repair: true requires verification_batching.wait_for_all_drafts: true"
+        )
+    return True
+
+
 def lift_join_active_mean_setting(controller_cfg: dict[str, Any]) -> bool:
     """Parse optional controller.lift_join_active_mean (default false).
 
@@ -568,6 +597,8 @@ class LagBatchPlan:
     had_overdue: bool
     warnings: tuple[str, ...]
     state_version: int
+    # The clients of expired_ids that leave by controller.stall_repair only.
+    stalled_ids: tuple[int, ...] = ()
 
 
 def select_batch_core(
@@ -676,6 +707,7 @@ class LagRuleState:
         aging_only: bool = False,
         target_rate_x: float | None = None,
         surplus_cap: float | None = None,
+        stall_repair: bool = False,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -711,6 +743,7 @@ class LagRuleState:
         self.aging_only = bool(aging_only)
         self.target_rate_x = None if target_rate_x is None else float(target_rate_x)
         self.surplus_cap: float | None = None if surplus_cap is None else float(surplus_cap)
+        self.stall_repair = bool(stall_repair)
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -744,10 +777,12 @@ class LagRuleState:
         self.surplus_cap_clamp_count = 0
         self.surplus_cap_clipped_tokens = 0.0
         self.expired_events: list[list[float]] = []
+        # [client, batch start, last receipt] of every removal by stall_repair
+        self.stall_removed_events: list[list[float]] = []
         self.warnings: list[str] = []
 
     def startup_info(self) -> dict[str, Any]:
-        return {
+        info = {
             "lag_rule": True,
             "theta": self.theta,
             "b": self.b,
@@ -768,6 +803,9 @@ class LagRuleState:
             "target_rate_x": self.target_rate_x,
             "surplus_cap": self.surplus_cap,
         }
+        if self.stall_repair:
+            info["stall_repair"] = True
+        return info
 
     def _apply_surplus_cap(
         self,
@@ -804,6 +842,20 @@ class LagRuleState:
                 if idle_t is not None and float(now) - float(idle_t) >= T_OUT_MS:
                     expired.append(c)
         return expired
+
+    def _find_stalled(self, eligible: Sequence[Any], now: float, expired: Sequence[int]) -> list[int]:
+        """controller.stall_repair: active clients, not already in `expired`, of
+        which the server holds no request at time now and whose last receipt is
+        at least T_OUT_MS old. `eligible` holds the requests that have arrived
+        by now, so time that a request waits at the server never counts."""
+        if not self.stall_repair:
+            return []
+        at_server = {int(req.client_id) for req in eligible}
+        return [
+            c
+            for c in sorted(self.active - at_server - set(expired))
+            if float(now) - self.last_receipt_time[c] >= T_OUT_MS
+        ]
 
     def expire_idle(self, now: float) -> list[int]:
         """R4: remove c in A with no request in flight and now - idle_since[c] >= 2000.0 ms.
@@ -941,6 +993,8 @@ class LagRuleState:
         for the same batch.
         """
         expired = self._find_expired(now)
+        stalled = self._find_stalled(eligible, now, expired)
+        expired += stalled
         sim_active = set(self.active) - set(expired)
         sim_present = set(self.present) - set(expired)
         sim_S = {c: v for c, v in self.S.items() if c in sim_active}
@@ -977,6 +1031,7 @@ class LagRuleState:
                 had_overdue=False,
                 warnings=(),
                 state_version=self._state_version,
+                stalled_ids=tuple(stalled),
             )
 
         aging_rate = float(self.target_rate_x) if self.aging_only and self.target_rate_x is not None else mhat
@@ -1005,6 +1060,7 @@ class LagRuleState:
             had_overdue=had_od,
             warnings=tuple(local_warnings),
             state_version=self._state_version,
+            stalled_ids=tuple(stalled),
         )
 
     def commit_batch(
@@ -1024,6 +1080,8 @@ class LagRuleState:
                 self.S.pop(c, None)
                 self.present.discard(c)
                 self.expired_events.append([c, plan.now])
+        for c in plan.stalled_ids:
+            self.stall_removed_events.append([c, plan.now, self.last_receipt_time[c]])
         self._apply_surplus_cap()
         for c, lifted_s in plan.admitted_ids:
             if c not in self.present:
@@ -1141,7 +1199,7 @@ class LagRuleState:
         return True
 
     def summary(self) -> dict[str, Any]:
-        return {
+        info = {
             **self.startup_info(),
             "hold_yes": self.hold_yes,
             "hold_no": self.hold_no,
@@ -1154,6 +1212,9 @@ class LagRuleState:
             "warnings": list(self.warnings),
             "final_active_set_size": len(self.active),
         }
+        if self.stall_repair:
+            info["stall_removed_events"] = list(self.stall_removed_events)
+        return info
 
 
 class BetaFairRAState(LagRuleState):
@@ -1185,6 +1246,7 @@ class BetaFairRAState(LagRuleState):
         join_at: dict[int, float] | None = None,
         leave_at: dict[int, float] | None = None,
         n_i_timing_mode: str = N_I_TIMING_MODE_VIRTUAL_CLOCK,
+        stall_repair: bool = False,
     ) -> None:
         if (
             isinstance(rate_window_ms, bool)
@@ -1210,6 +1272,7 @@ class BetaFairRAState(LagRuleState):
             join_at=join_at,
             leave_at=leave_at,
             n_i_timing_mode=n_i_timing_mode,
+            stall_repair=stall_repair,
         )
         self.beta = float(beta)
         self.eps = float(eps)
@@ -1334,6 +1397,8 @@ class BetaFairRAState(LagRuleState):
     ) -> LagBatchPlan:
         """Side-effect-free beta-fair batch selection with overdue guard."""
         expired = self._find_expired(now)
+        stalled = self._find_stalled(eligible, now, expired)
+        expired += stalled
         sim_active = set(self.active) - set(expired)
         sim_present = set(self.present) - set(expired)
         sim_S = {c: v for c, v in self.S.items() if c in sim_active}
@@ -1381,6 +1446,7 @@ class BetaFairRAState(LagRuleState):
                 had_overdue=False,
                 warnings=(),
                 state_version=self._state_version,
+                stalled_ids=tuple(stalled),
             )
 
         k0 = capacity_floor_k0(budget, bmax, self.gmax)
@@ -1442,4 +1508,5 @@ class BetaFairRAState(LagRuleState):
             had_overdue=had_od,
             warnings=(),
             state_version=self._state_version,
+            stalled_ids=tuple(stalled),
         )

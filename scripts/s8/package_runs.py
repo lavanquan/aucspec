@@ -5,7 +5,8 @@ results/s8/<stage>/runs/:
 
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES, PAPER_COLUMNS for
-  the stages in PAPER_STAGES and WAIT_COLUMNS for those in WAIT_STAGES) and
+  the stages in PAPER_STAGES, WAIT_COLUMNS for those in WAIT_STAGES and
+  STALL_COLUMNS for a run with simulation.stall_event) and
   gzipped, one line per round. The written file is then read back with the csv module and compared with the raw file,
   cell by cell: the same text, or the same double bit for bit. If one cell
   differs, the stage gets no tarball at all (exit 4), and the run and the
@@ -110,6 +111,8 @@ LAG_COLUMNS = [
     "lag_kbar",
     "lag_obs_n",
 ]
+# Every run with simulation.stall_event also keeps the delay of the request of every round.
+STALL_COLUMNS = ["stall_delay_ms"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
                 "slower_devices", "pair2_depths", "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32"}
@@ -132,6 +135,12 @@ def group_of(stage: str, tag: str) -> str:
     return "all"
 
 
+def stall_event_of(run_cfg: dict | None) -> dict | None:
+    """simulation.stall_event of a run, None if it has none."""
+    event = (run_cfg or {}).get("simulation", {}).get("stall_event")
+    return None if event in (None, "none") else event
+
+
 # --- reduction ---------------------------------------------------------------
 
 def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
@@ -148,6 +157,7 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
             df["seed"] = int(sim["seed"])
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
     wanted += (WAIT_COLUMNS if wait_stage else []) + (LAG_COLUMNS if lag_run else [])
+    wanted += STALL_COLUMNS if stall_event_of(run_cfg) is not None else []
     wanted += TOKEN_COLUMNS if with_tokens else []
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
@@ -379,6 +389,8 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["aging_only"] = bool(ctl["lag_rule_aging_only"])
     if "lag_rule_surplus_cap" in ctl:
         out["surplus_cap"] = ctl["lag_rule_surplus_cap"]
+    if "stall_repair" in ctl:
+        out["stall_repair"] = bool(ctl["stall_repair"])
     if "beta_fair_scale" in ctl:
         out["beta_fair_scale"] = ctl["beta_fair_scale"]
     if "beta_fair_rate_window_ms" in ctl:
@@ -394,6 +406,9 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["goodspeed_budget_tokens"] = gs_orig["budget_tokens"]
     if "membership_event" in sim:
         out["membership_event"] = sim["membership_event"]
+    event = stall_event_of(cfg)
+    if event is not None:
+        out["stall_event"] = ", ".join(f"{key} {event[key]}" for key in ("client", "start_ms", "delay_ms"))
     if "cycle_prompts" in sim:
         out["cycle_prompts"] = bool(sim["cycle_prompts"])
     try:

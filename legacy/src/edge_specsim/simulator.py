@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import warnings
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -45,6 +46,7 @@ from .lag_rule import (
     lag_rule_surplus_cap_setting,
     lift_join_active_mean_setting,
     membership_event_setting,
+    stall_repair_setting,
 )
 from .metrics import summarize_round_csv
 from .roofline_budget import RooflineBudgetModel
@@ -112,6 +114,45 @@ def wisp_round_deadline_ms(
     if min_tps <= 0.0:
         raise ValueError(f"scheduler wisp needs a positive min_interactivity_tps, got {min_tps!r}")
     return round_start_ms + 1000.0 * expected_tokens / min_tps - rtt_ms / 2.0
+
+
+@dataclass(frozen=True)
+class StallEvent:
+    """simulation.stall_event: one request of one client reaches the server late."""
+
+    client: int
+    start_ms: float
+    delay_ms: float | None  # None: never within the measurement window
+
+
+def stall_event_setting(
+    sim_cfg: dict, num_clients: int, window_end_ms: float | None
+) -> StallEvent | None:
+    """Parse optional simulation.stall_event (default none): client, start_ms and
+    delay_ms (or never). window_end_ms is the time at which the clients stop, or
+    None for a run without stop_at_measurement_end, which cannot have the event."""
+    raw = (sim_cfg or {}).get("stall_event")
+    if raw is None or raw == "none":
+        return None
+
+    def is_time(value) -> bool:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+    if not isinstance(raw, dict) or set(raw) != {"client", "start_ms", "delay_ms"}:
+        raise ValueError(f"simulation.stall_event must have client, start_ms and delay_ms, got {raw!r}")
+    if window_end_ms is None:
+        raise ValueError(
+            "simulation.stall_event requires experiment.stop_at_measurement_end: true "
+            "and a finite experiment.measurement_seconds"
+        )
+    client, start, delay = raw["client"], raw["start_ms"], raw["delay_ms"]
+    if isinstance(client, bool) or not isinstance(client, int) or not 0 <= client < num_clients:
+        raise ValueError(f"simulation.stall_event.client must be a client of the run, got {client!r}")
+    if not is_time(start) or not 0.0 <= start < window_end_ms:
+        raise ValueError(f"simulation.stall_event.start_ms must lie within the run, got {start!r}")
+    if delay != "never" and (not is_time(delay) or delay <= 0.0):
+        raise ValueError(f"simulation.stall_event.delay_ms must be > 0 or never, got {delay!r}")
+    return StallEvent(client, float(start), None if delay == "never" else float(delay))
 
 
 class EdgeSpecSimulator:
@@ -195,6 +236,7 @@ class EdgeSpecSimulator:
         lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
         lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
+        stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
         membership_event, join_at_ms, leave_at_ms = membership_event_setting(
             sim, self.cfg.get("verification_batching", {})
@@ -202,6 +244,15 @@ class EdgeSpecSimulator:
         self.stop_at_measurement_end = bool(
             experiment_cfg.get("stop_at_measurement_end", False)
         )
+        measured_s = experiment_cfg.get("measurement_seconds")
+        self._stall_event = stall_event_setting(
+            sim,
+            int(sim["num_clients"] if num_clients is None else num_clients),
+            1000.0 * (max(0.0, float(experiment_cfg.get("warmup_seconds", 0.0))) + max(0.0, float(measured_s)))
+            if self.stop_at_measurement_end and measured_s is not None
+            else None,
+        )
+        self._stall_done = False
         raw_cycle = sim.get("cycle_prompts", False)
         if not isinstance(raw_cycle, bool):
             raise ValueError(
@@ -494,6 +545,7 @@ class EdgeSpecSimulator:
                     aging_only=lag_aging_only,
                     target_rate_x=lag_target_rate_x,
                     surplus_cap=lag_surplus_cap,
+                    stall_repair=stall_repair,
                 )
             else:
                 assert beta_fair_cfg is not None
@@ -512,6 +564,7 @@ class EdgeSpecSimulator:
                     join_warmup_ms=beta_fair_cfg["join_warmup_ms"],
                     join_at=self._join_at_ms,
                     leave_at=self._leave_at_ms,
+                    stall_repair=stall_repair,
                 )
             self.controller.lag_rule = self._lag_rule
             self.controller.capacity_dpp_load_ema = FILL_EMA_W
@@ -726,6 +779,25 @@ class EdgeSpecSimulator:
     def _current_snr_db(client: ClientProfile, direction: str, time_ms: float) -> float:
         return current_snr_db(client, direction, time_ms)
 
+    def _stalled_arrival_ms(
+        self, client: ClientProfile, round_start_ms: float, server_arrival_ms: float
+    ) -> float:
+        """Arrival of the request of this round, later than its own time in the one
+        round of simulation.stall_event: the first of the client that starts at or
+        after the start of the event."""
+        event = getattr(self, "_stall_event", None)
+        if (
+            event is None
+            or self._stall_done
+            or client.client_id != event.client
+            or round_start_ms < event.start_ms
+        ):
+            return server_arrival_ms
+        self._stall_done = True
+        if event.delay_ms is None:
+            return max(server_arrival_ms, self.measurement_end_ms)
+        return server_arrival_ms + event.delay_ms
+
     def _advance_virtual_timeline(
         self,
         client: ClientProfile,
@@ -736,11 +808,12 @@ class EdgeSpecSimulator:
         batch_ready_ms: float,
         batch_start_ms: float,
         verify_finish_ms: float,
+        stall_delay_ms: float = 0.0,
     ) -> dict[str, float]:
         draft_start_ms = client.virtual_time_ms
         draft_finish_ms = draft_start_ms + draft_latency_ms
         uplink_start_ms = draft_finish_ms
-        expected_server_arrival_ms = uplink_start_ms + client.rtt_ms / 2.0 + upload_ms
+        expected_server_arrival_ms = uplink_start_ms + client.rtt_ms / 2.0 + upload_ms + stall_delay_ms
         assert abs(server_arrival_ms - expected_server_arrival_ms) <= 1e-6
         assert batch_ready_ms + 1e-6 >= server_arrival_ms
         assert batch_start_ms + 1e-6 >= batch_ready_ms
@@ -1238,7 +1311,12 @@ class EdgeSpecSimulator:
 
         draft_start_ms = client.virtual_time_ms
         draft_finish_ms = draft_start_ms + draft_edge_latency_ms
-        server_arrival_ms = draft_finish_ms + client.rtt_ms / 2.0 + upload_ms
+        own_arrival_ms = draft_finish_ms + client.rtt_ms / 2.0 + upload_ms
+        # The request is handed over at once in real time, also in the round of a
+        # stall event. Only its arrival on the virtual clock is later, so the
+        # batcher never waits for the stalled client.
+        server_arrival_ms = self._stalled_arrival_ms(client, draft_start_ms, own_arrival_ms)
+        stall_delay_ms = server_arrival_ms - own_arrival_ms
         # WISP Eq. 6 estimates the accepted tokens of a round as acceptance x drafted tokens,
         # so its acceptance is per drafted token. Every other scheduler keeps alpha_hat.
         is_wisp = getattr(self.verifier, "scheduler_name", "") == "wisp"
@@ -1339,6 +1417,7 @@ class EdgeSpecSimulator:
             batch_ready_ms=batch_metadata.batch_ready_ms,
             batch_start_ms=batch_metadata.batch_start_ms,
             verify_finish_ms=batch_metadata.verify_finish_ms,
+            stall_delay_ms=stall_delay_ms,
         )
         self.controller.observe_batch_fill(
             batch_id=batch_id,
@@ -1508,6 +1587,8 @@ class EdgeSpecSimulator:
             "committed_text": verification.committed_text,
         }
         record.update(virtual_timing)
+        if getattr(self, "_stall_event", None) is not None:
+            record["stall_delay_ms"] = stall_delay_ms
         if lag_rule is not None:
             skipped_map = dict(batch_metadata.lag_rule_skipped_by_client)
             record["lag_skipped_batches"] = skipped_map.get(int(client.client_id), 0)
@@ -1803,6 +1884,11 @@ class EdgeSpecSimulator:
         )
         if getattr(self, "_lag_rule", None) is not None:
             summary["lag_rule"] = self._lag_rule.summary()
+        if getattr(self, "_stall_event", None) is not None or getattr(
+            getattr(self, "_lag_rule", None), "stall_repair", False
+        ):
+            # from the start of a round, which is the receipt before it, to the arrival of its request
+            summary["max_time_away_ms"] = float((df["server_arrival_ms"] - df["draft_start_ms"]).max())
         if getattr(self, "_lift_join_active_mean", False):
             summary["lift_join_active_mean"] = True
         if getattr(getattr(self, "controller", None), "policy", None) == "goodspeed_orig":
