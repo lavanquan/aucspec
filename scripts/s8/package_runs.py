@@ -5,7 +5,8 @@ results/s8/<stage>/runs/:
 
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES, PAPER_COLUMNS for
-  the stages in PAPER_STAGES, WAIT_COLUMNS for those in WAIT_STAGES and
+  the stages in PAPER_STAGES, WAIT_COLUMNS for those in WAIT_STAGES,
+  LAG_FORM_COLUMNS for a run whose rounds file has them and
   STALL_COLUMNS for a run with simulation.stall_event) and
   gzipped, one line per round. The written file is then read back with the csv module and compared with the raw file,
   cell by cell: the same text, or the same double bit for bit. If one cell
@@ -117,6 +118,9 @@ LAG_COLUMNS = [
     "lag_kbar",
     "lag_obs_n",
 ]
+# The program writes these four only in a run with controller.lag_rule_depth_form. They are kept if the rounds file has at least one of
+# them, and then all four must be there.
+LAG_FORM_COLUMNS = ["lag_y", "lag_term", "lag_form_reaction", "lag_form_half_round"]
 # Every run with simulation.stall_event also keeps the delay of the request of every round.
 STALL_COLUMNS = ["stall_delay_ms"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
@@ -183,6 +187,7 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
             df["seed"] = int(sim["seed"])
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
     wanted += (WAIT_COLUMNS if wait_stage else []) + (LAG_COLUMNS if lag_run else [])
+    wanted += LAG_FORM_COLUMNS if lag_run and set(LAG_FORM_COLUMNS) & set(df.columns) else []
     wanted += STALL_COLUMNS if stall_event_of(run_cfg) is not None else []
     wanted += TOKEN_COLUMNS if with_tokens else []
     missing = [c for c in wanted if c not in df.columns]
@@ -319,14 +324,24 @@ def population_check(df: pd.DataFrame, population: pd.DataFrame, device_factor: 
             "clients_not_in_population_file": int(len(per.index.difference(pop.index)))}
 
 
+class Catalog(list):
+    """The prompts in order, for a dataset whose sample ids do not end in the place of the prompt. positions: sample id -> place."""
+
+    def __init__(self, samples) -> None:
+        super().__init__(s.prompt for s in samples)
+        self.positions = {s.sample_id: k for k, s in enumerate(samples)}
+        if len(self.positions) != len(self):
+            raise ValueError(f"{len(self) - len(self.positions)} sample id(s) stand in the catalog twice")
+
+
 def prompt_mismatch_rows(df: pd.DataFrame, catalog: list[str]) -> int | str:
     if "prompt" not in df.columns:
         return "prompt column missing"
     pairs = df[["sample_id", "prompt"]].drop_duplicates()
     bad = 0
     for sample_id, prompt in pairs.itertuples(index=False):
-        index = kc.catalog_index(sample_id)
-        if index >= len(catalog) or catalog[index] != prompt:
+        index = catalog.positions.get(str(sample_id)) if isinstance(catalog, Catalog) else kc.catalog_index(sample_id)
+        if index is None or index >= len(catalog) or catalog[index] != prompt:
             bad += 1
     return bad
 
@@ -335,7 +350,8 @@ def load_catalog(dataset_cfg: dict, count: int) -> list[str]:
     sys.path.insert(0, str(kc.REPO_ROOT / "legacy" / "src"))
     from edge_specsim.dataset import load_samples
 
-    return [s.prompt for s in load_samples(dict(dataset_cfg, num_questions=count))]
+    samples = load_samples(dict(dataset_cfg, num_questions=count))
+    return [s.prompt for s in samples] if dataset_cfg.get("name", "gsm8k") == "gsm8k" else Catalog(samples)
 
 
 def read_keyvalues(path: Path) -> dict[str, str]:
@@ -403,6 +419,10 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         "device_range": ",".join(map(repr, device_range)),
         "device_factor": "ends differ" if device_factor is None else f"{device_factor:.9g}",
     }
+    if ds.get("name", "gsm8k") != "gsm8k":   # gsm8k is the default of the loader
+        out["dataset"] = ds["name"]
+        out["max_article_chars"] = ds.get("max_article_chars", "not set")
+        out["told_price_ms"] = batching.get("theta_f_fixed_ms", "not set")
     if "wait_for_all_drafts" in batching:   # only a run that sets the key has this line
         out["all_drafts_first"] = batching["wait_for_all_drafts"]
     if "lag_rule" in ctl:

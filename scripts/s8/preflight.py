@@ -22,6 +22,13 @@ For every line of every list in scripts/s8/stages.txt:
   --split-rows.
 * a stage with gate repack ran already and is never run again: --stage with it
   fails, and a check of all stages leaves it out of the count.
+* the stage s13_cnn_fanout has runs with a price that is fitted on another stage.
+  While it is not set, --stage with it fails, and a check of all stages leaves it
+  out of the count and says so. With CNN_SKIP_FITTED_PRICE the stage has no such
+  runs and needs no price; a note says so and gives the number of its runs.
+* CNN/DailyMail: only the stages in CNN_STAGES may have it. Its split must be in
+  the cache that the jobs read, so the check needs HF_HUB_OFFLINE=1, which the
+  environment of the jobs sets.
 
 Prints PREFLIGHT OK and exits 0, or lists every problem and exits 1.
 
@@ -181,6 +188,9 @@ def launcher_exports(mode: str) -> set[str]:
 
 
 def split_rows_from_cache(split: str, dataset_cfg: dict) -> int:
+    if dataset_cfg["name"] != "gsm8k" and os.environ.get("HF_HUB_OFFLINE", "").upper() not in ("1", "ON", "YES", "TRUE"):
+        # with a network the loader fetches a missing split, and the check would pass although no job can read it
+        raise RuntimeError(f"HF_HUB_OFFLINE is not 1, so it cannot be shown that {dataset_cfg['name']}/{split} is in the cache")
     sys.path.insert(0, str(kc.REPO_ROOT / "legacy" / "src"))
     from edge_specsim.dataset import load_samples
 
@@ -220,7 +230,7 @@ def parse_split_rows(spec: str | None) -> dict[str, int] | None:
     if spec is None:
         return None
     if spec.isdigit():
-        return {"train": int(spec), "test": int(spec)}
+        return dict.fromkeys(("train", "test", kc.split_name(kc.CNN_DATASET["dataset.name"], kc.CNN_DATASET["dataset.split"])), int(spec))
     rows = {}
     for item in spec.split(","):
         name, _, value = item.partition("=")
@@ -239,29 +249,47 @@ class Preflight:
         self.reference = kc.read_reference(reference_file)
         self.paper_reference = kc.read_reference(paper_reference_file)
         self.problems = Problems()
-        self._rows_cache: dict[str, int] = {}
+        self.notes: list[str] = []
+        self._rows_cache: dict[str, int | Exception] = {}  # a failure too: the loader tries for some time before it gives up
         self.models: dict[str, str] = {}  # model name -> the first line that loads it
         self.checked = 0
 
     def rows(self, split: str, dataset_cfg: dict) -> int:
+        name = kc.split_name(dataset_cfg["name"], split)
         if self.split_rows is not None:
-            if split not in self.split_rows:
-                raise RuntimeError(f"no row count for split {split!r} in --split-rows")
-            return self.split_rows[split]
-        if split not in self._rows_cache:
-            self._rows_cache[split] = split_rows_from_cache(split, dataset_cfg)
-        return self._rows_cache[split]
+            if name not in self.split_rows:
+                raise RuntimeError(f"no row count for split {name!r} in --split-rows")
+            return self.split_rows[name]
+        if name not in self._rows_cache:
+            try:
+                self._rows_cache[name] = split_rows_from_cache(split, dataset_cfg)
+            except Exception as exc:  # noqa: BLE001 - raised again below, for every run that needs this split
+                self._rows_cache[name] = exc
+        found = self._rows_cache[name]
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def run(self, stages: list[str] | None) -> None:
         known = {j.stage for j in self.jobs}
         repack = {j.stage for j in self.jobs if j.gate == kc.REPACK}
+        price = kc.fitted_price_problem()
+        waiting = {kc.CNN_EVAL} & known if price else set()
+        if waiting and (stages and kc.CNN_EVAL in stages or kc.CNN_FITTED_PRICE_MS is not None):
+            self.problems.add("stages", f"stage {kc.CNN_EVAL} cannot run: {price}")
+        elif waiting and not stages:
+            self.notes.append(f"not checked: stage {kc.CNN_EVAL}: {price}")
+        if kc.CNN_SKIP_FITTED_PRICE and kc.CNN_EVAL in known and (not stages or kc.CNN_EVAL in stages):
+            unused = "" if kc.CNN_FITTED_PRICE_MS is None else f"; the price {kc.CNN_FITTED_PRICE_MS} in CNN_FITTED_PRICE_MS is not used"
+            self.notes.append(f"note: stage {kc.CNN_EVAL} has {len(kc.STAGE_TAGS[kc.CNN_EVAL])} runs, without the arm with the fitted price: "
+                              f"CNN_SKIP_FITTED_PRICE is on{unused}")
         for stage in stages or []:
             if stage not in known:
                 self.problems.add("stages", f"unknown stage {stage!r}")
             elif stage in repack:
                 self.problems.add("stages", f"stage {stage} is only packed again, from the worktree where it ran; "
                                             "it is never run")
-        jobs = [j for j in self.jobs if (not stages or j.stage in stages) and j.stage not in repack]
+        jobs = [j for j in self.jobs if (not stages or j.stage in stages) and j.stage not in repack | waiting]
         if not stages:
             listed = {name for j in self.jobs for name in (j.list_a, j.list_b) if name}
             for path in sorted(self.lists_dir.glob("*.txt")):
@@ -315,7 +343,7 @@ class Preflight:
                                                       words, tag, builder)
                             except Exception as exc:  # noqa: BLE001 - every failure is a problem to list
                                 self.problems.add(where, f"{type(exc).__name__}: {exc}")
-                if stage in kc.S12_STAGES:
+                if stage in kc.PLANNED_STAGES:
                     self.check_jobs(stage, tags_by_job)
         if self.split_rows is None:
             for model, where in self.models.items():
@@ -335,8 +363,8 @@ class Preflight:
             self.problems.add(where, f"tag {tag} is not a run of stage {stage}")
 
     def check_jobs(self, stage: str, tags_by_job: dict[str, set[str]]) -> None:
-        """Every run of a stage in S12_STAGES is in the job of its seed and in no other: the arms are compared within a job."""
-        for tag, (job, _) in kc.S12_RUNS[stage].items():
+        """Every run of a stage in PLANNED_STAGES is in the job of its seed and in no other: the arms are compared within a job."""
+        for tag, (job, _) in kc.PLANNED_RUNS[stage].items():
             found = [number for number, tags in tags_by_job.items() if tag in tags]
             if found != [job]:
                 place = f"in job {' and '.join(found)}" if found else "in no job"
@@ -418,6 +446,7 @@ class Preflight:
                 and word not in kc.RA_WORDS
                 and word not in kc.S11_WORDS
                 and word not in kc.S12_WORDS
+                and word not in kc.CNN_WORDS
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
@@ -451,7 +480,7 @@ class Preflight:
         is_lag_stage = stage in kc.LAG_STAGES
         is_ra_stage = stage in kc.RA_STAGES
         is_s11_stage = stage in kc.S11_STAGES
-        is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES or stage in kc.S11_SMOKE_STAGES
+        is_smoke = stage in kc.LAG_SMOKE_STAGES or stage in kc.RA_SMOKE_STAGES or stage in kc.S11_SMOKE_STAGES or stage == kc.CNN_SMOKE
         is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc", "s11_g3_dynfair")
         use_train_layout = is_dyn or stage in (
             "ra_core_native", "ra_native_smoke", "s11_core_native64",
@@ -470,13 +499,13 @@ class Preflight:
             or ("lag" if m["lag"] else "beta1" if m["beta1"] else "goodspeed" if m["goodspeed"]
                 else "lift" if m["lift"] else f"{m['fixed']}_depth{m['depth']}")
         )
-        # The stages in S12_STAGES alone have other depths and target rates than the rows of the paper: exactly those of the arm
+        # The stages in PLANNED_STAGES alone have other depths and target rates than the rows of the paper: exactly those of the arm
         # that the tag names. Their fixed depths are compared with the row at depth 4, the only one of the paper.
         s12_arm, tail = None, kc.PAPER_TAIL
-        if stage in kc.S12_STAGES:
-            if m.group(0) not in kc.S12_RUNS[stage]:
+        if stage in kc.PLANNED_STAGES:
+            if m.group(0) not in kc.PLANNED_RUNS[stage]:
                 return   # check_words has named the tag
-            _, s12_arm = kc.S12_RUNS[stage][m.group(0)]
+            _, s12_arm = kc.PLANNED_RUNS[stage][m.group(0)]
             tail = s12_arm.tail
             if m["fixed"]:
                 arm = f"{m['fixed']}_depth{kc.PAPER_DEPTH}"
@@ -586,8 +615,8 @@ class Preflight:
             allowed_seeds = kc.S11_G12_SEEDS
         elif stage == "s11_g3_dynfair":
             allowed_seeds = kc.S11_G3_SEEDS
-        elif stage in kc.S12_STAGES:
-            allowed_seeds = tuple(seed for seeds in kc.S12_JOB_SEEDS[stage].values() for seed in seeds)
+        elif stage in kc.PLANNED_STAGES:
+            allowed_seeds = tuple(seed for seeds in kc.JOB_SEEDS[stage].values() for seed in seeds)
         elif is_s11_stage:
             allowed_seeds = kc.S11_EVAL_SEEDS
         else:
@@ -602,7 +631,7 @@ class Preflight:
         catalog = layout["questions_per_client"] * layout["population_n_max"]
         rows = self.rows(split, cfg["dataset"])
         if catalog > rows:
-            p.add(where, f"catalog of {catalog} prompts, split {split} has {rows}")
+            p.add(where, f"catalog of {catalog} prompts, split {kc.split_name(cfg['dataset']['name'], split)} has {rows}")
 
     def check_layout(self, where: str, stage: str, mode: str, m, cfg: dict) -> None:
         p = self.problems
@@ -686,7 +715,7 @@ class Preflight:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", action="append", help="check only this stage (repeatable); default all")
-    ap.add_argument("--split-rows", help="rows per split instead of the dataset cache: N, or train=N,test=M")
+    ap.add_argument("--split-rows", help="rows per split instead of the dataset cache: N, or train=N,test=M,cnn_dailymail/test=K")
     ap.add_argument("--stages-file", type=Path, default=kc.STAGES_FILE)
     ap.add_argument("--lists-dir", type=Path, default=kc.LISTS_DIR)
     ap.add_argument("--reference-file", type=Path, default=kc.REFERENCE_FILE)
@@ -699,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - report and fail closed
         print(f"PREFLIGHT FAILED: {type(exc).__name__}: {exc}")
         return 1
+    for note in pf.notes:
+        print(note)
     for problem in pf.problems:
         print(f"!! {problem}")
     if pf.problems or pf.checked == 0:

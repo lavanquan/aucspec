@@ -138,6 +138,71 @@ job 1, 3754 and 3755 in job 2.
 | `fanout_static_depth2_n64_sync_x7.65` | always 2 | 7.65 |
 | `fanout_static_depth3_n64_sync_x5.61` | always 3 | 5.61 |
 
+## CNN/DailyMail under fan-out: prepared, not to be run yet
+
+Two stages, 44 runs in six jobs, each job with two slots of four GPUs. Both have the gate `go` and wait for a go message. All runs:
+fan-out verifier, the first 1,280 articles of the shuffled test split, a prompt of at most 12,000 characters, 96 new tokens, a token
+budget of 100, at most 32 requests per batch, depth set 0 to 4, `wait_for_all_drafts` on.
+
+| Stage | Jobs | Seeds | Runs | Window |
+|---|---|---|---|---|
+| `s13_cnn_smoke` | 1 | 4000 | 4: `lag` at N = 64 and 48, target-only and `lift` at N = 64 | 15 s warmup, 60 s |
+| `s13_cnn_fanout` | 5, one per seed | 4001 to 4005 | 40: the four arms below at N = 48 and 64 | 30 s warmup, 120 s |
+
+| Tag | Arm |
+|---|---|
+| `fanout_lag_n<N>_sync_cap20_cnn` | the lag rule with a surplus cap of 20, told the price per position of GSM8K, 2.15 ms |
+| `fanout_lag_n<N>_sync_cap20_cnn_fitprice` | the same rule, told the price that is fitted on the first stage |
+| `fanout_fcfs_depth0_n<N>_sync_cnn` | target-only decoding: always depth 0, in arrival order |
+| `fanout_lift_n<N>_sync_cnn_gsm8kset_x<x>` | the target-rate controller with its target rate for GSM8K, 5.8 at N = 48 and 5.1 at N = 64 |
+
+The word `gsm8kset` in a tag says that the arm has a value chosen for GSM8K. Nothing was tuned on CNN/DailyMail.
+
+### 1. The first stage
+
+```bash
+bash scripts/s8/submit_s8.sh s13_cnn_smoke go     # PREFLIGHT OK (4 runs), then 1 job
+```
+
+Preflight first reads the split `test` of `abisee/cnn_dailymail`, version 3.0.0, from the cache that the jobs read, without a network.
+`Failed to load dataset` means that the split is not there. It then has to be fetched once, and nothing was submitted.
+
+After the job has ended:
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py s13_cnn_smoke --population <population file>
+```
+
+### 2. The price per position
+
+```bash
+python3 scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
+```
+
+It prints the fitted price, the wall time per run and the line for `s8_common.py`. How the price is fitted stands at the top of
+`fit_price.py` and was fixed before the runs. Put the line in place of `CNN_FITTED_PRICE_MS: float | None = None`, write the lists
+again, and commit both, because no run starts from a changed worktree:
+
+```bash
+python3 scripts/s8/cnn_lists.py
+```
+
+### 3. The second stage
+
+```bash
+bash scripts/s8/submit_s8.sh s13_cnn_fanout go    # PREFLIGHT OK (40 runs), then 5 jobs
+```
+
+While the price is missing, or the lists hold another one, this command submits nothing. The checks after the jobs, the packing and
+the steps after a dead job are the same as for the stages above.
+
+If the price does not come in time, the stage can run without its arm: set `CNN_SKIP_FITTED_PRICE = True` in `s8_common.py`, write the
+lists again as in section 2, and commit both. Step 1 and the price are then not needed, and preflight ends with
+`PREFLIGHT OK (30 runs)` after a note that the arm is left out. A price that is set is not used while the switch is on.
+
+Two more constants of `s8_common.py` change the arms, each followed by `python3 scripts/s8/cnn_lists.py`: `CNN_MAIN_ARM` is the rule of
+both `lag` arms and of the first stage, and `CNN_WINDOWED_FAIRNESS` adds windowed fairness with its constants for GSM8K, 10 more runs.
+
 ## README of earlier branches
 
 The first section is for this branch, `s8-runs-7`: one new stage, `wisp_fanout_wait`. **Run only this stage from this

@@ -56,6 +56,11 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 
 # --- preflight ---------------------------------------------------------------
 
+# s13_cnn_fanout has 40 runs, or 30 without the arm with the fitted price; preflight leaves it out while it needs a price and has none
+CNN_RUNS = 30 if kc.CNN_SKIP_FITTED_PRICE else 40
+WITH_FITTED_PRICE = CNN_RUNS if kc.CNN_SKIP_FITTED_PRICE or kc.CNN_FITTED_PRICE_MS is not None else 0
+
+
 def _stages_all_go(tmp_path: Path) -> Path:
     """The shipped stage table with the gate go in place of repack, so that preflight checks those lines too."""
     path = tmp_path / "stages_all_go.txt"
@@ -66,17 +71,17 @@ def _stages_all_go(tmp_path: Path) -> Path:
 
 
 def test_preflight_passes_on_every_shipped_list():
-    """The stages that are only packed again are left out of the count."""
+    """The stages that are only packed again are left out of the count, and the 40 runs that wait for a fitted price while it is missing."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (720 runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({724 + WITH_FITTED_PRICE} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
-    r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
+    """Their lines are those that ran: with the gate go, every check passes on them as before (724 + 87 + 12 runs)."""
+    r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (819 runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({823 + WITH_FITTED_PRICE} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -101,11 +106,12 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_gs_native128": 10, "s11_llama_ra": 12,
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
         "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
-        "s12_depths_fanout": 30, "s12_limits_native64": 24}
+        "s12_depths_fanout": 30, "s12_limits_native64": 24,
+        "s13_cnn_smoke": 4, "s13_cnn_fanout": CNN_RUNS}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 4 + CNN_RUNS
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1037,7 +1043,11 @@ def test_values_of_the_words():
             "max12": {"verification_batching.max_batch_size": 12},
             "max10": {"verification_batching.max_batch_size": 10},
             "max6": {"verification_batching.max_batch_size": 6},
-            "gmax8": {"controller.gamma_choices": [0, 1, 2, 3, 4, 5, 6, 7, 8], "simulation.gamma_max": 8}}
+            "gmax8": {"controller.gamma_choices": [0, 1, 2, 3, 4, 5, 6, 7, 8], "simulation.gamma_max": 8},
+            "cnn": {"dataset.name": "cnn_dailymail", "dataset.split": "test", "dataset.max_article_chars": 12000,
+                    "dataset.max_new_tokens": 96, "dataset.streaming": False},
+            "fitprice": {"verification_batching.theta_f_fixed_ms": "unset" if kc.CNN_FITTED_PRICE_MS is None else kc.CNN_FITTED_PRICE_MS},
+            "gsm8kset": {}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])

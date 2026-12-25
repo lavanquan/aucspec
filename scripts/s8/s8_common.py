@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 KIT_DIR = Path(__file__).resolve().parent
@@ -109,6 +110,35 @@ def slower_devices(factor: float) -> dict[str, object]:
 # which are not in HF_HUB_CACHE. The same two paths are in configs/pair2.yaml.
 PAIR2_FOLDER = "/software/projects/pawsey1257/quanla/specplan-models/huggingface"
 
+# CNN/DailyMail under the fan-out verifier. The test split has 11490 articles. An article is cut at 12000 characters, the default of the
+# program, written out here; no article of this split is longer, and its longest prompt has 3132 tokens of the 4096 that the target
+# takes. streaming off: the runs read the split from the cache of the cluster and shuffle all of it.
+CNN_DATASET = {
+    "dataset.name": "cnn_dailymail",
+    "dataset.split": "test",
+    "dataset.max_article_chars": 12000,
+    "dataset.max_new_tokens": MAX_NEW_TOKENS,
+    "dataset.streaming": False,
+}
+# The time of one position of a batch in ms, as fit_price.py finds it in the runs of the stage s13_cnn_smoke. This is the only
+# place where the value enters. After a change, run cnn_lists.py again. Preflight refuses the stage s13_cnn_fanout while it is None.
+CNN_FITTED_PRICE_MS: float | None = None
+# True leaves the arm with the fitted price out of s13_cnn_fanout, which then needs no price. After a change, run cnn_lists.py.
+CNN_SKIP_FITTED_PRICE = False
+
+
+def fitted_price_problem() -> str | None:
+    """None if the fitted price can be used or no arm uses it, else what is wrong with it."""
+    if CNN_SKIP_FITTED_PRICE:
+        return None
+    price = CNN_FITTED_PRICE_MS
+    if price is None:
+        return "CNN_FITTED_PRICE_MS in s8_common.py is not set: run s13_cnn_smoke, then fit_price.py"
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+        return f"CNN_FITTED_PRICE_MS in s8_common.py is {price!r}, expected a number of ms above 0"
+    return None
+
+
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
 VARIANTS = {
@@ -160,6 +190,12 @@ VARIANTS = {
     "max10": lambda depth: {"verification_batching.max_batch_size": 10},
     "max6": lambda depth: {"verification_batching.max_batch_size": 6},
     "gmax8": lambda depth: {"controller.gamma_choices": list(range(9)), "simulation.gamma_max": 8},
+    # words of CNN_STAGES. fitprice: the controller is told the fitted price; "unset" is no number, so that such a run stops at its
+    # start. gsm8kset: the target rate or the constants of the arm are those of GSM8K at this load; the word only names it.
+    "cnn": lambda depth: dict(CNN_DATASET),
+    "fitprice": lambda depth: {
+        "verification_batching.theta_f_fixed_ms": "unset" if CNN_FITTED_PRICE_MS is None else CNN_FITTED_PRICE_MS},
+    "gsm8kset": lambda depth: {},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
@@ -167,6 +203,7 @@ LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama", "cyc")
 S12_WORDS = ("max12", "max10", "max6", "gmax8")
+CNN_WORDS = ("cnn", "fitprice", "gsm8kset")
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -211,7 +248,10 @@ S11_EVAL_STAGES = (
 # checks treat them as the stages with the same arms.
 S12_LIMITS, S12_DEPTHS = "s12_limits_native64", "s12_depths_fanout"
 S12_STAGES = (S12_LIMITS, S12_DEPTHS)
-S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES + S12_STAGES
+# CNN/DailyMail under the fan-out verifier: a short stage for the run time and the price per position, then the comparison.
+CNN_SMOKE, CNN_EVAL = "s13_cnn_smoke", "s13_cnn_fanout"
+CNN_STAGES = (CNN_SMOKE, CNN_EVAL)
+S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES + S12_STAGES + CNN_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
 S11_DYN_SEEDS = (3301, 3302, 3303)
@@ -236,7 +276,7 @@ S12_FIXED_DEPTH_X = {
 
 @dataclass(frozen=True)
 class S12Arm:
-    """One arm of a stage in S12_STAGES at one load."""
+    """One arm of a stage in PLANNED_STAGES at one load."""
     arm: str                     # as in the tag
     words: tuple[str, ...]
     x: float | None = None       # target rate, also in the tag; None: the rules of the arm use none, and its runs have the x of PAPER_X
@@ -272,9 +312,44 @@ def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
     return f"{head}_{'_'.join(arm.words)}{x}_s{seed}"
 
 
+# The main controller in the stages with CNN/DailyMail: LIFT-RA. For another rule change this line, then run cnn_lists.py. A setting
+# that no word stands for yet first needs a word in VARIANTS and in CNN_WORDS.
+CNN_MAIN_ARM = S12Arm("lag", ("sync", "cap20"))
+# Windowed fairness with its constants of GSM8K as one more arm of the comparison. After a change, run cnn_lists.py.
+CNN_WINDOWED_FAIRNESS = False
+CNN_JOB_SEEDS = {
+    CNN_SMOKE: {"1": (4000,)},
+    CNN_EVAL: {str(job): (4000 + job,) for job in range(1, 6)},
+}
+
+
+def cnn_arms(n: int) -> tuple[S12Arm, ...]:
+    """All arms, also those that are switched off: the main controller with the price that the runs on GSM8K were told and with the
+    fitted price, target-only decoding, the target-rate controller, and windowed fairness. Target-only decoding is depth 0 in arrival
+    order."""
+    main = replace(CNN_MAIN_ARM, words=(*CNN_MAIN_ARM.words, "cnn"))
+    return (
+        main,
+        replace(main, words=(*main.words, "fitprice")),
+        S12Arm("fcfs_depth0", ("sync", "cnn")),
+        S12Arm("lift", ("sync", "cnn", "gsm8kset"), x=PAPER_X["fanout"][n]),
+        S12Arm("beta1", ("sync", "betatuned", "cnn", "gsm8kset")),
+    )
+
+
+CNN_ARMS = {
+    CNN_SMOKE: {64: (cnn_arms(64)[0], cnn_arms(64)[2], cnn_arms(64)[3]), 48: (cnn_arms(48)[0],)},
+    CNN_EVAL: {n: tuple(arm for arm in cnn_arms(n) if not (CNN_SKIP_FITTED_PRICE and "fitprice" in arm.words)
+                        and (CNN_WINDOWED_FAIRNESS or arm.arm != "beta1")) for n in (48, 64)},
+}
+
+# The stages whose arms and jobs stand above. In each of them, every run is in the job of its seed.
+PLANNED_STAGES = S12_STAGES + CNN_STAGES
+JOB_SEEDS = S12_JOB_SEEDS | CNN_JOB_SEEDS
+ARMS = S12_ARMS | CNN_ARMS
 # stage -> tag -> (number of its job, arm)
-S12_RUNS = {stage: {s12_tag(stage, n, arm, seed): (job, arm) for job, seeds in S12_JOB_SEEDS[stage].items() for seed in seeds
-                    for n, arms in S12_ARMS[stage].items() for arm in arms} for stage in S12_STAGES}
+PLANNED_RUNS = {stage: {s12_tag(stage, n, arm, seed): (job, arm) for job, seeds in JOB_SEEDS[stage].items() for seed in seeds
+                        for n, arms in ARMS[stage].items() for arm in arms} for stage in PLANNED_STAGES}
 
 # The only tags that a stage with words in its tags may hold. Every other stage refuses every word. The word pair2,
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
@@ -417,7 +492,7 @@ STAGE_TAGS = {
         {f"fanout_lag_n64_sync_cap20_dyn510_s{s}" for s in S11_G3_SEEDS}
         | {f"fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510_s{s}" for s in S11_G3_SEEDS}
     ),
-    **{stage: set(runs) for stage, runs in S12_RUNS.items()},
+    **{stage: set(runs) for stage, runs in PLANNED_RUNS.items()},
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
@@ -562,6 +637,11 @@ def prompt_catalog_sha256(prompts: list[str]) -> str:
     with ensure_ascii=False and no spaces."""
     blob = json.dumps(list(prompts), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def split_name(dataset: str, split: str) -> str:
+    """Name of a split in --split-rows and in messages. The splits of GSM8K have no dataset in their name."""
+    return split if dataset == "gsm8k" else f"{dataset}/{split}"
 
 
 def catalog_index(sample_id: str) -> int:

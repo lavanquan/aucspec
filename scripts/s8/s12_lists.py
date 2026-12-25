@@ -45,16 +45,18 @@ ORDER = {
 
 def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12Arm, seed: int) -> str:
     mode = "native" if stage == kc.S12_LIMITS else "fanout"
-    fixed = arm.arm.startswith("static_")
-    ref_line, = reference[kc.paper_reference_key(mode, f"static_depth{kc.PAPER_DEPTH}" if fixed else arm.arm)]
+    kind, _, depth = arm.arm.partition("_depth")   # static or fcfs, and the depth, for an arm with a fixed depth
+    ref_line, = reference[kc.paper_reference_key(mode, f"{kind}_depth{kc.PAPER_DEPTH}" if depth else arm.arm)]
     parts = [ref_line]
     if arm.arm == "lag":
         parts.append("--set controller.lag_rule=true")
+    elif arm.arm == "beta1":
+        parts.append("--set controller.beta_fair_ra=true")
     elif arm.arm == "wisp_stop":
         parts.append(f"--set verification_batching.wisp_batch_time_ms=[{','.join(map(str, kc.WISP_BATCH_TIME_MS[mode]))}]")
         parts.append("--set verification_batching.wisp_stop=true")
-    else:
-        parts.append(f"--set controller.fixed_gamma={arm.arm.removeprefix('static_depth')}")
+    elif depth:
+        parts.append(f"--set controller.fixed_gamma={depth}")
     if mode == "native":
         parts.append(f"--set dataset.split={kc.SPLIT}")
     layout = kc.layout_for_n(n) if mode == "native" else kc.paper_layout_for_n(n)
@@ -68,7 +70,9 @@ def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12
                       for key, value in kc.VARIANTS[word](None).items()]
     if arm.largest != kc.PAPER_DEPTH:
         parts.append(f"--gamma-choices {','.join(map(str, range(arm.largest + 1)))}")
-    x = kc.PAPER_X[mode][n] if arm.x is None else arm.x
+    if stage == kc.CNN_SMOKE:
+        parts.append(f"--measurement-seconds {kc.SMOKE_WINDOW['measurement_seconds']:g} --warmup-seconds {kc.SMOKE_WINDOW['warmup_seconds']:g}")
+    x = kc.paper_x(mode, n, arm.arm) if arm.x is None else arm.x
     parts.append(f"--tag {kc.s12_tag(stage, n, arm, seed)} --cells {x}:{n} --seeds {seed}")
     return " ".join(parts)
 
