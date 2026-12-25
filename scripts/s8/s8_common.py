@@ -111,8 +111,8 @@ def slower_devices(factor: float) -> dict[str, object]:
 PAIR2_FOLDER = "/software/projects/pawsey1257/quanla/specplan-models/huggingface"
 
 # CNN/DailyMail under the fan-out verifier. The test split has 11490 articles. An article is cut at 12000 characters, the default of the
-# program, written out here; no article of this split is longer, and its longest prompt has 3132 tokens of the 4096 that the target
-# takes. streaming off: the runs read the split from the cache of the cluster and shuffle all of it.
+# program, written out here; no article of this split is longer, and its longest prompt has 3161 tokens with the chat template, of
+# the 4096 that the target takes. streaming off: the runs read the split from the cache of the cluster and shuffle all of it.
 CNN_DATASET = {
     "dataset.name": "cnn_dailymail",
     "dataset.split": "test",

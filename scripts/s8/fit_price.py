@@ -1,6 +1,8 @@
 """Fit the time of one position of a batch in the packed runs of s13_cnn_smoke. The value goes into CNN_FITTED_PRICE_MS.
 
-  python3 scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
+  bash scripts/s8/python_env_s8.sh scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
+
+It needs numpy and pandas. Away from the cluster, any Python from 3.10 on that has both can run it.
 
 The fit, fixed before the runs: ordinary least squares over all batches of all runs of the stage, of the model
 

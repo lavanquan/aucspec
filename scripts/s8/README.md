@@ -1,7 +1,151 @@
 # s8 runs: launch kit
 
-The first section is for the branch `s12-pilot`: two new stages, `s12_depths_fanout` and `s12_limits_native64`. **Run only these
-two stages from this branch.** Everything after it is the README of earlier branches, kept for their stages.
+This branch, `s13-eval`, has two new stages: `s13_cnn_smoke` and `s13_cnn_fanout`, CNN/DailyMail under the fan-out verifier. **Run only
+these two stages from this branch, and each of them only after a go message.** Everything after the first section is the README of
+earlier branches, kept for their stages.
+
+## CNN/DailyMail under fan-out
+
+44 runs in six jobs, each with two slots of four GPUs. The second stage needs a value that is fitted on the runs of the first one. The
+jobs have names, folders and packages of their own, so they do not touch the jobs of another stage.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+Leave the other worktrees as they are.
+
+```bash
+cd <main clone>
+git fetch origin
+git worktree add <new worktree> origin/s13-eval
+export AUCSPEC_REPO=<new worktree>
+export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started again by itself
+cd "$AUCSPEC_REPO"
+git rev-parse --short=7 HEAD     # must print the commit named in the message
+git status --short               # must print nothing
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (724 runs)
+```
+
+The last command also prints that the stage `s13_cnn_fanout` is not checked, because its price is not set yet. In every later shell,
+first repeat the lines with `export` and `cd "$AUCSPEC_REPO"`.
+
+The jobs read the articles from the cache, without a network. `submit_s8.sh` checks first that they are there. If it prints
+`Failed to load dataset`, nothing was submitted, and the split has to be fetched once, from a node with a network:
+
+```bash
+bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'
+```
+
+This command is not tested on the cluster. It worked on another machine, and the check passed after it.
+
+### 2. The first stage
+
+```bash
+bash scripts/s8/submit_s8.sh s13_cnn_smoke go     # PREFLIGHT OK (4 runs), then 1 job, about 0.5 to 1 h
+```
+
+Both stages are submitted only from a committed state: if a tracked file is changed, or a new file lies in `scripts/s8` or `legacy/src`,
+the command names it and submits nothing. Submit each stage once. If a check fails, please send the output.
+
+When the job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
+last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, see section 7. Please do not change or update this worktree before
+the stage is packed: all runs of a stage must have the same commit.
+
+### 3. Check and pack one stage, only after all jobs of this stage have ended
+
+`<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
+
+```bash
+st=s13_cnn_smoke   # for the second stage, the same commands with st=s13_cnn_fanout
+P=results/s8/packages
+mkdir -p "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --population <population file>
+```
+
+The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
+another code.
+
+### 4. What to send back, for each stage
+
+From the folder `P` of section 3, unopened: `s8_<stage>_all.tar.gz`, `s8_<stage>_all.tar.gz.sha256` and `s8_<stage>_overlap.txt`. Also
+the job output files `results/s8/<stage>/jobs/*.out`. Please keep the raw files in `results/s8/<stage>/runs/`, and please do not quote
+numbers from any file or log in chat.
+
+### 5. The price per position, between the two stages
+
+This step can be done on the cluster or at any other place that has the package. It must wait until the check of section 3 has printed
+`overlap exit=0` for `s13_cnn_smoke`, because the price comes from the batch times of these runs.
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
+```
+
+It prints the fitted price, the wall time per run and the line for `scripts/s8/s8_common.py`. How the price is fitted stands at the top
+of `fit_price.py` and was fixed before the runs. Put the line in place of `CNN_FITTED_PRICE_MS: float | None = None`. Then write the
+lists again and commit:
+
+```bash
+bash scripts/s8/python_env_s8.sh scripts/s8/cnn_lists.py
+git add scripts/s8/s8_common.py scripts/s8/lists
+git commit -m "Set the fitted price per position"
+git push origin HEAD:s13-eval
+git status --short -- . ':(exclude)results/s8'   # must print nothing
+```
+
+Away from the cluster, use any Python from 3.10 on, with numpy and pandas for `fit_price.py`, in place of
+`bash scripts/s8/python_env_s8.sh`.
+
+If the price does not come in time, the second stage can run without its arm: set `CNN_SKIP_FITTED_PRICE = True` in `s8_common.py`,
+write the lists again and commit, with the same commands. Preflight then ends with `PREFLIGHT OK (30 runs)` in place of 40, after a note
+that the arm is left out. A price that is set is not used while the switch is on.
+
+### 6. The second stage
+
+```bash
+git fetch origin
+git checkout --detach origin/s13-eval
+git rev-parse --short=7 HEAD     # must print the commit with the price
+bash scripts/s8/submit_s8.sh s13_cnn_fanout go    # PREFLIGHT OK (40 runs), then 5 jobs, about 1.5 h each
+```
+
+While the price is missing, or the lists hold another one, the last command submits nothing. The times here are estimates from the runs
+on GSM8K. After the jobs, go on with sections 3 and 4.
+
+### 7. If a job dies
+
+This is for a job that has ended and whose `.out` file has no line `=== SEQ_SLOTS_S8_DONE ===`. **Please do not submit it again before
+an answer.** The steps are those of the section "If a job dies" further below, in the README of `s12-pilot`; its sections 3 and 4 are
+the sections 3 and 4 here.
+
+### 8. The runs
+
+All runs: fan-out verifier, the first 1,280 articles of the shuffled test split, 96 new tokens, a token budget of 100, at most 32
+requests per batch, depth set 0 to 4, `wait_for_all_drafts` on.
+
+| Stage | Jobs | Seeds | Runs | Window |
+|---|---|---|---|---|
+| `s13_cnn_smoke` | 1 | 4000 | 4: `lag` at N = 64 and 48, target-only and `lift` at N = 64 | 15 s warmup, 60 s |
+| `s13_cnn_fanout` | 5, one per seed | 4001 to 4005 | 40: the four arms below at N = 48 and 64 | 30 s warmup, 120 s |
+
+| Tag | Arm |
+|---|---|
+| `fanout_lag_n<N>_sync_cap20_cnn` | the lag rule with a surplus cap of 20, told the price per position of GSM8K, 2.15 ms |
+| `fanout_lag_n<N>_sync_cap20_cnn_fitprice` | the same rule, told the price that is fitted on the first stage |
+| `fanout_fcfs_depth0_n<N>_sync_cnn` | target-only decoding: always depth 0, in arrival order |
+| `fanout_lift_n<N>_sync_cnn_gsm8kset_x<x>` | the target-rate controller with its target rate for GSM8K, 5.8 at N = 48 and 5.1 at N = 64 |
+
+The word `gsm8kset` in a tag says that the arm has a value chosen for GSM8K. Only the lag rule gets the fitted price, so the arm with it
+is to be compared with the lag rule told 2.15 ms, and not with the target-rate controller, which also keeps 2.15 ms. Every seed gives a
+client the same articles, as in the earlier stages: the spread over the seeds does not contain the spread over articles.
+
+Two more constants of `s8_common.py` change the arms, each followed by `cnn_lists.py` and a commit as in section 5: `CNN_MAIN_ARM` is
+the rule of both `lag` arms and of the first stage, and `CNN_WINDOWED_FAIRNESS` adds windowed fairness with its constants for GSM8K, 10
+more runs.
+
+## README of the branch `s12-pilot`
+
+The next section is for the branch `s12-pilot`, with a worktree of its own: the two stages `s12_depths_fanout` and
+`s12_limits_native64`. There, "this branch" means `s12-pilot`, and the count of its setup check holds in its own worktree only.
 
 ## Request limits at native N = 64, fixed depths at fan-out N = 40 and 64
 
@@ -137,71 +281,6 @@ job 1, 3754 and 3755 in job 2.
 | `fanout_lag_n64_sync_cap20` | chosen by the rule | not used |
 | `fanout_static_depth2_n64_sync_x7.65` | always 2 | 7.65 |
 | `fanout_static_depth3_n64_sync_x5.61` | always 3 | 5.61 |
-
-## CNN/DailyMail under fan-out: prepared, not to be run yet
-
-Two stages, 44 runs in six jobs, each job with two slots of four GPUs. Both have the gate `go` and wait for a go message. All runs:
-fan-out verifier, the first 1,280 articles of the shuffled test split, a prompt of at most 12,000 characters, 96 new tokens, a token
-budget of 100, at most 32 requests per batch, depth set 0 to 4, `wait_for_all_drafts` on.
-
-| Stage | Jobs | Seeds | Runs | Window |
-|---|---|---|---|---|
-| `s13_cnn_smoke` | 1 | 4000 | 4: `lag` at N = 64 and 48, target-only and `lift` at N = 64 | 15 s warmup, 60 s |
-| `s13_cnn_fanout` | 5, one per seed | 4001 to 4005 | 40: the four arms below at N = 48 and 64 | 30 s warmup, 120 s |
-
-| Tag | Arm |
-|---|---|
-| `fanout_lag_n<N>_sync_cap20_cnn` | the lag rule with a surplus cap of 20, told the price per position of GSM8K, 2.15 ms |
-| `fanout_lag_n<N>_sync_cap20_cnn_fitprice` | the same rule, told the price that is fitted on the first stage |
-| `fanout_fcfs_depth0_n<N>_sync_cnn` | target-only decoding: always depth 0, in arrival order |
-| `fanout_lift_n<N>_sync_cnn_gsm8kset_x<x>` | the target-rate controller with its target rate for GSM8K, 5.8 at N = 48 and 5.1 at N = 64 |
-
-The word `gsm8kset` in a tag says that the arm has a value chosen for GSM8K. Nothing was tuned on CNN/DailyMail.
-
-### 1. The first stage
-
-```bash
-bash scripts/s8/submit_s8.sh s13_cnn_smoke go     # PREFLIGHT OK (4 runs), then 1 job
-```
-
-Preflight first reads the split `test` of `abisee/cnn_dailymail`, version 3.0.0, from the cache that the jobs read, without a network.
-`Failed to load dataset` means that the split is not there. It then has to be fetched once, and nothing was submitted.
-
-After the job has ended:
-
-```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py s13_cnn_smoke --population <population file>
-```
-
-### 2. The price per position
-
-```bash
-python3 scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
-```
-
-It prints the fitted price, the wall time per run and the line for `s8_common.py`. How the price is fitted stands at the top of
-`fit_price.py` and was fixed before the runs. Put the line in place of `CNN_FITTED_PRICE_MS: float | None = None`, write the lists
-again, and commit both, because no run starts from a changed worktree:
-
-```bash
-python3 scripts/s8/cnn_lists.py
-```
-
-### 3. The second stage
-
-```bash
-bash scripts/s8/submit_s8.sh s13_cnn_fanout go    # PREFLIGHT OK (40 runs), then 5 jobs
-```
-
-While the price is missing, or the lists hold another one, this command submits nothing. The checks after the jobs, the packing and
-the steps after a dead job are the same as for the stages above.
-
-If the price does not come in time, the stage can run without its arm: set `CNN_SKIP_FITTED_PRICE = True` in `s8_common.py`, write the
-lists again as in section 2, and commit both. Step 1 and the price are then not needed, and preflight ends with
-`PREFLIGHT OK (30 runs)` after a note that the arm is left out. A price that is set is not used while the switch is on.
-
-Two more constants of `s8_common.py` change the arms, each followed by `python3 scripts/s8/cnn_lists.py`: `CNN_MAIN_ARM` is the rule of
-both `lag` arms and of the first stage, and `CNN_WINDOWED_FAIRNESS` adds windowed fairness with its constants for GSM8K, 10 more runs.
 
 ## README of earlier branches
 

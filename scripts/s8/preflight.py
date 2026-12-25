@@ -19,7 +19,8 @@ For every line of every list in scripts/s8/stages.txt:
   Hugging Face cache, or --split-rows).
 * the weights of both models must be in their folder if the model name is a
   path, else in the cache that the jobs use (HF_HUB_CACHE). Not checked with
-  --split-rows.
+  --split-rows, and of the stages with the settings of the rows of the paper
+  only for those in CNN_STAGES.
 * a stage with gate repack ran already and is never run again: --stage with it
   fails, and a check of all stages leaves it out of the count.
 * the stage s13_cnn_fanout has runs with a price that is fitted on another stage.
@@ -477,6 +478,8 @@ class Preflight:
         """declared: the settings that the words of the tag stand for."""
         p = self.problems
         n = int(m["n"])
+        if stage in kc.CNN_STAGES:
+            self.note_models(where, cfg)
         is_lag_stage = stage in kc.LAG_STAGES
         is_ra_stage = stage in kc.RA_STAGES
         is_s11_stage = stage in kc.S11_STAGES

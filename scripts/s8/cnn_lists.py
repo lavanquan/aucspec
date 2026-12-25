@@ -8,7 +8,7 @@ s13_cnn_fanout: N = 48 and 64, five seeds, one job per seed, four arms (kc.CNN_A
 While kc.CNN_FITTED_PRICE_MS is None, the lines with the fitted price hold the word unset, and preflight refuses the stage.
 Run this again after a change of CNN_FITTED_PRICE_MS, CNN_SKIP_FITTED_PRICE, CNN_MAIN_ARM or
 CNN_WINDOWED_FAIRNESS:
-    python3 scripts/s8/cnn_lists.py
+    bash scripts/s8/python_env_s8.sh scripts/s8/cnn_lists.py     # or any Python from 3.10 on
 """
 
 from __future__ import annotations

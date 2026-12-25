@@ -199,22 +199,91 @@ def test_the_stage_is_refused_while_the_price_is_missing(kit):
     assert [line for line in r.stdout.splitlines() if line.startswith("not checked: stage s13_cnn_fanout")]
 
 
-def test_submit_sends_nothing_while_the_price_is_missing(tmp_path):
+@pytest.fixture
+def submit(tmp_path):
+    """submit(STAGE, ...) runs submit_s8.sh in a committed copy of the kit without a price, with a stand-in for sbatch. submit.sent()
+    is the number of jobs that were sent."""
     repo, env = tk._submit_repo(tmp_path)
     common = repo / "scripts/s8/s8_common.py"
     text = re.sub(r"(?m)^(CNN_FITTED_PRICE_MS: float \| None =) .*$", r"\1 None", common.read_text(encoding="utf-8"))
     common.write_text(re.sub(r"(?m)^(CNN_SKIP_FITTED_PRICE =) .*$", r"\1 False", text), encoding="utf-8")
     env["AUCSPEC_REPO"] = str(repo)
     (repo / "scripts/s8/python_env_s8.sh").write_text(
-        f'#!/bin/bash\nif [[ $1 == */preflight.py ]]; then exec "{sys.executable}" "$@" --split-rows {ROWS}; fi\nexec "{sys.executable}" "$@"\n',
+        f'#!/bin/bash\nif [[ $1 == */preflight.py ]]; then exec "{sys.executable}" -B "$@" --split-rows {ROWS}; fi\nexec "{sys.executable}" "$@"\n',
         encoding="utf-8")
-    r = tk._submit(repo, env, SMOKE)
-    assert r.returncode == 2 and "only after a go message" in r.stderr
-    r = tk._submit(repo, env, EVAL, "go")
-    assert r.returncode == 1 and "nothing submitted" in r.stderr and not (tmp_path / "sbatch.log").exists()
-    r = tk._submit(repo, env, SMOKE, "go")
-    assert r.returncode == 0 and "PREFLIGHT OK (4 runs)" in r.stdout, r.stdout + r.stderr
-    assert len((tmp_path / "sbatch.log").read_text(encoding="utf-8").splitlines()) == 1
+    (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args], cwd=str(repo), check=True,
+                       capture_output=True)
+
+    def run(*args):
+        return tk._submit(repo, env, *args)
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "kit")
+    log = tmp_path / "sbatch.log"
+    run.repo, run.git, run.sent = repo, git, lambda: len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+    return run
+
+
+def test_submit_from_a_clean_worktree(submit):
+    r = submit(SMOKE)
+    assert r.returncode == 2 and "only after a go message" in r.stderr and submit.sent() == 0
+    for number in (1, 2):   # the output of the first submission under results/s8 does not count as a change
+        r = submit(SMOKE, "go")
+        assert r.returncode == 0 and "PREFLIGHT OK (4 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
+        assert submit.sent() == number
+        (submit.repo / f"results/s8/{SMOKE}/jobs/s13_cnn_smoke_1_7.out").write_text("x", encoding="utf-8")
+
+
+def test_submit_sends_nothing_while_the_price_is_missing(submit):
+    r = submit(EVAL, "go")
+    assert r.returncode == 1 and "preflight failed; nothing submitted" in r.stderr and submit.sent() == 0
+
+
+@pytest.mark.parametrize("path, tracked", [
+    ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s13_cnn_smoke_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
+    ("configs/capacity_frontier_v2_screen.yaml", True), ("scripts/s8/new_module.py", False), ("legacy/src/edge_specsim/new_module.py", False)])
+def test_submit_refuses_a_changed_worktree(submit, path, tracked):
+    """A change of a tracked file anywhere, and a new file beside the code of the runs. After the commit the stage goes out."""
+    with (submit.repo / path).open("a", encoding="utf-8") as handle:
+        handle.write("# a comment\n")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 1 and path in r.stderr and "nothing submitted" in r.stderr and submit.sent() == 0, r.stderr
+    assert "PREFLIGHT" not in r.stdout   # refused before the long check
+    if tracked:
+        submit.git("add", path)          # staged is not committed
+        assert submit(SMOKE, "go").returncode == 1 and submit.sent() == 0
+    submit.git("add", path)
+    submit.git("commit", "-q", "-m", "change")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 0 and submit.sent() == 1, r.stdout + r.stderr
+
+
+def test_submit_refuses_a_missing_file_and_a_folder_without_git(submit):
+    (submit.repo / "scripts/s8/fit_price.py").unlink()
+    r = submit(SMOKE, "go")
+    assert r.returncode == 1 and "scripts/s8/fit_price.py" in r.stderr and submit.sent() == 0
+    shutil.rmtree(submit.repo / ".git")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 1 and "git status failed" in r.stderr and submit.sent() == 0
+
+
+def test_submit_warns_of_another_untracked_file(submit):
+    """It does not change the runs, but they are recorded as tree_clean=no, and fit_price.py then gives no price."""
+    (submit.repo / "notes.txt").write_text("x", encoding="utf-8")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 0 and submit.sent() == 1
+    assert "notes.txt" in r.stderr and "tree_clean=no" in r.stderr
+
+
+def test_the_older_stages_are_submitted_as_before(submit):
+    for path in ("scripts/s8/fit_price.py", "scripts/s8/new_module.py", "notes.txt"):
+        with (submit.repo / path).open("a", encoding="utf-8") as handle:
+            handle.write("# a comment\n")
+    r = submit("s12_depths_fanout", "go")
+    assert r.returncode == 0 and submit.sent() == 2 and r.stderr == "", r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("value", ["0.0", "-1.0", "float('nan')", "float('inf')", "'3.87'", "True"])
@@ -542,6 +611,16 @@ def test_preflight_stops_if_the_split_is_not_in_the_cache(cache, capsys):
     assert len(calls) == 5   # the five attempts of the loader, once and not for every run
 
 
+def test_preflight_looks_for_the_weights_of_both_models(cache, capsys, monkeypatch):
+    held, _ = cache
+    held["abisee/cnn_dailymail", "test"] = _articles(1280)
+    asked = []
+    monkeypatch.setattr(pf, "weights_problem", lambda model, folder: asked.append(model) or (f"{model} not found" if "1.5B" in model else None))
+    assert pf.main(["--stage", SMOKE]) == 1
+    assert asked == ["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"]
+    assert "weights of Qwen/Qwen2.5-1.5B-Instruct not found" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("value", [None, "0"])
 def test_preflight_proves_nothing_with_a_network(cache, capsys, monkeypatch, value):
     """With a network the loader could fetch the split on the login node, and the jobs would still not find it."""
@@ -580,40 +659,77 @@ def test_the_catalog_of_gsm8k_is_a_plain_list(cache):
         assert type(catalog) is list and len(catalog) == 20
 
 
-@pytest.mark.usefixtures("legacy_path")
-@pytest.mark.parametrize("tag, depths", [(LAG, None), (TARGET_ONLY, {0}), (LIFT, None)])
-def test_a_run_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, cache, tag, depths):  # noqa: F811
-    """The settings of a shipped line, with made-up models and articles: the run ends, the articles are those of the catalog, and
-    sanity.txt names the dataset and the price that the controller was told."""
-    held, _ = cache
-    held["abisee/cnn_dailymail", "test"] = _articles(1400)
-    stage, mode, line = crc.line_of_tag(tag)
-    assert stage == SMOKE
-    stages, lists, outdir = tk._fake_stage(tmp_path, SMOKE, [tag])
+def _run_and_pack(sim, monkeypatch, tmp_path, stage, line, price=None):
+    """One list line with made-up models and articles, through the simulator and the packager: (package, tag, raw rounds file)."""
+    tag = _tag(line)
+    stages, lists, outdir = tk._fake_stage(tmp_path, stage, [tag])
     stages.write_text(stages.read_text().replace(" native ", " fanout "), encoding="utf-8")
     raw = outdir / "runs" / tag / "raw"
-    cfg = crc.config_of_line(mode, line)
+    cfg = crc.config_of_line("fanout", line)
+    if price is not None:
+        cfg["verification_batching"]["theta_f_fixed_ms"] = price
     cfg["simulation"]["output_csv"] = str(raw / "label.csv")
     import edge_specsim.dataset as dataset
     monkeypatch.setattr(tk, "_FakeTarget", type("Fanout", (tk._FakeTarget,), {"verify_mode": "prefix_fanout"}))
     setattr_ = monkeypatch.setattr
     monkeypatch.setattr = lambda owner, name, value: setattr_(owner, name, dataset.load_samples if name == "load_samples" else value)
-    tk._simulate(_simulator, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
-    (raw / "label.yaml").write_text(yaml.safe_dump(tk._written_for(cfg, SMOKE, tag)), encoding="utf-8")
+    tk._simulate(sim, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
+    (raw / "label.yaml").write_text(yaml.safe_dump(tk._written_for(cfg, stage, tag)), encoding="utf-8")
     dest = tmp_path / "packages"
-    assert pr.package_stage(SMOKE, outdir, dest, stages_file=stages, lists_dir=lists) == 0
-    members = tk._members(dest / f"s8_{SMOKE}_all.tar.gz")
+    assert pr.package_stage(stage, outdir, dest, stages_file=stages, lists_dir=lists) == 0
+    return tk._members(dest / f"s8_{stage}_all.tar.gz"), tag, raw / "label.csv"
+
+
+@pytest.mark.usefixtures("legacy_path")
+@pytest.mark.parametrize("tag, depths", [(LAG, None), (TARGET_ONLY, {0}), (LIFT, None)])
+def test_a_run_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, cache, tag, depths):  # noqa: F811
+    """The settings of a shipped line: the run ends, the articles are those of the catalog, and sanity.txt names the dataset and the
+    price that the controller was told."""
+    held, _ = cache
+    held["abisee/cnn_dailymail", "test"] = _articles(1400)
+    stage, _, line = crc.line_of_tag(tag)
+    assert stage == SMOKE
+    members, _, raw = _run_and_pack(_simulator, monkeypatch, tmp_path, SMOKE, line)
     sanity = tk._sanity(members, tag, SMOKE)
     assert sanity["problems"] == "none" and sanity["rows_prompt_not_in_catalog"] == "0" and sanity["catalog_prompts"] == "1280"
     assert {key: sanity[key] for key in ("dataset", "split", "max_article_chars", "told_price_ms", "all_drafts_first")} == {
         "dataset": "cnn_dailymail", "split": "test", "max_article_chars": "12000", "told_price_ms": "2.15", "all_drafts_first": "True"}
     packed = tk._csv_rows(members[f"s8_{SMOKE}_all/{tag}/rounds_reduced.csv.gz"])
-    with (raw / "label.csv").open(newline="", encoding="utf-8") as handle:
+    with raw.open(newline="", encoding="utf-8") as handle:
         assert len(packed) == len(list(csv.DictReader(handle))) > 300
     assert set(fit_price.COLUMNS) <= set(packed[0])
     if depths is not None:
         assert {int(row["gamma"]) for row in packed} == depths
         assert sanity["static_depth"] == "0" and sanity["static_rounds_not_fixed_depth_or_last_round_cut"] == "0"
+
+
+@pytest.mark.usefixtures("legacy_path")
+def test_the_package_names_the_fitted_price(_simulator, monkeypatch, tmp_path, cache, full):  # noqa: F811
+    """A run of the arm with the fitted price, with a value that is not the 2.15 ms of the other arms."""
+    held, _ = cache
+    held["abisee/cnn_dailymail", "test"] = _articles(1400)
+    line, = (line for lines in _lines(full, EVAL).values() for line in lines if "_n64_sync_cap20_cnn_fitprice_s4001" in line)
+    members, tag, _ = _run_and_pack(_simulator, monkeypatch, tmp_path, EVAL, line, price=3.2)
+    sanity = tk._sanity(members, tag, EVAL)
+    assert sanity["problems"] == "none" and sanity["told_price_ms"] == "3.2"
+    assert yaml.safe_load(members[f"s8_{EVAL}_all/{tag}/run.yaml"])["verification_batching"]["theta_f_fixed_ms"] == 3.2
+
+
+def test_the_loader_cuts_no_article_of_the_split(cache):
+    """The longest article of the split has 11991 characters. It reaches the prompt whole, and a longer one is cut at 12000. The packager
+    cannot see a wrong cut, because its catalog comes from the same loader."""
+    held, _ = cache
+    before = "Summarize the following news article faithfully and concisely. Do not add facts that are absent from the article.\n\nArticle:\n"
+    after = "\n\nSummary:"
+    texts = ["Start." + "a" * 11979 + " End..", "b" * 12001]
+    held["abisee/cnn_dailymail", "test"] = _Table({"id": f"{k:040x}", "article": text, "highlights": "h"} for k, text in enumerate(texts))
+    settings = {key.removeprefix("dataset."): value for key, value in _settings(kc.read_list(kc.LISTS_DIR / f"{SMOKE}_1A.txt")[0]).items()
+                if key.startswith("dataset.")}
+    assert len(texts[0]) == 11991 and settings["max_article_chars"] == 12000
+    from edge_specsim.dataset import load_samples
+    prompts = {s.sample_id: s.prompt for s in load_samples({**settings, "num_questions": 2})}
+    assert prompts == {f"{0:040x}": before + texts[0] + after, f"{1:040x}": before + "b" * 12000 + after}
+    assert sorted(pr.load_catalog(settings, 2)) == sorted(prompts.values())
 
 
 def test_the_sanity_file_of_a_run_on_gsm8k_has_no_new_line(tmp_path):
@@ -662,14 +778,46 @@ def test_the_arms_share_one_description_of_the_main_controller():
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
+README = "## CNN/DailyMail under fan-out"
+
+
+def _readme_commands():
+    return [line.split("   #")[0].strip() for block in tk._readme_section(README).split("```")[1::2]
+            for line in block.removeprefix("bash\n").splitlines()]
+
+
+def test_the_readme_starts_with_the_stages_of_this_branch():
+    text = (KIT / "README.md").read_text(encoding="utf-8")
+    opening = text[:text.index("\n## ")]
+    assert SMOKE in opening and EVAL in opening and "s12" not in opening
+    assert re.search(r"^## .*$", text, re.M)[0] == README
+
+
 def test_the_readme_gives_the_steps_in_order():
-    text = tk._readme_section("## CNN/DailyMail under fan-out: prepared, not to be run yet")
-    commands = [line.split("#")[0].strip() for line in text.splitlines() if line.startswith(("bash ", "python3 "))]
+    env = "bash scripts/s8/python_env_s8.sh scripts/s8/"
+    commands = [line for line in _readme_commands() if line.startswith(("bash ", "python3 ", "git "))]
     assert commands == [
+        "git fetch origin", "git worktree add <new worktree> origin/s13-eval", "git rev-parse --short=7 HEAD", "git status --short",
+        f"{env}preflight.py --split-rows {ROWS}",
+        """bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; """
+        """load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'""",
         f"bash scripts/s8/submit_s8.sh {SMOKE} go",
-        f"bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py {SMOKE} --population <population file>",
-        f"python3 scripts/s8/fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz",
-        "python3 scripts/s8/cnn_lists.py",
+        f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
+        f'{env}package_runs.py "$st" --dest "$P" --population <population file>',
+        f"{env}fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz",
+        f"{env}cnn_lists.py", "git add scripts/s8/s8_common.py scripts/s8/lists", 'git commit -m "Set the fitted price per position"',
+        "git push origin HEAD:s13-eval", "git status --short -- . ':(exclude)results/s8'",
+        "git fetch origin", "git checkout --detach origin/s13-eval", "git rev-parse --short=7 HEAD",
         f"bash scripts/s8/submit_s8.sh {EVAL} go"]
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["4", "40", "30"]
+    text = tk._readme_section(README)
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["724", "4", "30", "40"]
     assert json.dumps(sorted(kc.CNN_JOB_SEEDS[EVAL].values())) == "[[4001], [4002], [4003], [4004], [4005]]"
+
+
+def test_the_setup_check_of_the_readme_passes(kit):
+    """The command as it is printed, on the kit as it is before the price is known."""
+    script = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False")
+    line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
+    command, comment = line.split("   #")
+    r = script("preflight.py", *command.split("preflight.py ")[1].split())
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0], r.stdout
