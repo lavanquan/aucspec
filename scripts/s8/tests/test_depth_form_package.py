@@ -26,7 +26,7 @@ FORM = {"lag_y": ["", "2.4000000000000004"], "lag_term": ["0.0", "-1.20000000000
         "lag_form_half_round": ["True", "True"]}
 
 
-def _packed(tmp_path, columns, form=None, profile=None):
+def _packed(tmp_path, columns, form=None, profile=None, shared=None):
     """A run of the lag rule with these columns more, through the packager. Returns (problems, header, rows)."""
     raw = tmp_path / "out" / "runs" / "x" / "raw"
     raw.mkdir(parents=True)
@@ -34,9 +34,10 @@ def _packed(tmp_path, columns, form=None, profile=None):
         (raw.parents[1] / name).write_text("exit=0\n")
     cfg = base._config()
     cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, **({"lag_rule_depth_form": form} if form else {}),
-                         **({"lag_rule_price_profile": profile} if profile else {})}
+                         **({"lag_rule_price_profile": profile} if profile else {}),
+                         **({"lag_rule_shared_acceptance": shared} if shared else {})}
     (raw / "run_artifacts").mkdir()
-    (raw / "run_artifacts/run_config.json").write_text(json.dumps({"lag_rule_startup": {"depth_form": form, "price_profile": profile}}))
+    (raw / "run_artifacts/run_config.json").write_text(json.dumps({"lag_rule_startup": {"depth_form": form, "price_profile": profile, "shared_acceptance": shared}}))
     (raw / "run.yaml").write_text(yaml.safe_dump(cfg))
     lag = {name: [1.0, 2.0] for name in pr.LAG_COLUMNS}
     pd.concat([base._rounds(**lag), pd.DataFrame(columns)], axis=1).to_csv(raw / "run.csv", index=False)
@@ -85,3 +86,17 @@ def test_a_run_with_both_options_keeps_all_five(tmp_path):
 def test_an_option_without_its_columns_is_a_problem(tmp_path):
     problems, _, _ = _packed(tmp_path, {}, {"reaction": 0.3, "half_round": True}, PROFILE)
     assert problems == ["columns missing: lag_y,lag_term,lag_form_reaction,lag_form_half_round,lag_price_ratio"]
+
+
+JOINER = {"lag_shared_up": ["0.68,0.62,0.5,0.5", ""], "lag_shared_accepted": ["31,12,0,0", ""], "lag_shared_rejected": ["9,8,0,0", ""]}
+
+
+@pytest.mark.parametrize("columns", [JOINER, {name: ["", ""] for name in JOINER}])
+def test_the_columns_of_the_shared_acceptance_keep_their_text_and_their_empty_cells(tmp_path, columns):
+    problems, header, rows = _packed(tmp_path, columns, shared=True)
+    assert problems == [] and header == [*pr.REDUCED_COLUMNS, *pr.LAG_COLUMNS, *JOINER]
+    assert {name: [row[name] for row in rows] for name in JOINER} == columns
+
+
+def test_the_shared_acceptance_without_its_columns_is_a_problem(tmp_path):
+    assert _packed(tmp_path, {}, shared=True)[0] == ["columns missing: lag_shared_up,lag_shared_accepted,lag_shared_rejected"]

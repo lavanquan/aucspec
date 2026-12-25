@@ -568,7 +568,7 @@ LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_de
     (ADDED, [("fixed_ms=45.72", "fixed_ms=42")], "controller.lag_rule_price_profile.fixed_ms = 42, expected 45.72"),
     (ADDED, [("per_position_ms=1.701", "per_position_ms=2.15")], "controller.lag_rule_price_profile.per_position_ms = 2.15, expected 1.701"),
     (ADDED, [(f"_{ADD}_", "_ratio_")], f"is not a run of stage {SMOKE}"),
-    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, stallfix, ratio, add-"),
+    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, order, shared, stallfix, ratio, add-"),
     (ADDED, [(f"_{ADD}_", f"_{ADD}_ratio_")], f"unknown combination {ADD} + ratio"),
     (ADDED, [(f"_{ADD}_", "_add-first-ratio_")], "does not follow <mode>_<arm>"),
 ])
@@ -870,7 +870,7 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 README = "## Six stages, each on its own"
 NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady")   # in the order of the README
-STARTED = ("s13_stall", "s13_rtt200", "s13_steady")   # the ones that may be started from this commit
+STARTED = ("s13_trace",)   # the ones that may be started from this commit
 
 
 def _readme_commands():
@@ -884,7 +884,7 @@ def test_the_readme_starts_with_the_stages_of_this_branch():
     assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
     assert "166 runs in 19 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 166
     assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 19
-    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 86 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 8
+    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 20 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 5
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -901,8 +901,7 @@ def test_the_readme_gives_the_steps_in_order():
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
     assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["899", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
-    waiting = ", ".join(f"`{stage}`" for stage in NOW if stage not in STARTED).replace(", `s13_cnn_fanout`, `s13_mixed`", ", `s13_mixed` and `s13_cnn_fanout`")
-    assert f"{waiting} are in the tree, but please do\nnot submit them" in text
+    assert "Only `s13_trace` is started from this commit. The other five stages are in the tree, but please do not submit them from here" in text
     for stage in STARTED:
         assert re.search(rf"submit_s8.sh {stage} go .*then {len(kc.JOB_SEEDS[stage])} jobs?,", text)
 

@@ -145,6 +145,24 @@ def test_an_empty_price_ratio_is_a_problem_in_a_run_with_the_profile(cfg, ratios
     assert pr.ratio_problems(cfg, pd.DataFrame({"lag_price_ratio": ratios}, dtype=float)) == problems
 
 
+def _shared(cells, on=True):
+    """(client, start of the draft in ms, text in the three columns)."""
+    df = pd.DataFrame(cells, columns=["client_id", "draft_start_ms", "lag_shared_up"])
+    df["lag_shared_accepted"] = df["lag_shared_rejected"] = df["lag_shared_up"]
+    return pr.shared_problems({"controller": {"lag_rule_shared_acceptance": on}}, df)
+
+
+def test_the_shared_acceptance_acts_for_clients_that_join_and_for_no_other():
+    """Client 0 was there from the start, clients 1 and 2 join. Empty cells after the first round of a joiner are right."""
+    rounds = [(0, 0.0, None), (1, 30000.0, "0.5"), (1, 30400.0, "0.5"), (0, 500.0, None), (1, 31000.0, None), (2, 40000.0, "0.5")]
+    assert _shared(rounds) == [] and _shared(rounds[::-1]) == [] and _shared(rounds[:1]) == []
+    unused, used = ("shared acceptance: not used in the first round of 1 of 2 clients that joined",
+                    "shared acceptance: used in 1 rounds of clients that were there from the start")
+    assert _shared([*rounds[:5], (2, 40000.0, None)]) == [unused] and _shared([(0, 0.0, "0.5"), *rounds[1:]]) == [used]
+    assert _shared([(0, 0.0, "0.5"), *rounds[1:5], (2, 40000.0, None)]) == [unused, used]
+    assert _shared([(0, 0.0, "0.5")], on=False) == []
+
+
 @pytest.mark.parametrize("commits, wrong", [
     ({"a": "x", "b": "x", "c": "x"}, {}), ({"a": "x"}, {}), ({}, {}),
     ({"a": "x", "b": "y", "c": "x"}, {"b": "commit=y, other runs of the stage have x"}),
@@ -286,3 +304,15 @@ def test_an_empty_price_ratio_is_named_in_the_package(tmp_path):
             "controller:\n", "controller:\n  lag_rule_price_profile: {fixed_ms: 45.72, per_request_ms: 0.0, per_position_ms: 1.701}\n"), encoding="utf-8")
     _, members, tags = _pack(tmp_path, NEW, no_ratio)
     assert ["lag_price_ratio is empty in " in tk._sanity(members, tag, NEW)["problems"] for tag in tags] == [False, True, False]
+
+
+def test_a_shared_acceptance_that_was_not_used_is_named_in_the_package(tmp_path):
+    def unused(outdir, tag):
+        raw = outdir / "runs" / tag / "raw"
+        df = pd.read_csv(raw / "label.csv")
+        df.assign(draft_start_ms=500.0 + df.index, lag_shared_up=None, lag_shared_accepted=None, lag_shared_rejected=None).to_csv(raw / "label.csv", index=False)
+        text = (raw / "label.yaml").read_text(encoding="utf-8")
+        assert "controller:\n" in text
+        (raw / "label.yaml").write_text(text.replace("controller:\n", "controller:\n  lag_rule_shared_acceptance: true\n"), encoding="utf-8")
+    _, members, tags = _pack(tmp_path, NEW, unused)
+    assert ["shared acceptance: not used in the first round of" in tk._sanity(members, tag, NEW)["problems"] for tag in tags] == [False, True, False]

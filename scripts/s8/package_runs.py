@@ -6,7 +6,7 @@ results/s8/<stage>/runs/:
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES, PAPER_COLUMNS for
   the stages in PAPER_STAGES, WAIT_COLUMNS for those in WAIT_STAGES,
-  LAG_FORM_COLUMNS and LAG_PRICE_COLUMNS for a run with their option or
+  the columns of OPTION_COLUMNS for a run with their option or
   whose rounds file has them, and STALL_COLUMNS for a run with
   simulation.stall_event) and
   gzipped, one line per round. The written file is then read back with the csv module and compared with the raw file,
@@ -34,7 +34,9 @@ results/s8/<stage>/runs/:
   the run were not all checked against the population file, a client differs
   from it, a client had no question left, a prompt is not in the catalog, the
   commit is not that of the other runs of the stage, lag_price_ratio is empty in a
-  run with lag_rule_price_profile, or the repair for a client whose
+  run with lag_rule_price_profile, the columns of the shared acceptance are empty
+  in the first round of a client that joined, or are not empty for a client that
+  was there from the start, or the repair for a client whose
   request does not arrive removed another client than that of
   simulation.stall_event, or did not remove that one exactly once.
 * a run whose rounds file has no rounds, or ends inside a line, is a problem. It
@@ -147,10 +149,14 @@ LAG_COLUMNS = [
 # are kept if the option is set or the rounds file has at least one of its columns, and then all of them must be there.
 LAG_FORM_COLUMNS = ["lag_y", "lag_term", "lag_form_reaction", "lag_form_half_round"]
 LAG_PRICE_COLUMNS = ["lag_price_ratio"]
-OPTION_COLUMNS = {"lag_rule_depth_form": LAG_FORM_COLUMNS, "lag_rule_price_profile": LAG_PRICE_COLUMNS}
+# With controller.lag_rule_shared_acceptance: text, one number per position joined by commas, and empty in a round whose depth was
+# chosen with the client's own estimate.
+LAG_SHARED_COLUMNS = ["lag_shared_up", "lag_shared_accepted", "lag_shared_rejected"]
+OPTION_COLUMNS = {"lag_rule_depth_form": LAG_FORM_COLUMNS, "lag_rule_price_profile": LAG_PRICE_COLUMNS,
+                  "lag_rule_shared_acceptance": LAG_SHARED_COLUMNS}
 # Option of the controller -> its name in the record that the program writes at its start
 REPORTED_OPTIONS = {"stall_repair": "stall_repair", "lag_rule_depth_form": "depth_form", "lag_rule_first_requests": "first_requests",
-                    "lag_rule_price_profile": "price_profile"}
+                    "lag_rule_price_profile": "price_profile", "lag_rule_shared_acceptance": "shared_acceptance"}
 # Every run with simulation.stall_event also keeps the delay of the request of every round.
 STALL_COLUMNS = ["stall_delay_ms"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
@@ -290,6 +296,20 @@ def ratio_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
         return []   # option_problems and the list of missing columns name a run without the column
     empty = int(df["lag_price_ratio"].isna().sum())
     return [f"lag_price_ratio is empty in {empty} of {len(df)} rounds"] if empty else []
+
+
+def shared_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
+    """With the shared acceptance, the first round of every client that joined was chosen with it, and no round of a client that was there
+    from the start. Its later rounds have empty cells once its own estimate is used."""
+    if cfg.get("controller", {}).get("lag_rule_shared_acceptance") is not True or not set(LAG_SHARED_COLUMNS) <= set(df.columns):
+        return []   # the list of missing columns names a run without them
+    filled = df[LAG_SHARED_COLUMNS].notna()
+    first = df.sort_values("draft_start_ms", kind="stable").groupby("client_id").head(1)
+    joined = first[first["draft_start_ms"] > 0.0]
+    empty = int((~filled.loc[joined.index].all(axis=1)).sum())
+    others = int(filled[~df["client_id"].isin(joined["client_id"])].any(axis=1).sum())
+    return ([f"shared acceptance: not used in the first round of {empty} of {len(joined)} clients that joined"] if empty else []) + \
+        ([f"shared acceptance: used in {others} rounds of clients that were there from the start"] if others else [])
 
 
 def count_problems(rounds: int, log: Path) -> list[str]:
@@ -617,7 +637,9 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
     if form is not None:
         out["depth_form"] = ", ".join(f"{key} {form[key]}" for key in ("reaction", "half_round"))
     if "lag_rule_first_requests" in ctl:
-        out["first_requests"] = bool(ctl["lag_rule_first_requests"])
+        out["first_requests"] = ctl["lag_rule_first_requests"]   # true, false or order_only
+    if "lag_rule_shared_acceptance" in ctl:
+        out["shared_acceptance"] = ctl["lag_rule_shared_acceptance"]
     if profile is not None:
         out["price_profile"] = ", ".join(f"{key} {profile[key]}" for key in ("fixed_ms", "per_request_ms", "per_position_ms"))
     if "beta_fair_scale" in ctl:
@@ -795,6 +817,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems += main_stage_problems(fields, cfg, artifacts / "summary.json")
                     problems += settings_problems(stage, tag, cfg, df)
                     problems += ratio_problems(cfg, df)
+                    problems += shared_problems(cfg, df)
                     problems += count_problems(len(df), outdir / "runs" / f"{tag}.log")
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)

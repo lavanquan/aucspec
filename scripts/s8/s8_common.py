@@ -121,7 +121,9 @@ CNN_DATASET = {
 }
 # The parts that can be added to the lag rule, one word for each. All are off by default in the program.
 # k0.3half: the depth reacts to 0.3 x (lag + half of the client's mean tokens per round). first: the first request of a client that
-# joins is served before the others that are not overdue. stallfix: a client whose request does not arrive leaves the active set.
+# joins is served before the others that are not overdue, and has no draft. order: it is served first too, but with its usual draft.
+# shared: until the first drafted token of a client that joined is judged, its depth is chosen with the acceptance of all clients
+# together; under the fan-out verifier the program takes it only with first. stallfix: a client whose request does not arrive leaves the active set.
 # ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
 # per request and per position, measured on GSM8K under the fan-out verifier.
 # For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
@@ -130,6 +132,8 @@ CNN_DATASET = {
 SWITCHES = {
     "k0.3half": {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True},
     "first": {"controller.lag_rule_first_requests": True},
+    "order": {"controller.lag_rule_first_requests": "order_only"},
+    "shared": {"controller.lag_rule_shared_acceptance": True},
     "stallfix": {"controller.stall_repair": True},
     "ratio": {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
               "controller.lag_rule_price_profile.per_position_ms": 1.701},
@@ -137,6 +141,9 @@ SWITCHES = {
 # The added controller is the lag rule with all of these parts. This line is the only place where its contents stand. After a change,
 # run cnn_lists.py and balanced_lists.py. Its word names the parts, so runs with other contents have other tags.
 ADDED_SWITCHES = ("k0.3half", "first", "stallfix", "ratio")
+# In a stage with clients that join, it can have the shared acceptance too. Without such clients this part changes no round, so the other
+# stages do not have it.
+JOIN_SWITCHES = tuple(part for name in ADDED_SWITCHES for part in ((name, "shared") if name == "first" else (name,)))
 # Each of these parts can also be left out of the added controller, to see what it does.
 LEFT_OUT = ("first",)
 
@@ -147,8 +154,9 @@ def added_word(left_out: str = "") -> str:
 
 
 ADDED_WORD = added_word()
+JOIN_WORD = "add-" + "-".join(JOIN_SWITCHES)
 # word -> the parts that are on
-ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)}
+ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)} | {JOIN_WORD: JOIN_SWITCHES}
 # mixed: the first half of the clients by number drafts twice as fast, the second half at half the speed. rtt200: every client has a
 # round trip of 200 ms. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
 # of 75 s. stall20never: in its first round after 60 s, the request of client 20 never comes.
@@ -392,9 +400,9 @@ PLANS: dict[str, Plan] = {
         32: (S12Arm("lag", (*_LAG, ADDED_WORD, "rtt200"), minutes=15.0),),
         40: (S12Arm("lag", (*_LAG, "stallfix", "late20"), minutes=15.0),),
     }, {"1": (3900,)}, short=True, order=(((64, 0), (40, 0)), ((32, 0), (64, 1)))),
-    # clients join and leave: 16, 48, 64, 24
+    # clients join and leave: 16, 48, 64, 24. The arm without first requests first has no shared acceptance either.
     "s13_trace": Plan("fanout", {64: (
-        _lag(f"{ADDED_WORD} dyn510", 68.0), _lag(f"{added_word('first')} dyn510", 68.0), _lag("dyn510", 68.0),
+        _lag(f"{JOIN_WORD} dyn510", 68.0), _lag(f"{added_word('first')} dyn510", 68.0), _lag("dyn510", 68.0),
         _arm("beta1", "sync betatuned joinwarm3s dyn510", 68.0))}, {str(k): (3910 + k,) for k in range(1, 6)}),
     # a long round trip for every client
     "s13_rtt200": Plan("fanout", {32: (

@@ -1,8 +1,8 @@
 # s8 runs: launch kit
 
-This branch, `s13-main`, has six stages with 166 runs in 19 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
+This branch, `s13-trace`, has six stages with 166 runs in 19 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
 `s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
-message.** Only three of them may be started from this commit, see section 2. The two stages with `smoke` in their name belong to an
+message.** Only one of them may be started from this commit, see section 2. The two stages with `smoke` in their name belong to an
 earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the first section is the
 README of earlier branches, kept for their stages.
 
@@ -42,13 +42,11 @@ not tested on the cluster.
 
 ### 2. Submit the stages that the message names
 
-These three may be started from this commit, and no other. `s13_trace`, `s13_mixed` and `s13_cnn_fanout` are in the tree, but please do
-not submit them: they come with a later commit and a message of their own.
+Only `s13_trace` is started from this commit. The other five stages are in the tree, but please do not submit them from here: each is
+started from the commit that its own message names.
 
 ```bash
-bash scripts/s8/submit_s8.sh s13_stall go          # PREFLIGHT OK (6 runs), then 1 job, about 1.5 h
-bash scripts/s8/submit_s8.sh s13_rtt200 go         # PREFLIGHT OK (20 runs), then 2 jobs, about 2.5 h and 1.5 h
-bash scripts/s8/submit_s8.sh s13_steady go         # PREFLIGHT OK (60 runs), then 5 jobs, about 3 h each
+bash scripts/s8/submit_s8.sh s13_trace go          # PREFLIGHT OK (20 runs), then 5 jobs, about 2.5 h each
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -96,7 +94,7 @@ with `long450`.
 
 | Stage | Jobs | Seeds | Tags, without the seed |
 |---|---|---|---|
-| `s13_trace` | 5 | 3911 to 3915 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_add-k0.3half-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_dyn510`, `fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510` |
+| `s13_trace` | 5 | 3911 to 3915 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-shared-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_add-k0.3half-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_dyn510`, `fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510` |
 | `s13_rtt200` | 2 | 3921 to 3925 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n32_sync_cap20_rtt200`, `fanout_fcfs_depth4_n32_sync_rtt200`, `fanout_beta1_n32_sync_betatuned3.5e5_rtt200` |
 | `s13_cnn_fanout`, N = 48 | 5 | 4001 to 4005 | `fanout_lag_n48_sync_cap20_cnn`, `fanout_lag_n48_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n48_sync_cnn`, `fanout_lift_n48_sync_cnn_gsm8kset_x5.8`, `fanout_lift_n48_sync_cnn_x4` |
 | `s13_cnn_fanout`, N = 64 | the same | 4001 to 4005 | `fanout_lag_n64_sync_cap20_cnn`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n64_sync_cnn`, `fanout_lift_n64_sync_cnn_gsm8kset_x5.1`, `fanout_lift_n64_sync_cnn_x3` |
@@ -110,6 +108,7 @@ with `long450`.
 |---|---|
 | `add-k0.3half-first-stallfix-ratio` | the lag rule with four added parts, each named in the word. `SWITCHES` in `s8_common.py` has their settings |
 | `add-k0.3half-stallfix-ratio` | the same without the second part, first requests first |
+| `add-k0.3half-first-shared-stallfix-ratio` | the four parts and `shared`: a client that joins starts with the acceptance measured over all clients |
 | `stallfix` | only the third part: a client whose request does not arrive leaves the active set |
 | `cnn`, `gsm8kset` | prompts of CNN/DailyMail, the first 1,280 articles of the shuffled test split; the arm keeps a value chosen for GSM8K |
 | `dyn510`, `joinwarm3s` | clients join and leave during the run; windowed fairness with its rule for clients that join |
@@ -124,7 +123,7 @@ spread over articles.
 
 ### 7. For a change of the kit
 
-`ADDED_SWITCHES` in `s8_common.py` is the only place where the contents of the added controller stand. After a change of an arm, write
+`ADDED_SWITCHES` in `s8_common.py` is the only place where the contents of the added controller stand; `JOIN_SWITCHES` adds the part for stages with clients that join. After a change of an arm, write
 the lists again with `cnn_lists.py` and `balanced_lists.py`, and commit. `check_program_tests.py` runs the tests of the program that skip
 silently on an incomplete copy, and requires their exact number.
 

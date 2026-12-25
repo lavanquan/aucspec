@@ -3,6 +3,9 @@ and checks, and the order that balanced_lists.py finds."""
 
 from __future__ import annotations
 
+import csv
+import gzip
+import io
 import json
 import re
 import sys
@@ -29,6 +32,8 @@ from test_cnn_stages import MISSING, kit, population_of  # noqa: E402, F401
 from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F401
 
 ADD, WITHOUT_FIRST = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-stallfix-ratio"
+JOINED = "add-k0.3half-first-shared-stallfix-ratio"     # for clients that join
+SHARED = {"controller.lag_rule_shared_acceptance"}
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
 Arm = kc.S12Arm
 
@@ -37,13 +42,14 @@ Arm = kc.S12Arm
 
 @pytest.mark.parametrize("arm, words, message", [
     ("lag", "sync cap20", None), ("lift", "sync", None), ("lift", "", None),
-    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "stallfix", "ratio", ADD, WITHOUT_FIRST)),
+    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", ADD, WITHOUT_FIRST, JOINED)),
     ("lag", f"sync cap20 {WITHOUT_FIRST} dyn510", None), ("lift", "sync mixed", None), ("goodspeed", "sync gs600", None),
     ("lag", f"sync cap20 {ADD} train long450", None),
     ("lag", "sync cap20 first ratio", "unknown combination first + ratio"),
     ("lag", "sync cap20 ratio ratio", "unknown combination ratio + ratio"),
     ("lag", f"sync cap20 {ADD} first", f"unknown combination {ADD} + first"),
-    ("lag", f"sync cap20 {ADD} {WITHOUT_FIRST}", "unknown combination"),
+    ("lag", f"sync cap20 {ADD} {WITHOUT_FIRST}", "unknown combination"), ("lag", f"sync cap20 {ADD} shared", f"unknown combination {ADD} + shared"),
+    ("lag", "sync cap20 first order", "unknown combination first + order"),
     ("lift", "sync ratio", "the word ratio needs the arm lag"), ("lag", "cap20 stallfix", "and the word sync"),
     ("lag", "sync cap20 long450", "long450 needs the word train"), ("lag", "sync cap20 mixed long300", "long300 needs the word train"),
     ("lag", "sync cap20 train long300 long450", "unknown combination long300 + long450"), ("lag", "sync cap20 mixed train long300", None)])
@@ -53,7 +59,7 @@ def test_the_known_combinations(arm, words, message):
 
 
 def test_a_word_names_the_parts_that_are_on():
-    assert kc.ADDED_WORD == ADD and list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST]
+    assert kc.ADDED_WORD == ADD and kc.JOIN_WORD == JOINED and list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST, JOINED]
     for word, parts in kc.ADDED_WORDS.items():
         assert word.removeprefix("add-").split("-") == list(parts)
         assert kc.VARIANTS[word](None) == {key: value for part in parts for key, value in kc.SWITCHES[part].items()}
@@ -85,8 +91,9 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
-            if ADD in a or WITHOUT_FIRST in a:
+            if ADD in a or WITHOUT_FIRST in a or JOINED in a:
                 assert b == a.replace(ADD, "add-k0.3half-first-ratio").replace(WITHOUT_FIRST, "add-k0.3half-ratio").replace(
+                    JOINED, "add-k0.3half-first-shared-ratio").replace(
                     "--set controller.stall_repair=true ", "")
                 changed += 1
             else:
@@ -111,6 +118,8 @@ def test_one_more_part_needs_two_entries(kit):  # noqa: F811
     (script.repo / "legacy/src/edge_specsim/part.py").write_text('OPTION = "made_up_option"\n', encoding="utf-8")
     r = script("preflight.py", "--split-rows", ROWS, "--stage", "s13_cnn_smoke")
     assert r.returncode == 0 and "PREFLIGHT OK (9 runs)" in r.stdout, r.stdout
+    assert script("balanced_lists.py").returncode == 0   # the new part is in the word for clients that join too
+    assert "_add-k0.3half-first-shared-stallfix-ratio-newpart_dyn510_" in (script.lists / "s13_trace_1B.txt").read_text(encoding="utf-8")
     assert "_add-k0.3half-first-stallfix-ratio-newpart_cnn_" in (script.lists / "s13_cnn_smoke_1A.txt").read_text(encoding="utf-8")
 
 
@@ -122,6 +131,7 @@ def test_options_are_looked_up_in_the_source(tmp_path, monkeypatch):
     assert pf.missing_options(["sync", "cap20", "cnn"]) == [] and pf.missing_options(["stallfix"]) == []
     assert pf.missing_options(["rtt200", "first"]) == ["lag_rule_first_requests", "rtt_ms_range"]
     assert pf.missing_options([ADD]) == ["lag_rule_depth_form", "lag_rule_first_requests", "lag_rule_price_profile"]
+    assert pf.missing_options([JOINED]) == ["lag_rule_depth_form", "lag_rule_first_requests", "lag_rule_price_profile", "lag_rule_shared_acceptance"]
 
 
 # --- a planned stage, from its arms to preflight -----------------------------------------------------------------------------------
@@ -233,7 +243,7 @@ def test_a_job_with_too_little_time_is_refused(planned):
     assert r.returncode == 1 and re.search(r"!! s13_long_1[AB]\.txt: planned for \d+ min, more than 67% of the limit 02:30:00 of job 1", r.stdout), r.stdout
 
 
-@pytest.mark.parametrize("word", ["mixed", "rtt200", "late20", "stall20never", "betatuned1e6", "ratio", "first", "stallfix", "k0.3half", ADD, WITHOUT_FIRST, "train"])
+@pytest.mark.parametrize("word", ["mixed", "rtt200", "late20", "stall20never", "betatuned1e6", "ratio", "first", "stallfix", "k0.3half", "order", "shared", ADD, WITHOUT_FIRST, JOINED, "train"])
 def test_the_new_words_stay_out_of_every_older_stage(tmp_path, word):
     r = tk.run_preflight("--split-rows", ROWS, "--stage", "s12_depths_fanout", "--lists-dir", str(
         tk._lists_with(tmp_path, "s12_depths_fanout_1A.txt", lambda line: line.replace("_sync_cap20_", f"_sync_cap20_{word}_"))))
@@ -246,7 +256,7 @@ P, F, F0 = "fanout_lag_n{}_sync_cap20", f"fanout_lag_n{{}}_sync_cap20_{ADD}", f"
 # Written out: stage -> (verifier, limit, seeds of every job, tags without the seed)
 MAIN = {
     "s13_trace": ("fanout", "04:00:00", [[s] for s in range(3911, 3916)], [
-        F.format(64) + "_dyn510", F0.format(64) + "_dyn510", P.format(64) + "_dyn510", "fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510"]),
+        f"fanout_lag_n64_sync_cap20_{JOINED}_dyn510", F0.format(64) + "_dyn510", P.format(64) + "_dyn510", "fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510"]),
     "s13_rtt200": ("fanout", "04:00:00", [[3921, 3922, 3923], [3924, 3925]], [
         F.format(32) + "_rtt200", P.format(32) + "_rtt200", "fanout_fcfs_depth4_n32_sync_rtt200", "fanout_beta1_n32_sync_betatuned3.5e5_rtt200"]),
     "s13_mixed": ("fanout", "07:00:00", [[3931, 3932, 3933, 3934, 3935]], [F.format(64) + "_mixed_train_long300", P.format(64) + "_mixed_train_long300"]),
@@ -292,7 +302,7 @@ def test_the_long_runs_of_a_seed_are_in_both_slots():
 
 def test_the_settings_of_the_main_stages():
     """Against an older run of the same controller: only the settings that the words name, the load and the seed differ."""
-    added = {key for settings in kc.SWITCHES.values() for key in settings}
+    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED
     first, load = {"controller.lag_rule_first_requests"}, {"simulation.num_clients", "simulation.min_interactivity_tps", "controller.min_interactivity_tps"}
     long = {"dataset.split", "simulation.questions_per_client", "dataset.num_questions", "experiment.measurement_seconds"}   # both lists are for 64
     rtt, scale = {"clients.rtt_ms_range"}, {"controller.beta_fair_scale"}
@@ -302,7 +312,7 @@ def test_the_settings_of_the_main_stages():
                                     "fanout_lift_n24_sync_x15.8_s3101")
     trace = "fanout_lag_n64_sync_cap20_dyn510_s3501"
     old = {
-        "s13_trace": [(trace, added), (trace, added - first), (trace, set()), ("fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510_s3501", set())],
+        "s13_trace": [(trace, added | SHARED), (trace, added - first), (trace, set()), ("fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510_s3501", set())],
         "s13_rtt200": [(lag40, load | rtt | added), (lag40, load | rtt), ("fanout_static_depth2_n40_sync_x12.6_s3751", None),
                        (fair40, load | rtt | scale)],
         "s13_mixed": [(lag64, more | long | {"clients.draft_speed_factors"}) for more in (added, set())],
@@ -330,6 +340,8 @@ def test_the_settings_of_the_main_stages():
     fcfs = settings("fanout_fcfs_depth4_n32_sync_rtt200_s3921")
     assert fcfs["verification_batching.scheduler"] == "fcfs" and fcfs["controller.fixed_gamma"] == 4 and fcfs["clients.rtt_ms_range"] == [200.0, 200.0]
     assert settings("fanout_beta1_n32_sync_betatuned3.5e5_rtt200_s3921")["controller.beta_fair_scale"] == 350000.0
+    joined = settings(f"fanout_lag_n64_sync_cap20_{JOINED}_dyn510_s3911")
+    assert joined["controller.lag_rule_shared_acceptance"] is True and joined["controller.lag_rule_first_requests"] is True
     assert settings("fanout_beta1_n24_sync_betatuned1e6_s3941")["controller.beta_fair_scale"] == 1000000.0
 
 
@@ -363,7 +375,7 @@ def test_the_runs_of_the_short_stage(kit):  # noqa: F811
 
 def test_the_settings_of_the_short_stage():
     """The usual settings are those of older runs with the same clients and trace; only the words, the seed and the window differ."""
-    added = {key for settings in kc.SWITCHES.values() for key in settings}
+    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED
     window = {"capacity_search.warmup_seconds", "experiment.warmup_seconds", "experiment.measurement_seconds"}
     always = {"simulation.seed", "simulation.output_csv"}
     trace, late, far, mixed = (tag for key in SMOKES for tag in SMOKES[key])
@@ -389,7 +401,8 @@ def test_the_late_request_lies_inside_the_short_window():
 @pytest.mark.usefixtures("legacy_path")
 @pytest.mark.parametrize("tag", [tag for tags in SMOKES.values() for tag in tags] + [
     f"{P.format(40)}_stall20never_s3951", f"{P.format(40)}_stallfix_stall20never_s3951", "fanout_fcfs_depth4_n32_sync_rtt200_s3921",
-    "fanout_beta1_n32_sync_betatuned3.5e5_rtt200_s3921", "fanout_lift_n24_sync_x22.5_s3941"])
+    "fanout_beta1_n32_sync_betatuned3.5e5_rtt200_s3921", "fanout_lift_n24_sync_x22.5_s3941",
+    f"fanout_lag_n64_sync_cap20_{JOINED}_dyn510_s3911", f"fanout_lag_n64_sync_cap20_{WITHOUT_FIRST}_dyn510_s3911"])
 def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, capsys, tag):  # noqa: F811
     """The settings of a shipped line, with made-up models: the program accepts them and reports every part, and the package has no problem."""
     words = kc.tag_words(kc.TAG_RE.match(tag))
@@ -428,6 +441,22 @@ def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypa
         assert late["client_id"].tolist() == [20] and late["draft_start_ms"].min() >= 60000.0 and late["batch_start_ms"].min() >= 150000.0
         summary = json.loads(members[f"s8_{stage}_all/{tag}/summary.json"])["lag_rule"]
         assert [event[0] for event in summary.get("stall_removed_events", [])] == ([20] if "stallfix" in words else [])
+    header, *rows = csv.reader(io.StringIO(gzip.decompress(members[f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz"]).decode(), newline=""))
+    assert len(rows) == len(rounds)
+    if JOINED in words:     # the 48 clients that join have the columns in their first round and later empty cells; the first 16 never
+        assert sanity["shared_acceptance"] == "True" and sanity["first_requests"] == "True"
+        client, start, cells = header.index("client_id"), header.index("draft_start_ms"), [header.index(name) for name in pr.LAG_SHARED_COLUMNS]
+        seen = {}
+        for row in sorted(rows, key=lambda row: float(row[start])):
+            seen.setdefault(int(row[client]), []).append([row[k] for k in cells])
+        joiners = {c for c, values in seen.items() if values[0] != [""] * 3}
+        assert joiners == set(range(16, 64)) and all(values[-1] == [""] * 3 for values in seen.values())
+        assert all(len(text.split(",")) == 4 for c in joiners for text in seen[c][0])
+        assert all(values == [[""] * 3] * len(values) for c, values in seen.items() if c < 16)
+        used = sum(value != [""] * 3 for values in seen.values() for value in values)
+        assert used == json.loads(members[f"s8_{stage}_all/{tag}/summary.json"])["lag_rule"]["shared_acceptance_decisions"]
+    else:
+        assert not set(pr.LAG_SHARED_COLUMNS) & set(header) and "shared_acceptance" not in sanity
     if "dynsmoke" in words:     # the clients that join have no draft in their first round
         joined = first[first["draft_start_ms"] > 0]
         assert len(joined) == 48 and set(joined["selected_gamma"]) == {0}
@@ -641,9 +670,9 @@ def test_the_package_of_a_planned_native_run_says_if_a_depth_is_wrong(tmp_path, 
 
 # --- the options that the program reported -------------------------------------------------------------------------------------------
 
-OPTIONS = {"stall_repair": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "lag_rule_first_requests": True,
+OPTIONS = {"lag_rule_shared_acceptance": True, "stall_repair": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "lag_rule_first_requests": True,
            "lag_rule_price_profile": {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}}
-REPORT = {"stall_repair": True, "depth_form": {"reaction": 0.3, "half_round": True}, "first_requests": True,
+REPORT = {"shared_acceptance": True, "stall_repair": True, "depth_form": {"reaction": 0.3, "half_round": True}, "first_requests": True,
           "price_profile": {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}, "price_ratio": 1.04, "quiet_batches": 77}
 
 
@@ -672,17 +701,29 @@ def test_an_option_that_was_set_but_not_reported_is_a_problem(tmp_path, option):
 
 
 @pytest.mark.parametrize("option, value", [
+    ("lag_rule_first_requests", "order_only"),
     ("lag_rule_depth_form", {"reaction": 0.5, "half_round": True}), ("lag_rule_depth_form", {"reaction": 0.3, "half_round": False}),
     ("lag_rule_price_profile", {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.7})])
 def test_an_option_with_another_value_is_a_problem(tmp_path, option, value):
     assert len(_problems(tmp_path, OPTIONS, {**REPORT, pr.REPORTED_OPTIONS[option]: value})) == 1
 
 
+def test_the_order_only_value_is_not_taken_for_true(tmp_path):
+    problem, = _problems(tmp_path, {**OPTIONS, "lag_rule_first_requests": "order_only"}, REPORT)
+    assert problem == "controller.lag_rule_first_requests is order_only, but the program did not report it at its start"
+    assert _problems(tmp_path, {**OPTIONS, "lag_rule_first_requests": "order_only"}, {**REPORT, "first_requests": "order_only"}) == []
+    cfg = base._config()
+    for value, shown in ((True, "True"), (False, "False"), ("order_only", "order_only")):
+        cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, "lag_rule_first_requests": value}
+        assert str(base._sanity(cfg)["first_requests"]) == shown
+
+
 def test_the_sanity_file_names_the_parts():
     cfg = base._config()
     cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, **OPTIONS}
     fields = base._sanity(cfg)
-    assert {key: fields[key] for key in ("depth_form", "first_requests", "price_profile", "stall_repair")} == {
+    assert {key: fields[key] for key in ("depth_form", "first_requests", "price_profile", "shared_acceptance", "stall_repair")} == {
+        "shared_acceptance": True,
         "depth_form": "reaction 0.3, half_round True", "first_requests": True, "stall_repair": True,
         "price_profile": "fixed_ms 45.72, per_request_ms 0.0, per_position_ms 1.701"}
     assert yaml.safe_dump(cfg)   # a run YAML can hold them

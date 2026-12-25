@@ -1009,6 +1009,7 @@ def test_values_of_the_words():
     """Written out: the settings that a word of a tag stands for, at depth 4 and depth 8."""
     form = {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True}
     first, repair = {"controller.lag_rule_first_requests": True}, {"controller.stall_repair": True}
+    shared = {"controller.lag_rule_shared_acceptance": True}
     profile = {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
                "controller.lag_rule_price_profile.per_position_ms": 1.701}
     for depth, budget in ((4, 100), (8, 180)):
@@ -1053,9 +1054,10 @@ def test_values_of_the_words():
             "cnn": {"dataset.name": "cnn_dailymail", "dataset.split": "test", "dataset.max_article_chars": 12000,
                     "dataset.max_new_tokens": 96, "dataset.streaming": False},
             "gsm8kset": {},
-            "k0.3half": form, "first": first, "stallfix": repair, "ratio": profile,
+            "k0.3half": form, "first": first, "order": {"controller.lag_rule_first_requests": "order_only"}, "shared": shared, "stallfix": repair, "ratio": profile,
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
+            "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,
             "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
             "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
             "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},
