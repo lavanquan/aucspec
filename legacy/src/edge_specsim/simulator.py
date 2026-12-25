@@ -41,6 +41,8 @@ from .lag_rule import (
     LagRuleState,
     beta_fair_ra_setting,
     lag_rule_aging_only_setting,
+    lag_rule_depth_form_setting,
+    lag_rule_first_requests_setting,
     lag_rule_hold_back_mode_setting,
     lag_rule_setting,
     lag_rule_surplus_cap_setting,
@@ -160,6 +162,36 @@ def stall_event_setting(
     return StallEvent(client, float(start), None if delay == "never" else float(delay))
 
 
+def draft_speed_factors_setting(
+    clients_cfg: dict, num_clients: int, draft_execution_mode: str
+) -> tuple[float, ...] | None:
+    """Parse optional clients.draft_speed_factors (default none), for example
+    [2.0, 0.5]. The clients are split by number into as many equal blocks as there
+    are factors, and the drafting speed (tokens per second) of block j is
+    multiplied by factor j. No random number is used. It needs
+    simulation.draft_execution_mode: device_model, the one mode in which a round
+    takes the drafting time of the client's own speed."""
+    if "draft_speed_factors" not in (clients_cfg or {}):
+        return None
+    raw = clients_cfg["draft_speed_factors"]
+    if not isinstance(raw, list) or not raw or not all(
+        not isinstance(f, bool) and isinstance(f, (int, float)) and math.isfinite(f) and f > 0.0 for f in raw
+    ):
+        raise ValueError(
+            f"clients.draft_speed_factors must be a list of finite numbers > 0, got {raw!r}"
+        )
+    if num_clients % len(raw) != 0:
+        raise ValueError(
+            f"clients.draft_speed_factors: {len(raw)} equal blocks do not divide {num_clients} clients"
+        )
+    if draft_execution_mode != "device_model":
+        raise ValueError(
+            "clients.draft_speed_factors requires simulation.draft_execution_mode: device_model, "
+            f"got {draft_execution_mode!r}"
+        )
+    return tuple(float(f) for f in raw)
+
+
 class EdgeSpecSimulator:
     def __init__(
         self,
@@ -240,6 +272,8 @@ class EdgeSpecSimulator:
         lag_hold_back_mode = lag_rule_hold_back_mode_setting(controller_cfg, lag_rule_enabled)
         lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
         lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
+        lag_depth_form = lag_rule_depth_form_setting(controller_cfg, lag_rule_enabled)
+        lag_first_requests = lag_rule_first_requests_setting(controller_cfg, lag_rule_enabled)
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
@@ -260,6 +294,11 @@ class EdgeSpecSimulator:
             else None,
         )
         self._stall_done = False
+        self._draft_speed_factors = draft_speed_factors_setting(
+            self.cfg.get("clients", {}),
+            int(sim["num_clients"] if num_clients is None else num_clients),
+            normalize_draft_execution_mode(sim.get("draft_execution_mode", "simulation")),
+        )
         raw_cycle = sim.get("cycle_prompts", False)
         if not isinstance(raw_cycle, bool):
             raise ValueError(
@@ -553,6 +592,8 @@ class EdgeSpecSimulator:
                     target_rate_x=lag_target_rate_x,
                     surplus_cap=lag_surplus_cap,
                     stall_repair=stall_repair,
+                    depth_form=lag_depth_form,
+                    first_requests=lag_first_requests,
                 )
             else:
                 assert beta_fair_cfg is not None
@@ -947,6 +988,7 @@ class EdgeSpecSimulator:
                 for slot, i in enumerate(indices):
                     shards[i] = class_shards[slot]
 
+        speed_factors = getattr(self, "_draft_speed_factors", None)
         clients: list[ClientProfile] = []
         for i in range(num_clients):
             draft_device = self.workers[i % len(self.workers)].device
@@ -955,6 +997,8 @@ class EdgeSpecSimulator:
             base_draft_tps = self._sample_range(
                 c, "draft_tokens_per_second_range", [20.0, 60.0]
             )
+            if speed_factors is not None:
+                base_draft_tps *= speed_factors[i * len(speed_factors) // num_clients]
             clients.append(
                 ClientProfile(
                     client_id=i,
