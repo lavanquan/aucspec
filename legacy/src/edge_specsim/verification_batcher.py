@@ -224,6 +224,7 @@ class VerificationBatcher:
         expected_acceptance_profile: list[float] | None = None,
         server_queue_price: float = 0.0,
         theta_f_ms_per_token: float = 0.0,
+        starts_question: bool = False,
     ) -> tuple[VerificationBatchMetadata, VerificationResult]:
         self._released_bound.pop(int(client_id), None)
         loop = asyncio.get_running_loop()
@@ -253,6 +254,7 @@ class VerificationBatcher:
                 # (default 0.0) for every legacy scheduler.
                 server_queue_price=server_queue_price,
                 theta_f_ms_per_token=theta_f_ms_per_token,
+                starts_question=starts_question,
             )
         )
         return await future
@@ -535,6 +537,7 @@ class VerificationBatcher:
                 positions=batch_metadata.batch_token_cost,
                 start_ms=batch_metadata.batch_start_ms,
                 end_ms=verify_finish_ms,
+                new_questions=sum(request.starts_question for request in batch),
             )
         batch_metadata = VerificationBatchMetadata(
             batch_id=batch_metadata.batch_id,

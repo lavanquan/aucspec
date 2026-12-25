@@ -40,6 +40,7 @@ FILL_EMA_W = 0.05
 # New R4 constants
 BATCH_EMA_W = 0.05
 NI_EMA_W = 0.2
+Y_EMA_W = 0.05  # running mean of tokens per round, read by DepthForm
 C_W = 3
 RATE_WINDOW_MS = 10000.0
 T_OUT_MS = 2000.0
@@ -63,6 +64,72 @@ BETA_FAIR_DEFAULT_BETA = 1.0
 BETA_FAIR_DEFAULT_EPS = 1.0
 BETA_FAIR_DEFAULT_SCALE = 1000.0
 BETA_FAIR_DEFAULT_ALPHA_AGE = 1.0
+
+
+@dataclass(frozen=True)
+class DepthForm:
+    """Term of the depth rule: the weight of the tokens is max(0, V + w_z * term), with
+
+        term = k * (L_i + y_i / 2)    half_round true
+        term = k * L_i                half_round false
+
+    L_i is the shortfall of client i (negative: it leads) and y_i its running mean
+    of tokens per round. reaction gives k:
+
+        "damped"        d = max(0.2, 1 - 0.8 * fill)
+        a number > 0    that number
+        "round"         V / (w_z * c_w * y_i): a lead of c_w own rounds takes the
+                        whole weight V
+
+    While y_i is not known, y_i / 2 counts as 0, and so does the k of "round".
+    DepthForm() is the rule of a run without controller.lag_rule_depth_form.
+    """
+
+    reaction: str | float = "damped"
+    half_round: bool = False
+
+    def __post_init__(self) -> None:
+        r = self.reaction
+        is_number = not isinstance(r, bool) and isinstance(r, (int, float))
+        if not (r in ("damped", "round") if isinstance(r, str) else is_number and math.isfinite(r) and r > 0.0):
+            raise ValueError(
+                "controller.lag_rule_depth_form.reaction must be damped, round or a finite number > 0, "
+                f"got {r!r}"
+            )
+        if not isinstance(self.half_round, bool):
+            raise ValueError(
+                f"controller.lag_rule_depth_form.half_round must be true or false, got {self.half_round!r}"
+            )
+
+    def factor(self, d: float, y: float | None) -> float:
+        """k of the term. A mean of 0 tokens per round counts as not known."""
+        if self.reaction == "damped":
+            return d
+        if self.reaction == "round":
+            return V_CONST / (W_Z_CONST * C_W * y) if y else 0.0
+        return float(self.reaction)
+
+
+@dataclass(frozen=True)
+class PriceProfile:
+    """Time of a verifier batch in which no question starts, measured before the run on the machine of the run:
+
+        fixed_ms + per_request_ms * requests + per_position_ms * positions
+    """
+
+    fixed_ms: float
+    per_request_ms: float
+    per_position_ms: float
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not is_number or not math.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f"controller.lag_rule_price_profile.{name} must be a finite number >= 0, got {value!r}"
+                )
+        if self.per_position_ms == 0.0:
+            raise ValueError("controller.lag_rule_price_profile.per_position_ms must be > 0")
 
 
 def membership_event_setting(
@@ -183,6 +250,86 @@ def lag_rule_surplus_cap_setting(
             "controller.lag_rule_surplus_cap requires controller.lag_rule: true"
         )
     return val
+
+
+def lag_rule_depth_form_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+) -> DepthForm | None:
+    """Parse optional controller.lag_rule_depth_form (default None = the damped term
+    without half a round). A mapping with exactly the two fields of DepthForm."""
+    cfg = controller_cfg or {}
+    if "lag_rule_depth_form" not in cfg:
+        return None
+    raw = cfg["lag_rule_depth_form"]
+    if not isinstance(raw, dict) or set(raw) != {"reaction", "half_round"}:
+        raise ValueError(
+            f"controller.lag_rule_depth_form must have reaction and half_round, got {raw!r}"
+        )
+    form = DepthForm(raw["reaction"], raw["half_round"])
+    if not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_depth_form requires controller.lag_rule: true")
+    return form
+
+
+def lag_rule_first_requests_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+) -> bool:
+    """Parse optional controller.lag_rule_first_requests (default false).
+
+    When true, a client outside the active set drafts nothing, and the waiting
+    requests of clients that joined and have no receipt since go into a batch
+    after the overdue requests and before the knapsack, in order of arrival.
+    """
+    raw = (controller_cfg or {}).get("lag_rule_first_requests", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"controller.lag_rule_first_requests must be true or false, got {raw!r}")
+    if raw and not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_first_requests: true requires controller.lag_rule: true")
+    return raw
+
+
+def lag_rule_price_profile_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+    batching_cfg: dict[str, Any] | None = None,
+) -> PriceProfile | None:
+    """Parse optional controller.lag_rule_price_profile (default None = the told price
+    is taken as right). A mapping with exactly the three fields of PriceProfile.
+
+    When set, the cost of depth is multiplied by the measured slowdown of the
+    verifier against this profile (LagRuleState.price_ratio).
+
+    The profile holds the time of whole batches with no draft beside them. So it
+    needs service_time_model: batch_wall (per_request_average divides the time by
+    the batch size) and wait_for_all_drafts: true (drafts beside a batch make it
+    longer, and that time would be read as a price).
+    """
+    cfg = controller_cfg or {}
+    if "lag_rule_price_profile" not in cfg:
+        return None
+    raw = cfg["lag_rule_price_profile"]
+    if not isinstance(raw, dict) or set(raw) != {"fixed_ms", "per_request_ms", "per_position_ms"}:
+        raise ValueError(
+            "controller.lag_rule_price_profile must have fixed_ms, per_request_ms and per_position_ms, "
+            f"got {raw!r}"
+        )
+    profile = PriceProfile(**raw)
+    if not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_price_profile requires controller.lag_rule: true")
+    batching = batching_cfg or {}
+    if batching.get("wait_for_all_drafts", False) is not True:
+        raise ValueError(
+            "controller.lag_rule_price_profile requires verification_batching.wait_for_all_drafts: true"
+        )
+    model = batching.get("service_time_model", "per_request_average")
+    if str(model).lower() != "batch_wall":
+        raise ValueError(
+            "controller.lag_rule_price_profile requires "
+            f"verification_batching.service_time_model: batch_wall, got {model!r}"
+        )
+    return profile
 
 
 def stall_repair_setting(
@@ -413,6 +560,7 @@ def score_depth(
     n_act: int,
     tie_tol: float = TIE_TOL,
     gamma_choices: Sequence[int] | None = None,
+    cost_ratio: float = 1.0,
 ) -> tuple[int, float]:
     """R4 step 4: argmax_g score(g; z_val) over {0..gmax}, tie-break to smaller g.
 
@@ -422,22 +570,29 @@ def score_depth(
 
     profile_up is 0-indexed [alpha_1, ..., alpha_gmax] (matching
     ClientProfile.positional_acceptance_profile).
+    cost_ratio multiplies the sum of the two cost terms. At exactly 1.0 the
+    expression without it is used, so that no last bit of a score moves.
     Returns (best_g, best_score).
     """
     n_eff = max(1, int(n_act))
     pos_w = max(0.0, V_CONST + float(z_val))
     candidates = sorted({int(g) for g in gamma_choices}) if gamma_choices is not None else list(range(int(gmax) + 1))
     if not candidates:
+        if cost_ratio != 1.0:
+            return 0, pos_w - cost_ratio * (float(q_s) * float(theta) + 0.5 * W_CONST * n_eff * float(theta) ** 2)
         return 0, pos_w - float(q_s) * float(theta) - 0.5 * W_CONST * n_eff * float(theta) ** 2
+
+    def score(phi: float, w: float) -> float:
+        if cost_ratio != 1.0:
+            return pos_w * phi - cost_ratio * (float(q_s) * w + 0.5 * W_CONST * n_eff * w * w)
+        return pos_w * phi - float(q_s) * w - 0.5 * W_CONST * n_eff * w * w
 
     best_g = candidates[0]
     phi0 = 1.0 if best_g == 0 else expected_useful_tokens_from_profile(list(profile_up[:best_g]))
-    w0 = float(theta) * (best_g + 1)
-    best_s = pos_w * phi0 - float(q_s) * w0 - 0.5 * W_CONST * n_eff * w0 * w0
+    best_s = score(phi0, float(theta) * (best_g + 1))
     for g in candidates[1:]:
         phi = expected_useful_tokens_from_profile(list(profile_up[:g]))
-        wg = float(theta) * (g + 1)
-        s = pos_w * phi - float(q_s) * wg - 0.5 * W_CONST * n_eff * wg * wg
+        s = score(phi, float(theta) * (g + 1))
         if s > best_s + tie_tol:
             best_g = g
             best_s = s
@@ -611,6 +766,8 @@ class LagBatchPlan:
     state_version: int
     # The clients of expired_ids that leave by controller.stall_repair only.
     stalled_ids: tuple[int, ...] = ()
+    # The clients whose requests were placed as first requests, in that order.
+    first_ids: tuple[int, ...] = ()
 
 
 def select_batch_core(
@@ -626,6 +783,8 @@ def select_batch_core(
     knapsack_fn: Callable[[list[Any], int, int, Callable[[Any], float]], list[Any]],
     c_w: int = C_W,
     warn_list: list[str] | None = None,
+    new_clients: set[int] | frozenset[int] = frozenset(),
+    first_list: list[int] | None = None,
 ) -> tuple[list[Any], int, bool]:
     """R4 steps 4 to 5 (pure batch selection).
 
@@ -633,6 +792,10 @@ def select_batch_core(
     `.verifier_token_cost` (= gamma + 1), and `.expected_useful_tokens`.
     `knapsack_fn(eligible, max_batch_size, verify_token_budget, value_fn)`
     is VerificationQueue._select_knapsack.
+
+    Requests of `new_clients` form a group between the overdue requests and the
+    knapsack, in order of arrival, up to the first that does not fit. Their
+    client ids are appended to `first_list` in the order of placement.
 
     Returns (selected_requests_in_queue_order, overdue_placed_count, had_overdue).
     """
@@ -663,6 +826,18 @@ def select_batch_core(
             break
     overdue_placed = len(selected_idx)
 
+    first = [i for i, req in enumerate(requests) if i not in selected_set and int(req.client_id) in new_clients]
+    first.sort(key=lambda i: (float(requests[i].arrival_time), int(requests[i].client_id)))
+    for i in first:
+        if costs[i] > rem_g or rem_b < 1:
+            break
+        selected_idx.append(i)
+        selected_set.add(i)
+        rem_g -= costs[i]
+        rem_b -= 1
+        if first_list is not None:
+            first_list.append(int(requests[i].client_id))
+
     # Step 5: knapsack on rest (all waiting requests not in selected).
     rest = [i for i in range(len(requests)) if i not in selected_set]
     if rest and rem_b >= 1 and rem_g >= 1:
@@ -679,7 +854,7 @@ def select_batch_core(
             w_r = max(0.0, float(now) - float(req.arrival_time)) / 1000.0
             rest_aged[i] = -s_j + float(mhat) * w_r
 
-        # A_min is computed over rest ONLY, after removing placed overdue requests.
+        # A_min is computed over rest ONLY, after removing placed overdue and first requests.
         a_min = min(rest_aged.values())
 
         # Sort rest by ascending client_id so lexicographic index ties prefer smaller client ID.
@@ -720,6 +895,9 @@ class LagRuleState:
         target_rate_x: float | None = None,
         surplus_cap: float | None = None,
         stall_repair: bool = False,
+        depth_form: DepthForm | None = None,
+        first_requests: bool = False,
+        price_profile: PriceProfile | None = None,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -756,6 +934,9 @@ class LagRuleState:
         self.target_rate_x = None if target_rate_x is None else float(target_rate_x)
         self.surplus_cap: float | None = None if surplus_cap is None else float(surplus_cap)
         self.stall_repair = bool(stall_repair)
+        self.depth_form = depth_form
+        self.first_requests = bool(first_requests)
+        self.price_profile = price_profile
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -768,6 +949,12 @@ class LagRuleState:
         self.present: set[int] = set(self.active)
         self.in_flight: dict[int, bool] = {c: (c not in self.join_at) for c in all_ids}
         self.S: dict[int, float] = {c: 0.0 for c in self.active}
+        # Running mean of tokens per round of the active clients that have a counted round.
+        self.y: dict[int, float] = {}
+        # Clients that joined and have no receipt since. Clients of the start did not join.
+        self.new_clients: set[int] = set()
+        # Clients in a round that first_requests started without a draft: it does not enter y.
+        self._round_without_draft: set[int] = set()
         self.n_i: dict[int, float | None] = {c: None for c in all_ids}
         self.last_receipt_time: dict[int, float] = {c: 0.0 for c in all_ids}
         self.idle_since: dict[int, float | None] = {c: None for c in all_ids}
@@ -775,6 +962,13 @@ class LagRuleState:
         self.tbar: float | None = None
         self.pbar: float | None = None
         self.kbar: float | None = None
+        # How much slower the verifier is than price_profile, and the sums behind it: over all
+        # batches so far in which no question starts (quiet), their number, their time, and the
+        # part of their time that grows with requests and positions by the profile.
+        self.price_ratio = 1.0
+        self.quiet_batches = 0
+        self.quiet_ms = 0.0
+        self.quiet_work = 0.0
         self._seen_batch_ids: set[int] = set()
         self._state_version: int = 0
         self.recent: list[tuple[float, int, float]] = []
@@ -791,6 +985,8 @@ class LagRuleState:
         self.expired_events: list[list[float]] = []
         # [client, batch start, last receipt] of every removal by stall_repair
         self.stall_removed_events: list[list[float]] = []
+        # [client, batch start] of every request placed by first_requests
+        self.first_request_events: list[list[float]] = []
         self.warnings: list[str] = []
 
     def startup_info(self) -> dict[str, Any]:
@@ -817,6 +1013,21 @@ class LagRuleState:
         }
         if self.stall_repair:
             info["stall_repair"] = True
+        if self.depth_form is not None:
+            info["depth_form"] = {
+                "reaction": self.depth_form.reaction,
+                "half_round": self.depth_form.half_round,
+            }
+        if self.first_requests:
+            info["first_requests"] = True
+        if self.price_profile is not None:
+            info["price_profile"] = {
+                "fixed_ms": self.price_profile.fixed_ms,
+                "per_request_ms": self.price_profile.per_request_ms,
+                "per_position_ms": self.price_profile.per_position_ms,
+            }
+            info["price_ratio"] = self.price_ratio
+            info["quiet_batches"] = self.quiet_batches
         return info
 
     def _apply_surplus_cap(
@@ -881,6 +1092,7 @@ class LagRuleState:
         for c in expired:
             self.active.discard(c)
             self.S.pop(c, None)
+            self.y.pop(c, None)
             self.present.discard(c)
             self.expired_events.append([c, float(now)])
         self._apply_surplus_cap()
@@ -902,6 +1114,7 @@ class LagRuleState:
             if c in self.present:
                 continue
             self.S[c] = self.mean_S()
+            self.y.pop(c, None)
             self.n_i[c] = None
             self.idle_since[c] = None
             self.present.add(c)
@@ -926,15 +1139,22 @@ class LagRuleState:
         self.in_flight[c] = True
 
         n_act = len(self.active)
+        y_i: float | None = None
         if c not in self.active or n_act == 0:
             lag_i = 0.0
         else:
             lag_i = self.mean_S() - self.S[c]
+            y_i = self.y.get(c)
 
         d = damp_of(fill)
-        z = W_Z_CONST * d * lag_i
+        form = DepthForm() if self.depth_form is None else self.depth_form
+        k = form.factor(d, y_i)
+        reading = lag_i + y_i / 2.0 if form.half_round and y_i is not None else lag_i
+        # The sign of z, and not of lag_i, decides below whether the client leads.
+        z = W_Z_CONST * k * reading
         g1, _ = score_depth(
-            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices,
+            cost_ratio=self.price_ratio,
         )
         g0: int | None = None
         evaluated = False
@@ -942,13 +1162,14 @@ class LagRuleState:
             g = g1
         else:
             g0, _ = score_depth(
-                profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+                profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices,
+                cost_ratio=self.price_ratio,
             )
             if self.hold_back_mode == "deployed":
                 f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
                 g, evaluated = hold_switch_choose(
                     g1, g0, self.tbar, self.pbar, self.kbar,
-                    self.n_i.get(c), self.theta, f_i, tau_i,
+                    self.n_i.get(c), self.price_ratio * self.theta, f_i, tau_i,
                 )
                 if evaluated:
                     if g < g0:
@@ -967,6 +1188,9 @@ class LagRuleState:
                     self.hold_no += 1
                 else:
                     g = g1
+        if self.first_requests and c not in self.active:
+            g = 0
+            self._round_without_draft.add(c)
 
         fill_used = 1.0 if fill is None else float(fill)
         pi_i = 1.0
@@ -988,6 +1212,13 @@ class LagRuleState:
             "lag_Pi_i": float(pi_i),
             "lag_decision_time_ms": float(now),
         }
+        if self.depth_form is not None:
+            terms["lag_y"] = y_i
+            terms["lag_term"] = float(k * reading)
+            terms["lag_form_reaction"] = str(form.reaction)
+            terms["lag_form_half_round"] = form.half_round
+        if self.price_profile is not None:
+            terms["lag_price_ratio"] = float(self.price_ratio)
         return int(g), terms
 
     def plan_batch(
@@ -1046,6 +1277,10 @@ class LagRuleState:
                 stalled_ids=tuple(stalled),
             )
 
+        new_clients: set[int] = set()
+        if self.first_requests:
+            new_clients = (self.new_clients - set(expired)) | {c for c, _ in admitted}
+        first_ids: list[int] = []
         aging_rate = float(self.target_rate_x) if self.aging_only and self.target_rate_x is not None else mhat
         local_warnings: list[str] = []
         selected, od_placed, had_od = select_batch_core(
@@ -1060,6 +1295,8 @@ class LagRuleState:
             aging_rate,
             knapsack_fn,
             warn_list=local_warnings,
+            new_clients=new_clients,
+            first_list=first_ids,
         )
         return LagBatchPlan(
             now=float(now),
@@ -1073,6 +1310,7 @@ class LagRuleState:
             warnings=tuple(local_warnings),
             state_version=self._state_version,
             stalled_ids=tuple(stalled),
+            first_ids=tuple(first_ids),
         )
 
     def commit_batch(
@@ -1090,6 +1328,8 @@ class LagRuleState:
             if c in self.active:
                 self.active.discard(c)
                 self.S.pop(c, None)
+                self.y.pop(c, None)
+                self.new_clients.discard(c)
                 self.present.discard(c)
                 self.expired_events.append([c, plan.now])
         for c in plan.stalled_ids:
@@ -1098,12 +1338,15 @@ class LagRuleState:
         for c, lifted_s in plan.admitted_ids:
             if c not in self.present:
                 self.S[c] = lifted_s
+                self.y.pop(c, None)
+                self.new_clients.add(c)
                 self.n_i[c] = None
                 self.idle_since[c] = None
                 self.present.add(c)
                 self.in_flight[c] = True
                 self.active.add(c)
 
+        self.first_request_events.extend([c, plan.now] for c in plan.first_ids)
         self.recent = list(plan.pruned_recent)
         if plan.warnings:
             self.warnings.extend(plan.warnings)
@@ -1156,8 +1399,14 @@ class LagRuleState:
         positions: int,
         start_ms: float,
         end_ms: float,
+        new_questions: int = 0,
     ) -> tuple[float | None, float | None, float | None]:
-        """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05)."""
+        """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05).
+
+        With a price profile and no question that starts in the batch (new_questions
+        0), also update price_ratio. A start is left out because the time to read
+        its prompt is not a price of positions.
+        """
         if batch_id in self._seen_batch_ids:
             return self.tbar, self.pbar, self.kbar
         self._seen_batch_ids.add(int(batch_id))
@@ -1170,6 +1419,14 @@ class LagRuleState:
             self.tbar = (1.0 - BATCH_EMA_W) * self.tbar + BATCH_EMA_W * t_ms
             self.pbar = (1.0 - BATCH_EMA_W) * self.pbar + BATCH_EMA_W * float(positions)
             self.kbar = (1.0 - BATCH_EMA_W) * self.kbar + BATCH_EMA_W * float(k)
+        if self.price_profile is not None and new_questions == 0:
+            profile = self.price_profile
+            self.quiet_batches += 1
+            self.quiet_ms += t_ms
+            self.quiet_work += profile.per_request_ms * k + profile.per_position_ms * positions
+            self.price_ratio = max(0.0, self.quiet_ms / self.quiet_batches - profile.fixed_ms) / (
+                self.quiet_work / self.quiet_batches
+            )
         self._state_version += 1
         return self.tbar, self.pbar, self.kbar
 
@@ -1186,8 +1443,14 @@ class LagRuleState:
         self.in_flight[c] = False
         self.idle_since[c] = float(rec_t)
         self.last_receipt_time[c] = float(rec_t)
+        self.new_clients.discard(c)
+        counts_in_y = c not in self._round_without_draft
+        self._round_without_draft.discard(c)
         if c in self.S:
             self.S[c] += float(n_tok)
+            if counts_in_y:
+                y = self.y.get(c)
+                self.y[c] = float(n_tok) if y is None else (1.0 - Y_EMA_W) * y + Y_EMA_W * float(n_tok)
         self.recent.append((float(rec_t), c, float(n_tok)))
         # Exact R4 virtual-clock formula (see module docstring for distributed note).
         obs_n = float(rec_t) - float(arrival_ms) + float(uplink_ms)
@@ -1229,6 +1492,8 @@ class LagRuleState:
             # removal at a batch start. Never add the two lists: each of these
             # removals would count twice.
             info["stall_removed_events"] = list(self.stall_removed_events)
+        if self.first_requests:
+            info["first_request_events"] = list(self.first_request_events)
         return info
 
 

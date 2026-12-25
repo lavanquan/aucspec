@@ -41,7 +41,10 @@ from .lag_rule import (
     LagRuleState,
     beta_fair_ra_setting,
     lag_rule_aging_only_setting,
+    lag_rule_depth_form_setting,
+    lag_rule_first_requests_setting,
     lag_rule_hold_back_mode_setting,
+    lag_rule_price_profile_setting,
     lag_rule_setting,
     lag_rule_surplus_cap_setting,
     lift_join_active_mean_setting,
@@ -160,6 +163,36 @@ def stall_event_setting(
     return StallEvent(client, float(start), None if delay == "never" else float(delay))
 
 
+def draft_speed_factors_setting(
+    clients_cfg: dict, num_clients: int, draft_execution_mode: str
+) -> tuple[float, ...] | None:
+    """Parse optional clients.draft_speed_factors (default none), for example
+    [2.0, 0.5]. The clients are split by number into as many equal blocks as there
+    are factors, and the drafting speed (tokens per second) of block j is
+    multiplied by factor j. No random number is used. It needs
+    simulation.draft_execution_mode: device_model, the one mode in which a round
+    takes the drafting time of the client's own speed."""
+    if "draft_speed_factors" not in (clients_cfg or {}):
+        return None
+    raw = clients_cfg["draft_speed_factors"]
+    if not isinstance(raw, list) or not raw or not all(
+        not isinstance(f, bool) and isinstance(f, (int, float)) and math.isfinite(f) and f > 0.0 for f in raw
+    ):
+        raise ValueError(
+            f"clients.draft_speed_factors must be a list of finite numbers > 0, got {raw!r}"
+        )
+    if num_clients % len(raw) != 0:
+        raise ValueError(
+            f"clients.draft_speed_factors: {len(raw)} equal blocks do not divide {num_clients} clients"
+        )
+    if draft_execution_mode != "device_model":
+        raise ValueError(
+            "clients.draft_speed_factors requires simulation.draft_execution_mode: device_model, "
+            f"got {draft_execution_mode!r}"
+        )
+    return tuple(float(f) for f in raw)
+
+
 class EdgeSpecSimulator:
     def __init__(
         self,
@@ -240,6 +273,11 @@ class EdgeSpecSimulator:
         lag_hold_back_mode = lag_rule_hold_back_mode_setting(controller_cfg, lag_rule_enabled)
         lag_aging_only = lag_rule_aging_only_setting(controller_cfg, lag_rule_enabled)
         lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
+        lag_depth_form = lag_rule_depth_form_setting(controller_cfg, lag_rule_enabled)
+        lag_first_requests = lag_rule_first_requests_setting(controller_cfg, lag_rule_enabled)
+        lag_price_profile = lag_rule_price_profile_setting(
+            controller_cfg, lag_rule_enabled, self.cfg.get("verification_batching", {})
+        )
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
@@ -260,6 +298,11 @@ class EdgeSpecSimulator:
             else None,
         )
         self._stall_done = False
+        self._draft_speed_factors = draft_speed_factors_setting(
+            self.cfg.get("clients", {}),
+            int(sim["num_clients"] if num_clients is None else num_clients),
+            normalize_draft_execution_mode(sim.get("draft_execution_mode", "simulation")),
+        )
         raw_cycle = sim.get("cycle_prompts", False)
         if not isinstance(raw_cycle, bool):
             raise ValueError(
@@ -553,6 +596,9 @@ class EdgeSpecSimulator:
                     target_rate_x=lag_target_rate_x,
                     surplus_cap=lag_surplus_cap,
                     stall_repair=stall_repair,
+                    depth_form=lag_depth_form,
+                    first_requests=lag_first_requests,
+                    price_profile=lag_price_profile,
                 )
             else:
                 assert beta_fair_cfg is not None
@@ -579,11 +625,25 @@ class EdgeSpecSimulator:
             self.verifier.weight_refresh = None
             info = self._lag_rule.startup_info()
             if lag_rule_enabled:
+                options = ""   # only those that are on, so that the line of other runs stays as it was
+                if lag_depth_form is not None:
+                    options += (
+                        f" depth_form_reaction={lag_depth_form.reaction}"
+                        f" depth_form_half_round={lag_depth_form.half_round}"
+                    )
+                if lag_first_requests:
+                    options += " first_requests=True"
+                if lag_price_profile is not None:
+                    options += (
+                        f" price_profile={lag_price_profile.fixed_ms},{lag_price_profile.per_request_ms},"
+                        f"{lag_price_profile.per_position_ms} price_ratio={info['price_ratio']} "
+                        f"quiet_batches={info['quiet_batches']}"
+                    )
                 print(
                     f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
                     f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
                     f"hold_back_mode={info['hold_back_mode']} aging_only={info['aging_only']} "
-                    f"surplus_cap={info['surplus_cap']} n_i_timing_mode={info['n_i_timing_mode']}"
+                    f"surplus_cap={info['surplus_cap']} n_i_timing_mode={info['n_i_timing_mode']}{options}"
                 )
             else:
                 print(
@@ -593,6 +653,8 @@ class EdgeSpecSimulator:
                     f"join_warmup_ms={info['join_warmup_ms']} "
                     f"theta={info['theta']} K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
                 )
+        if self._draft_speed_factors is not None:
+            print("draft_speed_factors=" + ",".join(str(factor) for factor in self._draft_speed_factors))
 
     @staticmethod
     def _prefix_hash(token_ids: list[int]) -> int:
@@ -947,6 +1009,7 @@ class EdgeSpecSimulator:
                 for slot, i in enumerate(indices):
                     shards[i] = class_shards[slot]
 
+        speed_factors = getattr(self, "_draft_speed_factors", None)
         clients: list[ClientProfile] = []
         for i in range(num_clients):
             draft_device = self.workers[i % len(self.workers)].device
@@ -955,6 +1018,8 @@ class EdgeSpecSimulator:
             base_draft_tps = self._sample_range(
                 c, "draft_tokens_per_second_range", [20.0, 60.0]
             )
+            if speed_factors is not None:
+                base_draft_tps *= speed_factors[i * len(speed_factors) // num_clients]
             clients.append(
                 ClientProfile(
                     client_id=i,
@@ -1363,6 +1428,7 @@ class EdgeSpecSimulator:
             # no-op for every legacy scheduler, see verification_queue.py).
             server_queue_price=self.controller.server_queue,
             theta_f_ms_per_token=self.controller.current_verifier_theta_f_ms_per_token,
+            starts_question=round_id == 0,
         )
         self._awaiting_verify.discard(client.client_id)
         batch_id = batch_metadata.batch_id
