@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (891 runs)"], r.stdout   # 720 + 13 + 158
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (899 runs)"], r.stdout   # 720 + 13 + 166
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -882,8 +882,9 @@ def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
     assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
-    assert "158 runs in 18 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 158
-    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 18
+    assert "166 runs in 19 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 166
+    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 19
+    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 86 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 8
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -899,7 +900,7 @@ def test_the_readme_gives_the_steps_in_order():
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["891", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["899", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
     waiting = ", ".join(f"`{stage}`" for stage in NOW if stage not in STARTED).replace(", `s13_cnn_fanout`, `s13_mixed`", ", `s13_mixed` and `s13_cnn_fanout`")
     assert f"{waiting} are in the tree, but please do\nnot submit them" in text
     for stage in STARTED:

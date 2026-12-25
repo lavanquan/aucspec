@@ -1,6 +1,6 @@
 # s8 runs: launch kit
 
-This branch, `s13-main`, has six stages with 158 runs in 18 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
+This branch, `s13-main`, has six stages with 166 runs in 19 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
 `s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
 message.** Only three of them may be started from this commit, see section 2. The two stages with `smoke` in their name belong to an
 earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the first section is the
@@ -24,7 +24,7 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (891 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (899 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
@@ -47,7 +47,7 @@ not submit them: they come with a later commit and a message of their own.
 
 ```bash
 bash scripts/s8/submit_s8.sh s13_stall go          # PREFLIGHT OK (6 runs), then 1 job, about 1.5 h
-bash scripts/s8/submit_s8.sh s13_rtt200 go         # PREFLIGHT OK (12 runs), then 1 job, about 2.5 h
+bash scripts/s8/submit_s8.sh s13_rtt200 go         # PREFLIGHT OK (20 runs), then 2 jobs, about 2.5 h and 1.5 h
 bash scripts/s8/submit_s8.sh s13_steady go         # PREFLIGHT OK (60 runs), then 5 jobs, about 3 h each
 ```
 
@@ -97,7 +97,7 @@ with `long450`.
 | Stage | Jobs | Seeds | Tags, without the seed |
 |---|---|---|---|
 | `s13_trace` | 5 | 3911 to 3915 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_add-k0.3half-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_dyn510`, `fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510` |
-| `s13_rtt200` | 1 | 3921 to 3923 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n32_sync_cap20_rtt200`, `fanout_fcfs_depth4_n32_sync_rtt200`, `fanout_beta1_n32_sync_betatuned3.5e5_rtt200` |
+| `s13_rtt200` | 2 | 3921 to 3925 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n32_sync_cap20_rtt200`, `fanout_fcfs_depth4_n32_sync_rtt200`, `fanout_beta1_n32_sync_betatuned3.5e5_rtt200` |
 | `s13_cnn_fanout`, N = 48 | 5 | 4001 to 4005 | `fanout_lag_n48_sync_cap20_cnn`, `fanout_lag_n48_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n48_sync_cnn`, `fanout_lift_n48_sync_cnn_gsm8kset_x5.8`, `fanout_lift_n48_sync_cnn_x4` |
 | `s13_cnn_fanout`, N = 64 | the same | 4001 to 4005 | `fanout_lag_n64_sync_cap20_cnn`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n64_sync_cnn`, `fanout_lift_n64_sync_cnn_gsm8kset_x5.1`, `fanout_lift_n64_sync_cnn_x3` |
 | `s13_mixed` | 1 | 3931 to 3935 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_mixed_train_long300`, `fanout_lag_n64_sync_cap20_mixed_train_long300` |

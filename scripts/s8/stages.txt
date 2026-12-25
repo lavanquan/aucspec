@@ -97,6 +97,7 @@ s13_trace              3  fanout  04:00:00  go      s13_trace_3A.txt  s13_trace_
 s13_trace              4  fanout  04:00:00  go      s13_trace_4A.txt  s13_trace_4B.txt
 s13_trace              5  fanout  04:00:00  go      s13_trace_5A.txt  s13_trace_5B.txt
 s13_rtt200             1  fanout  04:00:00  go      s13_rtt200_1A.txt  s13_rtt200_1B.txt
+s13_rtt200             2  fanout  04:00:00  go      s13_rtt200_2A.txt  s13_rtt200_2B.txt
 s13_mixed              1  fanout  07:00:00  go      s13_mixed_1A.txt  s13_mixed_1B.txt
 s13_steady             1  fanout  06:00:00  go      s13_steady_1A.txt  s13_steady_1B.txt
 s13_steady             2  fanout  06:00:00  go      s13_steady_2A.txt  s13_steady_2B.txt

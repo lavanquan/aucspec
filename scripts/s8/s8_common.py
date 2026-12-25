@@ -399,7 +399,7 @@ PLANS: dict[str, Plan] = {
     # a long round trip for every client
     "s13_rtt200": Plan("fanout", {32: (
         _lag(f"{ADDED_WORD} rtt200", 22.0), _lag("rtt200", 22.0), _arm("fcfs_depth4", "sync rtt200", 22.0),
-        _arm("beta1", "sync betatuned3.5e5 rtt200", 22.0))}, {"1": (3921, 3922, 3923)}),
+        _arm("beta1", "sync betatuned3.5e5 rtt200", 22.0))}, {"1": (3921, 3922, 3923), "2": (3924, 3925)}),
     # fast and slow devices, 300 s
     "s13_mixed": Plan("fanout", {64: (_lag(f"{ADDED_WORD} mixed train long300", 48.0), _lag("mixed train long300", 48.0))},
                       {"1": (3931, 3932, 3933, 3934, 3935)}),

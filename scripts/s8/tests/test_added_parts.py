@@ -81,7 +81,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (891 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (899 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -91,7 +91,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
                 changed += 1
             else:
                 assert a == b
-    assert changed == 11 + 3 + 10 + 3 + 5 + 15
+    assert changed == 11 + 3 + 10 + 5 + 5 + 15
 
 
 def test_one_more_part_needs_two_entries(kit):  # noqa: F811
@@ -156,7 +156,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 38 list files (134 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 40 list files (142 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 
@@ -247,7 +247,7 @@ P, F, F0 = "fanout_lag_n{}_sync_cap20", f"fanout_lag_n{{}}_sync_cap20_{ADD}", f"
 MAIN = {
     "s13_trace": ("fanout", "04:00:00", [[s] for s in range(3911, 3916)], [
         F.format(64) + "_dyn510", F0.format(64) + "_dyn510", P.format(64) + "_dyn510", "fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510"]),
-    "s13_rtt200": ("fanout", "04:00:00", [[3921, 3922, 3923]], [
+    "s13_rtt200": ("fanout", "04:00:00", [[3921, 3922, 3923], [3924, 3925]], [
         F.format(32) + "_rtt200", P.format(32) + "_rtt200", "fanout_fcfs_depth4_n32_sync_rtt200", "fanout_beta1_n32_sync_betatuned3.5e5_rtt200"]),
     "s13_mixed": ("fanout", "07:00:00", [[3931, 3932, 3933, 3934, 3935]], [F.format(64) + "_mixed_train_long300", P.format(64) + "_mixed_train_long300"]),
     "s13_steady": ("fanout", "06:00:00", [[s] for s in range(3941, 3946)], [
@@ -276,11 +276,11 @@ def test_the_runs_of_the_main_stages(stage):
             assert order == sorted(order)
 
 
-def test_the_main_stages_and_the_articles_are_158_runs_in_18_jobs(kit):  # noqa: F811
+def test_the_main_stages_and_the_articles_are_166_runs_in_19_jobs(kit):  # noqa: F811
     stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall"]
-    assert set(stages) == {*MAIN, "s13_cnn_fanout"} and sum(j.stage in stages for j in kc.read_stages()) == 18
+    assert set(stages) == {*MAIN, "s13_cnn_fanout"} and sum(j.stage in stages for j in kc.read_stages()) == 19
     r = kit()("preflight.py", "--split-rows", ROWS, *(word for stage in stages for word in ("--stage", stage)))
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (158 runs)"], r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (166 runs)"], r.stdout
 
 
 def test_the_long_runs_of_a_seed_are_in_both_slots():
