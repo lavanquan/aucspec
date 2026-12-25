@@ -1059,7 +1059,7 @@ def test_values_of_the_words():
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
             "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,
-            "add-k0.3half-first-stallfix-ratio-shorten": form | first | repair | profile | {"controller.lag_rule_shorten_to_fit": True},
+            "add-k0.3half-first-shared-stallfix-ratio-shorten": form | first | shared | repair | profile | {"controller.lag_rule_shorten_to_fit": True},
             "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
             "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
             "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},

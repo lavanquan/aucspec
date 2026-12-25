@@ -71,7 +71,7 @@ def _run(folder, seed=1, budget=90, **parts):
         cfg["verification_batching"].update(max_batch_size=32, verify_token_budget=budget)
         cfg["controller"].update({
             "lag_rule_first_requests": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "stall_repair": True,
-            "lag_rule_price_profile": dict(PROFILE), "lag_rule_shorten_to_fit": True, **parts})
+            "lag_rule_price_profile": dict(PROFILE), "lag_rule_shorten_to_fit": True, "lag_rule_shared_acceptance": True, **parts})
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(program, "_Target", _target(seed))
         sim = program._run(program._simulator(patch, folder, "lag_rule", change=settings))
@@ -103,6 +103,11 @@ def _changed(run, **columns):
     return dataclasses.replace(run, rounds=rounds)
 
 
+def _slower(run):
+    """12 ms more for each shortened batch."""
+    return _changed(run, verification_batch_service_ms=lambda d: d["verification_batch_service_ms"] + 12.0 * d["lag_shorten_acted"])
+
+
 def test_a_correct_run_passes(good):
     results = check.check(good, "a1")
     assert [word for word, _ in results] == [PASS] * 5, results
@@ -111,7 +116,7 @@ def test_a_correct_run_passes(good):
     assert acted == good.summary["lag_rule"]["shortened_batches"] >= 10 and results[1][1].startswith(f"{acted} of ")
 
 
-@pytest.mark.parametrize("seed, parts", [(2, {"lag_rule_shared_acceptance": True}), (3, {"lag_rule_first_requests": "order_only"})])
+@pytest.mark.parametrize("seed, parts", [(2, {"lag_rule_shared_acceptance": False}), (3, {"lag_rule_shared_acceptance": False, "lag_rule_first_requests": "order_only"})])
 def test_the_replay_finds_every_batch_of_other_runs(tmp_path, seed, parts):
     run = _run(tmp_path, seed, **parts)
     assert check.check_replay(run)[0] == PASS, check.check_replay(run)
@@ -165,12 +170,29 @@ def test_other_positions_than_the_logged_ones(good):
 
 def test_shortened_batches_that_take_longer_than_the_others(good):
     """12 ms more for each shortened batch leaves the 0 to 8 ms of the others."""
-    slow = _changed(good, verification_batch_service_ms=lambda d: d["verification_batch_service_ms"] + 12.0 * d["lag_shorten_acted"])
-    assert [check.check_times(run, check.batches_of(run.rounds))[0] for run in (good, slow)] == [PASS, FAIL]
+    assert [check.check_times(run, check.batches_of(run.rounds))[0] for run in (good, _slower(good))] == [PASS, FAIL]
+
+
+@pytest.mark.parametrize("results, word", [
+    ((PASS, PASS, PASS, PASS, PASS), PASS), ((PASS, NONE, PASS, NONE, PASS), NONE), ((PASS, PASS, PASS, NONE, PASS), NONE),
+    ((PASS, PASS, PASS, FAIL, PASS), check.TIMES), ((PASS, NONE, PASS, FAIL, PASS), check.TIMES),
+    ((FAIL, PASS, PASS, FAIL, PASS), FAIL), ((PASS, PASS, FAIL, FAIL, PASS), FAIL), ((PASS, PASS, PASS, FAIL, FAIL), FAIL),
+    ((PASS, PASS, PASS, PASS, FAIL), FAIL), ((FAIL, NONE, NONE, NONE, NONE), FAIL)])
+def test_a_fail_of_the_times_alone_is_no_evidence(results, word):
+    """A correct run can fail check 4 by chance. It never hides a FAIL of another check, and it is never a PASS."""
+    assert check.verdict_of_run([(one, "") for one in results]) == word
+
+
+@pytest.mark.parametrize("shortened, others, word", [(9, 30, NONE), (30, 9, NONE), (10, 10, PASS)])
+def test_the_times_need_ten_batches_on_each_side(good, shortened, others, word):
+    batches = pd.DataFrame({"acted": [True] * shortened + [False] * others, "starts": 0, "positions": 90, "verification_batch_size": 20,
+                            "verification_batch_service_ms": 45.72 + 1.701 * 90})
+    assert check.check_times(good, batches)[0] == word
 
 
 def test_another_batch_and_another_lost_token_are_found(good):
-    """The lost token of one round goes to another round of the same batch; then two requests of two batches change places."""
+    """The lost token of one round goes to another round of the same batch. The acceptance estimates of the two clients then change too, so
+    later batches can follow."""
     rounds = good.rounds
     batch = rounds[rounds["lag_shorten_acted"].astype(bool)].groupby("verification_batch_id").get_group(
         rounds.loc[rounds["lag_shorten_acted"].astype(bool), "verification_batch_id"].iloc[0])
@@ -178,7 +200,8 @@ def test_another_batch_and_another_lost_token_are_found(good):
     other = batch.index[(batch["lag_shorten_own_dropped"] == 0) & (batch["gamma"] > batch["accepted_length"])][0]
     run = _changed(good, lag_shorten_own_dropped=lambda d: d["lag_shorten_own_dropped"].where(d.index != loser, 0).where(d.index != other, 1))
     word, reason = check.check_replay(run)
-    assert word == FAIL and "1 batches lost other tokens" in reason
+    number = int(batch["verification_batch_id"].iloc[0])
+    assert word == FAIL and f"batches lost other tokens, the first is batch {number}" in reason, reason
 
 
 @pytest.mark.parametrize("change", ["never", "wrong value"])
@@ -230,30 +253,36 @@ def _package(path, *runs):
 
 @pytest.fixture(scope="module")
 def kinds(good, without):
-    """Files of a run that passes, of one without evidence, of one with a FAIL in check 1 only, and of runs that cannot be read."""
-    files = _files(good)
+    """Files of a run that passes, of one without evidence, of one with a FAIL in check 1 only, of two whose shortened batches are 12 ms
+    slower, the second also with that FAIL, and of runs that cannot be read."""
+    files, slow = _files(good), _files(_slower(good))
     failed = files | {"sanity.txt": files["sanity.txt"].replace(b"problems=none", b"problems=late_drafts")}
-    return {PASS: files, NONE: _files(without), FAIL: failed, "absent": None, "no summary": {k: v for k, v in files.items() if k != "summary.json"},
+    return {PASS: files, NONE: _files(without), FAIL: failed, "slow": slow, "slow and a problem": slow | {"sanity.txt": failed["sanity.txt"]}, "absent": None, "no summary": {k: v for k, v in files.items() if k != "summary.json"},
             "damaged": files | {"rounds_reduced.csv.gz": files["rounds_reduced.csv.gz"][:-900]}}
 
 
 @pytest.mark.parametrize("first, second, stage, code", [
     (PASS, PASS, PASS, 0), (PASS, NONE, PASS, 0), (NONE, PASS, PASS, 0),
+    (PASS, "slow", PASS, 0), ("slow", NONE, NONE, 2), ("slow", "slow", NONE, 2), ("slow", FAIL, FAIL, 1), (PASS, "slow and a problem", FAIL, 1),
     (PASS, FAIL, FAIL, 1), (FAIL, PASS, FAIL, 1), (NONE, FAIL, FAIL, 1), (NONE, NONE, NONE, 2),
     (PASS, "absent", FAIL, 1), ("no summary", PASS, FAIL, 1), (PASS, "damaged", FAIL, 1)])
 def test_the_stage(kinds, tmp_path, capsys, first, second, stage, code):
-    """One run that passes is enough if no run fails. A run that fails, or two runs without evidence, must not pass."""
+    """One run that passes is enough if no run fails. A run that fails, or two runs without evidence, must not pass. A run that fails only
+    check 4 has no evidence."""
     package = _package(tmp_path / "a.tar.gz", *((tag, kinds[kind]) for tag, kind in zip(TAGS, (first, second)) if kinds[kind] is not None))
     assert check.main([package]) == code
     *runs, last = capsys.readouterr().out.strip().split("\n\n")
     assert last.startswith(f"stage: {stage}, ") and len(runs) == 2
+    assert ("look at the times" in last) == (stage == NONE and "slow" in (first, second))
     for tag, kind, text in zip(TAGS, (first, second), runs, strict=True):
         lines = text.splitlines()
         assert lines[0] == tag and [line.split(".")[0] for line in lines[1:6]] == list("12345") and len(lines) == 7
         words = [line.split(". ")[1].split(":")[0] for line in lines[1:6]]
         assert (words, lines[6]) == {
             PASS: ([PASS] * 5, "run: PASS"), NONE: ([PASS, NONE, PASS, NONE, PASS], "run: NO EVIDENCE"),
-            FAIL: ([FAIL, PASS, PASS, PASS, PASS], "run: FAIL")}.get(kind, ([FAIL, NONE, NONE, NONE, NONE], "run: FAIL")), text
+            FAIL: ([FAIL, PASS, PASS, PASS, PASS], "run: FAIL"),
+            "slow": ([PASS, PASS, PASS, FAIL, PASS], "run: NO EVIDENCE, look at the times"),
+            "slow and a problem": ([FAIL, PASS, PASS, FAIL, PASS], "run: FAIL")}.get(kind, ([FAIL, NONE, NONE, NONE, NONE], "run: FAIL")), text
 
 
 def test_a_run_that_cannot_be_read_says_why(kinds):
@@ -276,7 +305,7 @@ def test_a_package_that_cannot_be_checked(tmp_path, capsys):
 
 
 def test_the_runs_are_that_of_the_first_stage_with_clients_that_join():
-    """The same controller parts, load, events and length; the batch rule and the seeds are what is new."""
+    """The same load, events and length; the shared acceptance, the batch rule and the seeds are what is new."""
     old = next(tag for tag in check.kc.STAGE_TAGS["s13_fanout_smoke"] if "dynsmoke" in tag)
     new = old.replace(check.kc.ADDED_WORD, check.kc.SHORTEN_WORD)
     assert TAGS == [new.replace("_s3900", "_s3961"), new.replace("_s3900", "_s3962")]

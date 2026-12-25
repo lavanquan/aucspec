@@ -104,7 +104,7 @@ with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 | `s13_steady`, N = 32 | the same | 3941 to 3945 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio`, `fanout_lag_n32_sync_cap20`, `fanout_beta1_n32_sync_betatuned1e6`, `fanout_lift_n32_sync_x13.36` |
 | `s13_steady`, N = 40 | the same | 3941 to 3945 | `fanout_lag_n40_sync_cap20_add-k0.3half-first-stallfix-ratio_train_long450`, `fanout_lag_n40_sync_cap20_train_long450`, `fanout_beta1_n40_sync_betatuned_train_long450`, `fanout_lift_n40_sync_train_x12.6` |
 | `s13_stall` | 1 | 3951 to 3953 | `fanout_lag_n40_sync_cap20_stall20never`, `fanout_lag_n40_sync_cap20_stallfix_stall20never` |
-| `s13_shorten_smoke` | 1 | 3961 to 3962 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio-shorten_dynsmoke` |
+| `s13_shorten_smoke` | 1 | 3961 to 3962 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-shared-stallfix-ratio-shorten_dynsmoke` |
 | `s13_light` | 1 | 3971 to 3975 | `fanout_lag_n16_sync_cap20`, `fanout_static_depth4_n16_sync` |
 
 | Word in a tag | Meaning |
@@ -112,7 +112,7 @@ with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 | `add-k0.3half-first-stallfix-ratio` | the lag rule with four added parts, each named in the word. `SWITCHES` in `s8_common.py` has their settings |
 | `add-k0.3half-stallfix-ratio` | the same without the second part, first requests first |
 | `add-k0.3half-first-shared-stallfix-ratio` | the four parts and `shared`: a client that joins starts with the acceptance measured over all clients |
-| `add-k0.3half-first-stallfix-ratio-shorten` | the four parts and `shorten`: some drafts lose their last token if all waiting requests then fit into the batch |
+| `add-k0.3half-first-shared-stallfix-ratio-shorten` | the four parts, `shared` and `shorten`: some drafts lose their last token if all waiting requests then fit into the batch |
 | `stallfix` | only the third part: a client whose request does not arrive leaves the active set |
 | `cnn`, `gsm8kset` | prompts of CNN/DailyMail, the first 1,280 articles of the shuffled test split; the arm keeps a value chosen for GSM8K |
 | `dyn510`, `joinwarm3s` | clients join and leave during the run; windowed fairness with its rule for clients that join |
@@ -130,10 +130,12 @@ rejections, acceptance or verified positions from these runs must use `gamma - l
 
 **What `s13_shorten_smoke` has to show.** The stage only shows that this part works, and no rate of it is read. `check_shortened_run.py`
 reads its package, away from the cluster, and prints PASS, FAIL or NO EVIDENCE for each of five checks of each run. This rule was written
-before the first run:
+before the first run, and changed once, before any run:
 
-- A run passes if all five checks pass. It fails if one check fails. Otherwise it has no evidence: with fewer than 10 shortened batches,
-  or with too few batches to compare their times.
+- A run passes if all five checks pass. It fails if check 1, 2, 3 or 5 fails. Otherwise it has no evidence: with fewer than 10 shortened
+  batches, or with fewer than 10 batches on one side of the comparison of their times (check 4).
+- A run that fails only check 4 also has no evidence, and the script says: look at the times. The time of a batch varies so much that
+  this check would fail about one correct run in twenty. This and the number 10 in check 4, before 5, are what was changed.
 - The stage passes if at least one run passes and no run fails. A run without evidence does not stop the other.
 - If no run fails and none passes, the stage has no evidence, and it does not pass.
 - A run that is not in the package, or that cannot be read, counts as a run that fails.

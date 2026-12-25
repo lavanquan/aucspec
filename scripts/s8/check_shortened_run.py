@@ -13,12 +13,13 @@ it, from the commit of the runs. One line per check of each run, with PASS, FAIL
 4. The shortened batches take the time that the price profile of the run gives for their verified positions, as the other full batches
    do. For each batch without a new question: time minus profile time. The median over the shortened batches must lie between the 10th
    and the 90th percentile of the other batches that use at least FULL of the budget. With fewer than MIN_TIMED batches on one of the two
-   sides: NO EVIDENCE.
+   sides: NO EVIDENCE. The time of a batch varies much, so a correct run can fail this check by chance. A FAIL here alone does not fail the
+   run: the run has no evidence, and somebody has to look at the times.
 5. Replayed by the program, every batch has the same requests, and every request loses the same tokens. The replay forms the batches again
    from the logged requests, with the rule on. The surplus cap makes the state depend on the order of receipts and depth choices, so
    every depth choice of the run must also be found again with its logged lag, to SAME_LAG tokens.
 
-A run passes if all five checks pass, it fails if one check fails, and otherwise it has no evidence. The stage passes if at least one run
+A run passes if all five checks pass, it fails if one check other than 4 fails, and otherwise it has no evidence. The stage passes if at least one run
 passes and no run fails; a run without evidence does not stop the other. If no run fails and none passes, the stage has no evidence. A run
 that is not in the package, or that cannot be read, fails: nobody can say that it has no fault. Exit codes: 0 the stage passes; 1 a run
 fails; 2 no evidence; 3 the package cannot be read, or holds a run that is not of the stage.
@@ -53,11 +54,12 @@ from edge_specsim.models import ClientProfile, DraftResult  # noqa: E402
 from edge_specsim.verification_queue import VerificationQueue, VerificationRequest  # noqa: E402
 
 STAGE = kc.SHORTEN_SMOKE
-MIN_SHORTENED, MIN_TIMED, FULL = 10, 5, 0.9
+MIN_SHORTENED, MIN_TIMED, FULL = 10, 10, 0.9
 # A lag is found again if it is this close, in tokens. One receipt in another place changes a lag by 1/64 or more. While clients join, the
 # place of their choices is sought with the second, closer number: each of them cuts a count at the surplus cap once more, by less each time.
 SAME_LAG, CLOSE_LAG = 1e-6, 1e-9
 PASS, FAIL, NONE = "PASS", "FAIL", "NO EVIDENCE"
+TIMES = f"{NONE}, look at the times"   # of a run that fails check 4 only
 Result = tuple[str, str]   # one of the three words, reason
 Row = dict[str, Any]
 
@@ -372,8 +374,11 @@ def check_files(tag: str, files: dict[str, bytes], packager: str) -> list[Result
 
 
 def verdict_of_run(results: list[Result]) -> str:
+    """PASS, FAIL, NONE or TIMES."""
     words = [word for word, _ in results]
-    return FAIL if FAIL in words else NONE if NONE in words else PASS
+    if FAIL in words[:3] + words[4:]:
+        return FAIL
+    return TIMES if words[3] == FAIL else NONE if NONE in words else PASS
 
 
 def verdict_of_stage(runs: list[str]) -> str:
@@ -401,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     verdict = verdict_of_stage(runs)
     print(f"stage: {verdict}, " + {
         PASS: f"{runs.count(PASS)} of {len(runs)} runs pass and none fails", FAIL: f"{runs.count(FAIL)} of {len(runs)} runs fail",
-        NONE: "no run fails, but none shows enough; the stage has to be repeated at a fuller load"}[verdict])
+        NONE: "no run fails, but none shows enough; " + ("look at the times" if TIMES in runs else "the stage has to be repeated at a fuller load")}[verdict])
     return {PASS: 0, FAIL: 1, NONE: 2}[verdict]
 
 

@@ -128,7 +128,7 @@ CNN_DATASET = {
 # per request and per position, measured on GSM8K under the fan-out verifier.
 # shorten: some drafts lose their last token if all waiting requests then fit into the batch and it gives at least as many expected
 # tokens per ms of the same profile; the program takes it only with ratio. One stage of
-# two short runs has it, with all parts of the added controller.
+# two short runs has it, with all parts that the added controller has in a stage with clients that join.
 # For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
 # package_runs.py its option to REPORTED_OPTIONS, and to OPTION_COLUMNS if it writes columns. Then run cnn_lists.py and
 # balanced_lists.py.
@@ -159,7 +159,7 @@ def added_word(left_out: str = "") -> str:
 
 ADDED_WORD = added_word()
 JOIN_WORD = "add-" + "-".join(JOIN_SWITCHES)
-SHORTEN_SWITCHES = (*ADDED_SWITCHES, "shorten")
+SHORTEN_SWITCHES = (*JOIN_SWITCHES, "shorten")
 SHORTEN_WORD = "add-" + "-".join(SHORTEN_SWITCHES)
 # word -> the parts that are on
 ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)} | {

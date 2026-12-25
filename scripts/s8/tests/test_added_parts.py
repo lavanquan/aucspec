@@ -34,7 +34,7 @@ from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F4
 ADD, WITHOUT_FIRST = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-stallfix-ratio"
 JOINED = "add-k0.3half-first-shared-stallfix-ratio"     # for clients that join
 SHARED = {"controller.lag_rule_shared_acceptance"}
-SHORTENED = "add-k0.3half-first-stallfix-ratio-shorten"   # in one short stage
+SHORTENED = "add-k0.3half-first-shared-stallfix-ratio-shorten"   # in one short stage
 SHORTEN = {"controller.lag_rule_shorten_to_fit"}
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
 Arm = kc.S12Arm
@@ -398,15 +398,18 @@ def test_the_settings_of_the_short_stage():
 
 def test_the_runs_with_shortened_drafts(kit):  # noqa: F811
     """Two seeds side by side, one in each slot. Their settings are those of the first short run with clients that join, and only the
-    batch rule and the seed are new."""
+    batch rule, the shared acceptance and the seed are new. The parts are those of the arm in s13_trace, and the batch rule."""
     tags = [f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s{seed}" for seed in (3961, 3962)]
     assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in kc.read_stages() if j.stage == "s13_shorten_smoke"] == [
         ("1", "fanout", "01:00:00", "go", "s13_shorten_smoke_1A.txt", "s13_shorten_smoke_1B.txt")]
     assert _tags_of_slots("s13_shorten_smoke", 1) == [[tag] for tag in tags]
     for tag in tags:
         new, old = (pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(name)[2])) for name in (tag, SMOKES["s13_fanout_smoke", "A"][0]))
-        assert {key for key in new | old if new.get(key) != old.get(key)} == {"simulation.seed", "simulation.output_csv"} | SHORTEN
-        assert new["controller.lag_rule_shorten_to_fit"] is True and new["simulation.seed"] == int(tag[-4:])
+        assert {key for key in new | old if new.get(key) != old.get(key)} == {"simulation.seed", "simulation.output_csv"} | SHORTEN | SHARED
+        assert new["controller.lag_rule_shorten_to_fit"] is True and new["controller.lag_rule_shared_acceptance"] is True and new["simulation.seed"] == int(tag[-4:])
+    trace = pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(f"fanout_lag_n64_sync_cap20_{JOINED}_dyn510_s3911")[2]))
+    parts = {key for settings in kc.SWITCHES.values() for key in settings} - SHORTEN
+    assert {key: new.get(key) for key in parts} == {key: trace.get(key) for key in parts}
     r = kit()("preflight.py", "--split-rows", ROWS, "--stage", "s13_shorten_smoke")
     assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (2 runs)"], r.stdout
 
@@ -497,7 +500,7 @@ def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypa
         assert [event[0] for event in summary.get("stall_removed_events", [])] == ([20] if "stallfix" in words else [])
     header, *rows = csv.reader(io.StringIO(gzip.decompress(members[f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz"]).decode(), newline=""))
     assert len(rows) == len(rounds)
-    if JOINED in words:     # the 48 clients that join have the columns in their first round and later empty cells; the first 16 never
+    if {JOINED, SHORTENED} & set(words):     # the 48 clients that join have the columns in their first round and later empty cells; the first 16 never
         assert sanity["shared_acceptance"] == "True" and sanity["first_requests"] == "True"
         client, start, cells = header.index("client_id"), header.index("draft_start_ms"), [header.index(name) for name in pr.LAG_SHARED_COLUMNS]
         seen = {}
