@@ -7,11 +7,12 @@ run side by side. The order keeps these rules:
 * The planned times of the two slots of a job differ by at most the longest run of the job.
 * No arm runs in both slots at the same time, by the planned times. The same place in kc.Plan.arms is the same arm at every load.
 * Over the seeds, each arm at each load is equally often in each slot, with a difference of one at most.
+* The runs of a seed with a longer window (kc.LONG_WORDS) are divided between the two slots, with a difference of one at most.
 * As far as the rules above allow: each arm at each load has many places in the order of its seed, and each two arms run side by side
   for about the same time. So no arm has the better hour or the better companion.
 
 The order is found by a search that draws from random.Random(seed).random() only, so every version of Python finds the same one. If it
-keeps a rule of the first four not, no list is written. A stage whose runs are not compared can give its order by hand (kc.Plan.order).
+keeps a rule of the first five not, no list is written. A stage whose runs are not compared can give its order by hand (kc.Plan.order).
 
 Run, after a change of kc.PLANS:
     bash scripts/s8/python_env_s8.sh scripts/s8/balanced_lists.py     # or any Python from 3.10 on
@@ -66,8 +67,14 @@ def _side_by_side(plan: kc.Plan, blocks: list[Block]) -> tuple[dict[tuple[int, i
     return pairs, abs((a[-1][1] if a else 0.0) - (b[-1][1] if b else 0.0))
 
 
+def _long_runs_apart(plan: kc.Plan, block: Block) -> int:
+    """Difference of the numbers of runs with a longer window in the two slots."""
+    a, b = (sum(bool(set(kc.LONG_WORDS) & set(plan.arms[n][k].words)) for n, k in slot) for slot in block)
+    return abs(a - b)
+
+
 def broken_rules(plan: kc.Plan, jobs: dict[str, list[Block]]) -> list[str]:
-    """The rules of the first four that an order does not keep."""
+    """The rules of the first five that an order does not keep."""
     found = []
     everything = sorted((n, k) for n, arms in plan.arms.items() for k in range(len(arms)))
     in_a = dict.fromkeys(everything, 0)
@@ -76,6 +83,8 @@ def broken_rules(plan: kc.Plan, jobs: dict[str, list[Block]]) -> list[str]:
         for seed, block in zip(plan.job_seeds[job], blocks, strict=True):
             if sorted(block[0] + block[1]) != everything:
                 found.append(f"seed {seed} does not have every run once")
+            if _long_runs_apart(plan, block) > 1:
+                found.append(f"the long runs of seed {seed} are not divided between the slots")
             for run in block[0]:
                 in_a[run] += 1
         pairs, difference = _side_by_side(plan, blocks)
@@ -97,6 +106,7 @@ def _cost(plan: kc.Plan, jobs: dict[str, list[Block]], seeds: int, longest: floa
                 cost += HARD * (1.0 + minutes / longest)
             together[a, b] = together.get((a, b), 0.0) + minutes
         for block in blocks:
+            cost += HARD * max(0, _long_runs_apart(plan, block) - 1)
             for slot in (0, 1):
                 for place, run in enumerate(block[slot]):
                     in_a[run] = in_a.get(run, 0) + (slot == 0)

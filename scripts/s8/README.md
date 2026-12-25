@@ -1,17 +1,18 @@
 # s8 runs: launch kit
 
-This branch, `s13-eval`, has two short stages to run first: `s13_cnn_smoke` and `s13_fanout_smoke`, 13 runs in two
-jobs. **Run only these two from this commit, and only after a go message.** The stage `s13_cnn_fanout` is here too; it runs later, from
-another commit and a worktree of its own. Everything after the first section is the README of earlier branches, kept for their stages.
+This branch, `s13-eval`, has six stages with 158 runs in 18 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
+`s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
+message.** The two stages with `smoke` in their name belong to an earlier commit with a worktree and a README of its own; please leave
+that worktree as it is. Everything after the first section is the README of earlier branches, kept for their stages.
 
-## Two short stages
+## Six stages, each on its own
 
-Each job has two slots of four GPUs. The jobs have names, folders and packages of their own, so they do not touch the jobs of another
-stage. They only show that the new parts run and how long a batch takes with long prompts.
+Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
+jobs of another branch. All jobs may run at the same time.
 
-### 1. Setup (once): a worktree of its own, in a new shell
+### 1. Setup (once for each commit): a worktree of its own, in a new shell
 
-Leave the other worktrees as they are.
+A stage from the commit of an earlier message uses the worktree of that message. Leave the other worktrees as they are.
 
 ```bash
 cd <main clone>
@@ -22,26 +23,30 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (783 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (891 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
 every later shell, first repeat the lines with `export` and `cd "$AUCSPEC_REPO"`.
 
-The jobs of `s13_cnn_smoke` read articles of CNN/DailyMail from the cache, without a network. `submit_s8.sh` checks first that they are
+The jobs of `s13_cnn_fanout` read articles of CNN/DailyMail from the cache, without a network. `submit_s8.sh` checks first that they are
 there. If it prints `Failed to load dataset`, nothing was submitted, and the split has to be fetched once, from a node with a network:
 
 ```bash
 bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'
 ```
 
-This command is not tested on the cluster. It worked on another machine, and the check passed after it.
+If the short stages ran, the split is there already. This command is not tested on the cluster.
 
-### 2. Submit the two stages, one directly after the other
+### 2. Submit the stages that the message names
 
 ```bash
-bash scripts/s8/submit_s8.sh s13_cnn_smoke go        # PREFLIGHT OK (9 runs), then 1 job, about 1 to 1.5 h
-bash scripts/s8/submit_s8.sh s13_fanout_smoke go     # PREFLIGHT OK (4 runs), then 1 job, about 0.5 to 1 h
+bash scripts/s8/submit_s8.sh s13_stall go          # PREFLIGHT OK (6 runs), then 1 job, about 1.5 h
+bash scripts/s8/submit_s8.sh s13_trace go          # PREFLIGHT OK (20 runs), then 5 jobs, about 2.5 h each
+bash scripts/s8/submit_s8.sh s13_rtt200 go         # PREFLIGHT OK (12 runs), then 1 job, about 2.5 h
+bash scripts/s8/submit_s8.sh s13_cnn_fanout go     # PREFLIGHT OK (50 runs), then 5 jobs, about 2 to 3 h each
+bash scripts/s8/submit_s8.sh s13_mixed go          # PREFLIGHT OK (10 runs), then 1 job, about 4 h
+bash scripts/s8/submit_s8.sh s13_steady go         # PREFLIGHT OK (60 runs), then 5 jobs, about 3 h each
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -49,14 +54,14 @@ names it and submits nothing. Submit each stage once. If a check fails, please s
 
 When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
 last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, see section 5. Please do not change or update this worktree before
-the two stages are packed: all runs of a stage must have the same commit.
+its stages are packed: all runs of a stage must have the same commit.
 
-### 3. Check and pack one stage, only after its job has ended
+### 3. Check and pack one stage, only after all jobs of this stage have ended
 
 `<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
 
 ```bash
-st=s13_cnn_smoke   # for the other, the same commands with st=s13_fanout_smoke
+st=<stage>
 P=results/s8/packages
 mkdir -p "$P"
 bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
@@ -64,13 +69,13 @@ bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --
 ```
 
 The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
-another code.
+another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason.
 
 ### 4. What to send back, for each stage
 
 From the folder `P` of section 3, unopened: `s8_<stage>_all.tar.gz`, `s8_<stage>_all.tar.gz.sha256` and `s8_<stage>_overlap.txt`. Also
-the job output files `results/s8/<stage>/jobs/*.out`. A stage can be sent alone as soon as it is packed, `s13_cnn_smoke` first. Please
-keep the raw files in `results/s8/<stage>/runs/`, and please do not quote numbers from any file or log in chat.
+the job output files `results/s8/<stage>/jobs/*.out`. A stage can be sent alone as soon as it is packed. Please keep
+the raw files in `results/s8/<stage>/runs/`, and please do not quote numbers from any file or log in chat.
 
 ### 5. If a job dies
 
@@ -80,46 +85,39 @@ the sections 3 and 4 here.
 
 ### 6. The runs
 
-All runs: fan-out verifier, 96 new tokens, a warmup of 15 s and a window of 60 s, a token budget of 100, at most 32 requests per batch,
-depth set 0 to 4, `wait_for_all_drafts` on.
+All runs: fan-out verifier, 96 new tokens, a token budget of 100, at most 32 requests per batch, depth set 0 to 4,
+`wait_for_all_drafts` on. The window is 120 s after a warmup of 30 s; 480 s with `dyn510`, 270 s with `long300`, 420 s
+with `long450`.
 
-| Stage | Seed | Tags, without the seed |
-|---|---|---|
-| `s13_cnn_smoke`, first 1,280 articles of the shuffled test split | 4000 | `fanout_lag_n64_sync_cap20_cnn`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n64_sync_cnn`, `fanout_lift_n64_sync_cnn_gsm8kset_x5.1`, `fanout_lag_n48_sync_cap20_cnn` |
-| `s13_cnn_smoke`, the same four settings on GSM8K | 4000 | `fanout_lag_n64_sync_cap20`, `fanout_fcfs_depth0_n64_sync`, `fanout_lift_n64_sync_x5.1`, `fanout_lag_n48_sync_cap20` |
-| `s13_fanout_smoke` | 3900 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_dynsmoke`, `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_mixed`, `fanout_lag_n40_sync_cap20_stallfix_late20` |
+| Stage | Jobs | Seeds | Tags, without the seed |
+|---|---|---|---|
+| `s13_trace` | 5 | 3911 to 3915 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_add-k0.3half-stallfix-ratio_dyn510`, `fanout_lag_n64_sync_cap20_dyn510`, `fanout_beta1_n64_sync_betatuned_joinwarm3s_dyn510` |
+| `s13_rtt200` | 1 | 3921 to 3923 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n32_sync_cap20_rtt200`, `fanout_fcfs_depth4_n32_sync_rtt200`, `fanout_beta1_n32_sync_betatuned3.5e5_rtt200` |
+| `s13_cnn_fanout`, N = 48 | 5 | 4001 to 4005 | `fanout_lag_n48_sync_cap20_cnn`, `fanout_lag_n48_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n48_sync_cnn`, `fanout_lift_n48_sync_cnn_gsm8kset_x5.8`, `fanout_lift_n48_sync_cnn_x4` |
+| `s13_cnn_fanout`, N = 64 | the same | 4001 to 4005 | `fanout_lag_n64_sync_cap20_cnn`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n64_sync_cnn`, `fanout_lift_n64_sync_cnn_gsm8kset_x5.1`, `fanout_lift_n64_sync_cnn_x3` |
+| `s13_mixed` | 1 | 3931 to 3935 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_mixed_train_long300`, `fanout_lag_n64_sync_cap20_mixed_train_long300` |
+| `s13_steady`, N = 24 | 5 | 3941 to 3945 | `fanout_lag_n24_sync_cap20_add-k0.3half-first-stallfix-ratio`, `fanout_lag_n24_sync_cap20`, `fanout_beta1_n24_sync_betatuned1e6`, `fanout_lift_n24_sync_x22.5` |
+| `s13_steady`, N = 32 | the same | 3941 to 3945 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio`, `fanout_lag_n32_sync_cap20`, `fanout_beta1_n32_sync_betatuned1e6`, `fanout_lift_n32_sync_x13.36` |
+| `s13_steady`, N = 40 | the same | 3941 to 3945 | `fanout_lag_n40_sync_cap20_add-k0.3half-first-stallfix-ratio_train_long450`, `fanout_lag_n40_sync_cap20_train_long450`, `fanout_beta1_n40_sync_betatuned_train_long450`, `fanout_lift_n40_sync_train_x12.6` |
+| `s13_stall` | 1 | 3951 to 3953 | `fanout_lag_n40_sync_cap20_stall20never`, `fanout_lag_n40_sync_cap20_stallfix_stall20never` |
 
 | Word in a tag | Meaning |
 |---|---|
 | `add-k0.3half-first-stallfix-ratio` | the lag rule with four added parts, each named in the word. `SWITCHES` in `s8_common.py` has their settings |
+| `add-k0.3half-stallfix-ratio` | the same without the second part, first requests first |
 | `stallfix` | only the third part: a client whose request does not arrive leaves the active set |
-| `cnn`, `gsm8kset` | prompts of CNN/DailyMail; the arm keeps a value chosen for GSM8K |
-| `dynsmoke` | clients join and leave during the run |
+| `cnn`, `gsm8kset` | prompts of CNN/DailyMail, the first 1,280 articles of the shuffled test split; the arm keeps a value chosen for GSM8K |
+| `dyn510`, `joinwarm3s` | clients join and leave during the run; windowed fairness with its rule for clients that join |
 | `rtt200` | every client has a round trip of 200 ms |
 | `mixed` | the first half of the clients drafts twice as fast, the second half at half the speed |
-| `late20` | one request of client 20 comes 20 s late |
+| `train`, `long300`, `long450` | the long question list of 116 per client from the train split; a run of 300 s; a run of 450 s |
+| `betatuned`, `betatuned1e6`, `betatuned3.5e5` | windowed fairness at a scale of 6e5, 1e6 and 3.5e5 |
+| `stall20never` | in its first round after 60 s, the request of client 20 never arrives |
 
-### 7. The time of a batch with long prompts
+On CNN/DailyMail every seed gives a client the same articles, as in the earlier stages: the spread over the seeds does not contain the
+spread over articles.
 
-This step can be done at any place that has the package of `s13_cnn_smoke`, after its check has printed `overlap exit=0`. It only
-prints: no arm, no setting and no list depends on it.
-
-```bash
-bash scripts/s8/python_env_s8.sh scripts/s8/fit_price.py results/s8/packages/s8_s13_cnn_smoke_all.tar.gz
-```
-
-It prints the fixed part of a batch and the time per position on CNN/DailyMail beside those of the same settings on GSM8K. How they are
-fitted stands at the top of `fit_price.py` and was fixed before the runs. Away from the cluster, use any Python from 3.10 on that has
-numpy and pandas.
-
-### 8. Not from this commit: the comparison on CNN/DailyMail
-
-`s13_cnn_fanout` has 50 runs in five jobs, one per seed 4001 to 4005: at N = 48 and 64 the lag rule with a surplus cap of 20, the same
-with the four added parts, target-only decoding, and the target-rate controller at its target for GSM8K (5.8 and 5.1) and at a lower one
-(4 and 3). Every seed gives a client the same articles, as in the earlier stages: the spread over the seeds does not contain the spread
-over articles.
-
-### 9. For a change of the kit
+### 7. For a change of the kit
 
 `ADDED_SWITCHES` in `s8_common.py` is the only place where the contents of the added controller stand. After a change of an arm, write
 the lists again with `cnn_lists.py` and `balanced_lists.py`, and commit. `check_program_tests.py` runs the tests of the program that skip

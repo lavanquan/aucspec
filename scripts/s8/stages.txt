@@ -90,3 +90,17 @@ s13_cnn_fanout         2  fanout  05:00:00  go      s13_cnn_fanout_2A.txt   s13_
 s13_cnn_fanout         3  fanout  05:00:00  go      s13_cnn_fanout_3A.txt   s13_cnn_fanout_3B.txt
 s13_cnn_fanout         4  fanout  05:00:00  go      s13_cnn_fanout_4A.txt   s13_cnn_fanout_4B.txt
 s13_cnn_fanout         5  fanout  05:00:00  go      s13_cnn_fanout_5A.txt   s13_cnn_fanout_5B.txt
+# The added controller and its rivals, one stage per question (balanced_lists.py).
+s13_trace              1  fanout  04:00:00  go      s13_trace_1A.txt  s13_trace_1B.txt
+s13_trace              2  fanout  04:00:00  go      s13_trace_2A.txt  s13_trace_2B.txt
+s13_trace              3  fanout  04:00:00  go      s13_trace_3A.txt  s13_trace_3B.txt
+s13_trace              4  fanout  04:00:00  go      s13_trace_4A.txt  s13_trace_4B.txt
+s13_trace              5  fanout  04:00:00  go      s13_trace_5A.txt  s13_trace_5B.txt
+s13_rtt200             1  fanout  04:00:00  go      s13_rtt200_1A.txt  s13_rtt200_1B.txt
+s13_mixed              1  fanout  07:00:00  go      s13_mixed_1A.txt  s13_mixed_1B.txt
+s13_steady             1  fanout  06:00:00  go      s13_steady_1A.txt  s13_steady_1B.txt
+s13_steady             2  fanout  06:00:00  go      s13_steady_2A.txt  s13_steady_2B.txt
+s13_steady             3  fanout  06:00:00  go      s13_steady_3A.txt  s13_steady_3B.txt
+s13_steady             4  fanout  06:00:00  go      s13_steady_4A.txt  s13_steady_4B.txt
+s13_steady             5  fanout  06:00:00  go      s13_steady_5A.txt  s13_steady_5B.txt
+s13_stall              1  fanout  03:00:00  go      s13_stall_1A.txt  s13_stall_1B.txt

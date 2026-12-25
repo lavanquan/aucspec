@@ -250,17 +250,17 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (783 runs)"], r.stdout   # 720 + 4 + 9 + 50
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (891 runs)"], r.stdout   # 720 + 13 + 158
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
         assert r.returncode == 1 and r.stdout.splitlines() == [
             f"!! stages: stage {stage} cannot run: the program in legacy/src does not read lag_rule_price_profile, stall_repair",
             "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)"], r.stdout
-    r = _check(script, None)   # a check of all stages names the three and leaves them out
+    r = _check(script, None)   # a check of all stages names every new stage and leaves it out
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)", r.stdout
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
-        f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke")]
+        f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall")]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -705,6 +705,17 @@ def test_the_catalog_of_gsm8k_is_a_plain_list(cache):
         assert type(catalog) is list and len(catalog) == 20
 
 
+def population_of(rounds, cfg, folder):
+    """A population file with the standard clients of these rounds, as the usual file has them: three decimals."""
+    first = rounds.groupby("client_id", as_index=False).first()
+    _, factors = pr.client_settings(cfg)
+    path = folder / "population.csv"
+    pd.DataFrame({"client_id": first["client_id"], "rtt": first["rtt_ms"].round(3), "dfix": first["draft_fixed_latency_ms"].round(3),
+                  "tau_d": [round(1000.0 / speed * (factors[client] if factors else 1.0), 3)
+                            for client, speed in zip(first["client_id"], first["draft_tokens_per_second"])]}).to_csv(path, index=False)
+    return path
+
+
 def _run_and_pack(sim, monkeypatch, tmp_path, stage, line):
     """One list line with made-up models and articles, through the simulator and the packager: (package, tag, raw rounds file)."""
     tag = _tag(line)
@@ -717,10 +728,10 @@ def _run_and_pack(sim, monkeypatch, tmp_path, stage, line):
     monkeypatch.setattr(tk, "_FakeTarget", type("Fanout", (tk._FakeTarget,), {"verify_mode": "prefix_fanout"}))
     setattr_ = monkeypatch.setattr
     monkeypatch.setattr = lambda owner, name, value: setattr_(owner, name, dataset.load_samples if name == "load_samples" else value)
-    tk._simulate(sim, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
+    rounds = tk._simulate(sim, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
     (raw / "label.yaml").write_text(yaml.safe_dump(tk._written_for(cfg, stage, tag)), encoding="utf-8")
     dest = tmp_path / "packages"
-    assert pr.package_stage(stage, outdir, dest, stages_file=stages, lists_dir=lists) == 0
+    assert pr.package_stage(stage, outdir, dest, population_of(rounds, cfg, tmp_path), stages_file=stages, lists_dir=lists) == 0
     return tk._members(dest / f"s8_{stage}_all.tar.gz"), tag, raw / "label.csv"
 
 
@@ -828,8 +839,8 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## Two short stages"
-SHORT = (SMOKE, "s13_fanout_smoke")
+README = "## Six stages, each on its own"
+NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady")   # in the order of the README
 
 
 def _readme_commands():
@@ -840,8 +851,9 @@ def _readme_commands():
 def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
-    assert all(f"`{stage}`" in opening for stage in (*SHORT, EVAL)) and "s12" not in opening
-    assert "13 runs in two\njobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in SHORT) == 13
+    assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
+    assert "158 runs in 18 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 158
+    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 18
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -853,25 +865,28 @@ def test_the_readme_gives_the_steps_in_order():
         f"{env}preflight.py --split-rows {ROWS}",
         """bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; """
         """load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'""",
-        *(f"bash scripts/s8/submit_s8.sh {stage} go" for stage in SHORT),
+        *(f"bash scripts/s8/submit_s8.sh {stage} go" for stage in NOW),
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
-        f'{env}package_runs.py "$st" --dest "$P" --population <population file>',
-        f"{env}fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz"]
+        f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["783", *(str(len(kc.PLANNED_RUNS[stage])) for stage in SHORT)]
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["891", *(str(len(kc.PLANNED_RUNS[stage])) for stage in NOW)]
+    for stage in NOW:
+        assert re.search(rf"submit_s8.sh {stage} go .*then {len(kc.JOB_SEEDS[stage])} jobs?,", text)
 
 
-def test_the_readme_names_every_short_run_and_explains_its_words():
+def test_the_readme_names_every_run_and_explains_its_words():
     text = tk._readme_section(README)
     runs = text.index("### 6. The runs")
     table = [line for line in text[runs:text.index("### 7.")].splitlines() if line.startswith("|")]
-    named = sorted(f"{tag}_s{seed}" for line in table if line.startswith("| `s13_") for seed in [line.split("|")[2].strip()]
-                   for tag in re.findall(r"`((?:fanout|native)_\S+)`", line))
-    assert named == sorted(tag for stage in SHORT for tag in kc.PLANNED_RUNS[stage])
-    explained = {word for line in table if not line.startswith("| `s13_") for word in re.findall(r"`([^`]+)`", line.split("|")[1])}
-    assert explained == {word for stage in SHORT for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words} - {"sync", "cap20", "gs600"}
-    jobs = [str(len(kc.JOB_SEEDS[stage])) for stage in SHORT]
-    assert jobs == ["1"] * 2 and len(kc.PLANNED_RUNS[EVAL]) == 50 and "`s13_cnn_fanout` has 50 runs in five jobs" in text
+    rows, named = [line for line in table if line.startswith("| `s13_")], []
+    for line in rows:
+        first, last = map(int, line.split("|")[3].split(" to "))
+        named += [f"{tag}_s{seed}" for tag in re.findall(r"`((?:fanout|native)_\S+)`", line) for seed in range(first, last + 1)]
+        jobs = line.split("|")[2].strip()
+        assert jobs in ("the same", str(len(kc.JOB_SEEDS[re.match(r"\| `(\w+)`", line)[1]])))
+    assert sorted(named) == sorted(tag for stage in NOW for tag in kc.PLANNED_RUNS[stage])
+    explained = {word for line in table if line not in rows for word in re.findall(r"`([^`]+)`", line.split("|")[1])}
+    assert explained == {word for stage in NOW for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words} - {"sync", "cap20", "gs600"}
 
 
 def test_the_setup_check_of_the_readme_passes(kit):

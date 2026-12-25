@@ -26,6 +26,8 @@ For every line of every list in scripts/s8/stages.txt:
 * the words of a tag must be a known combination: one part of the lag rule
   (s8_common.SWITCHES) alone, or a word of the added controller; and a run of
   450 s only with the long question list.
+* a stage in PLANS or CNN_STAGES has seeds that no other stage with the same
+  verifier has.
 * a stage with the words in PROGRAM_WORDS needs a program that reads their
   options, because another one ignores them silently. While the source in
   legacy/src does not name one of them, --stage with this stage fails, and a
@@ -361,6 +363,8 @@ class Preflight:
                     self.check_jobs(stage, tags_by_job)
                 if stage in kc.PLANS or stage == kc.CNN_EVAL:
                     self.check_time_limits(stage, [j for j in jobs if j.stage == stage])
+                if stage in kc.PLANS or stage in kc.CNN_STAGES:
+                    self.check_seeds(stage)
         if self.split_rows is None:
             for model, where in self.models.items():
                 problem = weights_problem(model, os.environ.get("HF_HUB_CACHE"))
@@ -385,6 +389,13 @@ class Preflight:
             if found != [job]:
                 place = f"in job {' and '.join(found)}" if found else "in no job"
                 self.problems.add(stage, f"tag {tag} is {place}, all runs of its seed belong to job {job}")
+
+    def check_seeds(self, stage: str) -> None:
+        """A seed that another stage has gives the same links and devices again, so its runs would not be new ones."""
+        used = kc.seeds_of_other_stages(stage)
+        for seed in sorted(seed for seeds in kc.JOB_SEEDS[stage].values() for seed in seeds):
+            if seed in used:
+                self.problems.add(stage, f"seed {seed} was used before, in {used[seed]}")
 
     def check_time_limits(self, stage: str, jobs: list) -> None:
         """The planned time of the longest slot of a job is at most LIMIT_SHARE of its limit."""

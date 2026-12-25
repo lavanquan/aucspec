@@ -374,14 +374,44 @@ class Plan:
 
 
 # The stages that are planned with balanced_lists.py. A stage here also needs its jobs in stages.txt. After a change, run it.
-# The first one shows that the new parts run: no rate of it is read.
+# The first one shows that the new parts run: no rate of it is read. The planned minutes come from earlier runs at the same load.
 _LAG = ("sync", "cap20")
+
+
+def _arm(name: str, words: str, minutes: float, x: float | None = None) -> S12Arm:
+    return S12Arm(name, tuple(words.split()), x=x, minutes=minutes)
+
+
+def _lag(words: str, minutes: float) -> S12Arm:
+    return _arm("lag", f"sync cap20 {words}", minutes)
+
+
 PLANS: dict[str, Plan] = {
     "s13_fanout_smoke": Plan("fanout", {
         64: (S12Arm("lag", (*_LAG, ADDED_WORD, "dynsmoke"), minutes=15.0), S12Arm("lag", (*_LAG, ADDED_WORD, "mixed"), minutes=15.0)),
         32: (S12Arm("lag", (*_LAG, ADDED_WORD, "rtt200"), minutes=15.0),),
         40: (S12Arm("lag", (*_LAG, "stallfix", "late20"), minutes=15.0),),
     }, {"1": (3900,)}, short=True, order=(((64, 0), (40, 0)), ((32, 0), (64, 1)))),
+    # clients join and leave: 16, 48, 64, 24
+    "s13_trace": Plan("fanout", {64: (
+        _lag(f"{ADDED_WORD} dyn510", 68.0), _lag(f"{added_word('first')} dyn510", 68.0), _lag("dyn510", 68.0),
+        _arm("beta1", "sync betatuned joinwarm3s dyn510", 68.0))}, {str(k): (3910 + k,) for k in range(1, 6)}),
+    # a long round trip for every client
+    "s13_rtt200": Plan("fanout", {32: (
+        _lag(f"{ADDED_WORD} rtt200", 22.0), _lag("rtt200", 22.0), _arm("fcfs_depth4", "sync rtt200", 22.0),
+        _arm("beta1", "sync betatuned3.5e5 rtt200", 22.0))}, {"1": (3921, 3922, 3923)}),
+    # fast and slow devices, 300 s
+    "s13_mixed": Plan("fanout", {64: (_lag(f"{ADDED_WORD} mixed train long300", 48.0), _lag("mixed train long300", 48.0))},
+                      {"1": (3931, 3932, 3933, 3934, 3935)}),
+    # steady loads; at N = 40 three arms run for 450 s, and all four have the long question list
+    "s13_steady": Plan("fanout", {
+        24: (_lag(ADDED_WORD, 18.0), _lag("", 18.0), _arm("beta1", "sync betatuned1e6", 18.0), _arm("lift", "sync", 18.0, x=22.5)),
+        32: (_lag(ADDED_WORD, 22.0), _lag("", 22.0), _arm("beta1", "sync betatuned1e6", 22.0), _arm("lift", "sync", 22.0, x=13.36)),
+        40: (_lag(f"{ADDED_WORD} train long450", 59.0), _lag("train long450", 59.0), _arm("beta1", "sync betatuned train long450", 59.0),
+             _arm("lift", "sync train", 24.0, x=12.6)),
+    }, {str(k): (3940 + k,) for k in range(1, 6)}),
+    # a client that never comes back
+    "s13_stall": Plan("fanout", {40: (_lag("stall20never", 24.0), _lag("stallfix stall20never", 24.0))}, {"1": (3951, 3952, 3953)}),
 }
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3
@@ -610,6 +640,17 @@ STAGE_TAGS = {
 }
 # Config file of an agreement run, by the word in its tag
 AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
+
+
+def seeds_of_other_stages(stage: str) -> dict[int, str]:
+    """Seed -> a stage that has it already, over all other stages with the same verifier. A stage without its tags in STAGE_TAGS has the
+    seeds 1, 2 and 3."""
+    out = dict.fromkeys((1, 2, 3), "the first stages")
+    for other, tags in STAGE_TAGS.items():
+        if other != stage:
+            out |= {int(tag.rsplit("_s", 1)[1]): other for tag in tags if tag.startswith(f"{stage_mode(stage)}_")}
+    return out
+
 
 _WORDS = "|".join(map(re.escape, VARIANTS))
 TAG_RE = re.compile(
