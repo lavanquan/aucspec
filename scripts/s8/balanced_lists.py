@@ -125,7 +125,7 @@ def _cost(plan: kc.Plan, jobs: dict[str, list[Block]], seeds: int, longest: floa
 def balanced_order(plan: kc.Plan, search_seed: int = 1) -> dict[str, list[Block]]:
     """job -> one block per seed."""
     if plan.order is not None:
-        jobs = {job: [tuple(map(list, plan.order)) for _ in seeds] for job, seeds in plan.job_seeds.items()}
+        jobs = {job: [tuple(map(list, plan.order[::-1] if k % 2 else plan.order)) for k in range(len(seeds))] for job, seeds in plan.job_seeds.items()}
         broken = [rule for rule in broken_rules(plan, jobs) if "every run once" in rule]
         if broken:
             raise NoOrder("; ".join(broken))
@@ -176,10 +176,10 @@ def balanced_order(plan: kc.Plan, search_seed: int = 1) -> dict[str, list[Block]
 
 
 def stage_lists(reference: dict[str, list[str]], stage: str, plan: kc.Plan) -> dict[str, str]:
-    """File name -> content. A slot without a run has no file, and a - in its place in stages.txt."""
+    """File name -> content."""
     return {f"{stage}_{job}{name}.txt": "".join(s12_lists.format_line(reference, stage, n, plan.arms[n][k], seed) + "\n"
                                                for seed, block in zip(plan.job_seeds[job], blocks, strict=True) for n, k in block[slot])
-            for job, blocks in balanced_order(plan).items() for slot, name in enumerate("AB") if any(block[slot] for block in blocks)}
+            for job, blocks in balanced_order(plan).items() for slot, name in enumerate("AB")}
 
 
 def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:

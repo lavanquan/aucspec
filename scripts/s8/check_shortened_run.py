@@ -1,14 +1,13 @@
-"""Five checks of the short run in which the batch rule may shorten drafts (controller.lag_rule_shorten_to_fit). No GPU.
+"""Five checks of each short run in which the batch rule may shorten drafts (controller.lag_rule_shorten_to_fit). No GPU.
 
   bash scripts/s8/python_env_s8.sh scripts/s8/check_shortened_run.py results/s8/packages/s8_s13_shorten_smoke_all.tar.gz
 
-It reads the package and unpacks nothing to the disk. Away from the cluster, any Python from 3.10 on with numpy, pandas and pyyaml can run
-it, from the commit of the run. One line per check, with PASS, FAIL or NO EVIDENCE:
+It reads the package with both runs of the stage and unpacks nothing to the disk. Away from the cluster, any Python from 3.10 on with numpy, pandas and pyyaml can run
+it, from the commit of the runs. One line per check of each run, with PASS, FAIL or NO EVIDENCE:
 
 1. The run ended without an error, and the packager found no problem. The package was made by the packager of this commit, which refuses a
    round that accepted more tokens than were verified.
-2. At least MIN_SHORTENED batches were shortened. With fewer, the run shows nothing about the rule: NO EVIDENCE, and the run has to be
-   repeated at a fuller load.
+2. At least MIN_SHORTENED batches were shortened. With fewer, the run shows nothing about the rule: NO EVIDENCE.
 3. No round accepted more tokens than were verified, and the positions of every batch add up to its logged cost and to the token budget
    at most. A shortened batch has exactly the budget.
 4. The shortened batches take the time that the price profile of the run gives for their verified positions, as the other full batches
@@ -19,8 +18,10 @@ it, from the commit of the run. One line per check, with PASS, FAIL or NO EVIDEN
    from the logged requests, with the rule on. The surplus cap makes the state depend on the order of receipts and depth choices, so
    every depth choice of the run must also be found again with its logged lag, to SAME_LAG tokens.
 
-The run passes if all five pass. Exit codes: 0 all five pass; 1 a check fails; 2 no check fails, but at least one has no evidence; 3 the
-package cannot be read.
+A run passes if all five checks pass, it fails if one check fails, and otherwise it has no evidence. The stage passes if at least one run
+passes and no run fails; a run without evidence does not stop the other. If no run fails and none passes, the stage has no evidence. A run
+that is not in the package, or that cannot be read, fails: nobody can say that it has no fault. Exit codes: 0 the stage passes; 1 a run
+fails; 2 no evidence; 3 the package cannot be read, or holds a run that is not of the stage.
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ Row = dict[str, Any]
 
 
 class CannotRead(ValueError):
-    """The package does not hold one run that can be checked."""
+    """The package, or a run in it, does not hold what the checks read."""
 
 
 class NoReplay(ValueError):
@@ -79,25 +80,34 @@ class Run:
     rounds: pd.DataFrame
 
 
-def read_package(path: Path) -> Run:
-    """The only run of the package."""
+def read_package(path: Path) -> dict[str, dict[str, bytes]]:
+    """Tag -> name -> content of the files of every run in the package. It must hold no run of another stage. The packager also puts folders
+    with the output of the jobs into it: a folder is a run if it has the name of one or a sanity.txt."""
+    folders: dict[str, dict[str, bytes]] = defaultdict(dict)
     with tarfile.open(path) as tar:
-        members = {m.name: m for m in tar.getmembers() if m.isfile()}
-        tags = sorted({parts[1] for parts in (name.split("/") for name in members) if len(parts) == 3 and parts[2] == "sanity.txt"})
-        if len(tags) != 1:
-            raise CannotRead(f"{len(tags)} runs in the package, expected one")
+        for member in tar.getmembers():
+            parts = member.name.split("/")
+            if member.isfile() and len(parts) == 3:
+                if parts[2] in folders[parts[1]]:
+                    raise CannotRead(f"{member.name} is twice in the package")
+                folders[parts[1]][parts[2]] = tar.extractfile(member).read()
+    runs = {name: files for name, files in folders.items() if name in kc.STAGE_TAGS[STAGE] or "sanity.txt" in files}
+    other = sorted(set(runs) - kc.STAGE_TAGS[STAGE])
+    if other or not runs:
+        raise CannotRead(f"{other[0]} is not a run of {STAGE}" if other else "there is no run in the package")
+    return runs
 
-        def read(name: str) -> bytes:
-            found = [m for key, m in members.items() if key.split("/")[1:] == [tags[0], name]]
-            if len(found) != 1:
-                raise CannotRead(f"{name} is not in the package")
-            return tar.extractfile(found[0]).read()
 
-        def keyvalues(name: str) -> dict[str, str]:
-            return dict(line.split("=", 1) for line in read(name).decode("utf-8").splitlines() if "=" in line)
+def read_run(tag: str, files: dict[str, bytes]) -> Run:
+    missing = [name for name in ("sanity.txt", "run.meta", "run.yaml", "summary.json", "rounds_reduced.csv.gz") if name not in files]
+    if missing:
+        raise CannotRead(f"{', '.join(missing)} not in the package" if files else "the run is not in the package")
 
-        return Run(tags[0], keyvalues("sanity.txt"), keyvalues("run.meta"), yaml.safe_load(read("run.yaml")), json.loads(read("summary.json")),
-                   pr.read_raw_rounds(io.BytesIO(gzip.decompress(read("rounds_reduced.csv.gz")))))
+    def keyvalues(name: str) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in files[name].decode("utf-8").splitlines() if "=" in line)
+
+    return Run(tag, keyvalues("sanity.txt"), keyvalues("run.meta"), yaml.safe_load(files["run.yaml"]), json.loads(files["summary.json"]),
+               pr.read_raw_rounds(io.BytesIO(gzip.decompress(files["rounds_reduced.csv.gz"]))))
 
 
 # --- checks 1 to 4 -------------------------------------------------------------------------------------------------------
@@ -352,24 +362,46 @@ def check(run: Run, packager: str) -> list[Result]:
     return [check_run(run, packager), check_number(batches), check_positions(run, batches), check_times(run, batches), check_replay(run)]
 
 
+def check_files(tag: str, files: dict[str, bytes], packager: str) -> list[Result]:
+    """The five results of one run. A run that cannot be read fails, and does not stop the check of the other."""
+    try:
+        return check(read_run(tag, files), packager)
+    except (OSError, EOFError, zlib.error, yaml.YAMLError, ValueError, KeyError, TypeError) as exc:
+        reason = str(exc) if isinstance(exc, CannotRead) else f"{type(exc).__name__}: {exc}"
+        return [(FAIL, f"the run cannot be checked: {reason}"), *[(NONE, "the run cannot be checked")] * 4]
+
+
+def verdict_of_run(results: list[Result]) -> str:
+    words = [word for word, _ in results]
+    return FAIL if FAIL in words else NONE if NONE in words else PASS
+
+
+def verdict_of_stage(runs: list[str]) -> str:
+    """One run that passes is enough, if no run fails."""
+    return FAIL if FAIL in runs else PASS if PASS in runs else NONE
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("package", type=Path, help=f"s8_{STAGE}_all.tar.gz")
     args = ap.parse_args(argv)
     try:
-        run = read_package(args.package)
-        if run.tag not in kc.STAGE_TAGS[STAGE]:
-            raise CannotRead(f"{run.tag} is not the run of {STAGE}")
-        results = check(run, pr._sha256(HERE / "package_runs.py"))
-    except (OSError, EOFError, zlib.error, tarfile.TarError, yaml.YAMLError, ValueError, KeyError) as exc:
+        package = read_package(args.package)
+    except (OSError, EOFError, zlib.error, tarfile.TarError, CannotRead) as exc:
         print(f"!! the package cannot be checked: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 3
-    for number, (word, reason) in enumerate(results, 1):
-        print(f"{number}. {word}: {reason}")
-    words = [word for word, _ in results]
-    verdict = FAIL if FAIL in words else NONE if NONE in words else PASS
-    print({PASS: "RUN OK: all five checks pass", FAIL: "RUN NOT OK: at least one check fails",
-           NONE: "NO EVIDENCE: no check fails, but the run does not show enough; it has to be repeated at a fuller load"}[verdict])
+    packager, runs = pr._sha256(HERE / "package_runs.py"), []
+    for tag in sorted(kc.STAGE_TAGS[STAGE]):
+        results = check_files(tag, package.get(tag, {}), packager)
+        runs.append(verdict_of_run(results))
+        print(tag)
+        for number, (word, reason) in enumerate(results, 1):
+            print(f"{number}. {word}: {reason}")
+        print(f"run: {runs[-1]}\n")
+    verdict = verdict_of_stage(runs)
+    print(f"stage: {verdict}, " + {
+        PASS: f"{runs.count(PASS)} of {len(runs)} runs pass and none fails", FAIL: f"{runs.count(FAIL)} of {len(runs)} runs fail",
+        NONE: "no run fails, but none shows enough; the stage has to be repeated at a fuller load"}[verdict])
     return {PASS: 0, FAIL: 1, NONE: 2}[verdict]
 
 

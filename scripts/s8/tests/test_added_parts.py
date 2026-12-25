@@ -90,7 +90,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (900 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (901 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -101,7 +101,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
                 changed += 1
             else:
                 assert a == b
-    assert changed == 11 + 3 + 10 + 5 + 5 + 15 + 1
+    assert changed == 11 + 3 + 10 + 5 + 5 + 15 + 2
 
 
 def test_one_more_part_needs_two_entries(kit):  # noqa: F811
@@ -169,7 +169,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 41 list files (143 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 42 list files (144 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 
@@ -289,11 +289,11 @@ def test_the_runs_of_the_main_stages(stage):
             assert order == sorted(order)
 
 
-def test_the_main_stages_the_articles_and_the_short_run_are_167_runs_in_20_jobs(kit):  # noqa: F811
+def test_the_main_stages_the_articles_and_the_short_runs_are_168_runs_in_20_jobs(kit):  # noqa: F811
     stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall", "s13_shorten_smoke"]
     assert set(stages) == {*MAIN, "s13_cnn_fanout", "s13_shorten_smoke"} and sum(j.stage in stages for j in kc.read_stages()) == 20
     r = kit()("preflight.py", "--split-rows", ROWS, *(word for stage in stages for word in ("--stage", stage)))
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (167 runs)"], r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (168 runs)"], r.stdout
 
 
 def test_the_long_runs_of_a_seed_are_in_both_slots():
@@ -394,19 +394,19 @@ def test_the_settings_of_the_short_stage():
         assert a["experiment.stop_at_measurement_end"] is True     # a late request needs it
 
 
-def test_the_run_with_shortened_drafts(kit):  # noqa: F811
-    """One run in one slot. Its settings are those of the first short run with clients that join, and only the batch rule and the seed are
-    new."""
-    tag = f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s3961"
+def test_the_runs_with_shortened_drafts(kit):  # noqa: F811
+    """Two seeds side by side, one in each slot. Their settings are those of the first short run with clients that join, and only the
+    batch rule and the seed are new."""
+    tags = [f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s{seed}" for seed in (3961, 3962)]
     assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in kc.read_stages() if j.stage == "s13_shorten_smoke"] == [
-        ("1", "fanout", "01:00:00", "go", "s13_shorten_smoke_1A.txt", None)]
-    assert [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / "s13_shorten_smoke_1A.txt")] == [tag]
-    assert [path.name for path in kc.LISTS_DIR.glob("s13_shorten_smoke_*")] == ["s13_shorten_smoke_1A.txt"]   # no empty list
-    new, old = (pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(name)[2])) for name in (tag, SMOKES["s13_fanout_smoke", "A"][0]))
-    assert {key for key in new | old if new.get(key) != old.get(key)} == {"simulation.seed", "simulation.output_csv"} | SHORTEN
-    assert new["controller.lag_rule_shorten_to_fit"] is True
+        ("1", "fanout", "01:00:00", "go", "s13_shorten_smoke_1A.txt", "s13_shorten_smoke_1B.txt")]
+    assert _tags_of_slots("s13_shorten_smoke", 1) == [[tag] for tag in tags]
+    for tag in tags:
+        new, old = (pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(name)[2])) for name in (tag, SMOKES["s13_fanout_smoke", "A"][0]))
+        assert {key for key in new | old if new.get(key) != old.get(key)} == {"simulation.seed", "simulation.output_csv"} | SHORTEN
+        assert new["controller.lag_rule_shorten_to_fit"] is True and new["simulation.seed"] == int(tag[-4:])
     r = kit()("preflight.py", "--split-rows", ROWS, "--stage", "s13_shorten_smoke")
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1 runs)"], r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (2 runs)"], r.stdout
 
 
 def test_the_late_request_lies_inside_the_short_window():

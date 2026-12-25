@@ -127,8 +127,8 @@ CNN_DATASET = {
 # ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
 # per request and per position, measured on GSM8K under the fan-out verifier.
 # shorten: some drafts lose their last token if all waiting requests then fit into the batch and it gives at least as many expected
-# tokens per ms of the same profile; the program takes it only with ratio. One short
-# stage has it, with all parts of the added controller.
+# tokens per ms of the same profile; the program takes it only with ratio. One stage of
+# two short runs has it, with all parts of the added controller.
 # For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
 # package_runs.py its option to REPORTED_OPTIONS, and to OPTION_COLUMNS if it writes columns. Then run cnn_lists.py and
 # balanced_lists.py.
@@ -380,7 +380,8 @@ S12_ARMS = {
 @dataclass(frozen=True)
 class Plan:
     """A stage whose lists balanced_lists.py writes. arms: by load, with the same arms at the same places for every load. order: the runs
-    (load, place) of slots A and B, written by hand for a stage whose runs are not compared with each other."""
+    (load, place) of slots A and B, written by hand for a stage whose runs are not compared with each other. Every second seed of a job has
+    the two slots exchanged."""
     mode: str
     arms: dict[int, tuple[S12Arm, ...]]
     job_seeds: dict[str, tuple[int, ...]]   # all runs of a seed are in one job
@@ -428,9 +429,9 @@ PLANS: dict[str, Plan] = {
     }, {str(k): (3940 + k,) for k in range(1, 6)}),
     # a client that never comes back
     "s13_stall": Plan("fanout", {40: (_lag("stall20never", 24.0), _lag("stallfix stall20never", 24.0))}, {"1": (3951, 3952, 3953)}),
-    # the added controller with the batch rule that shortens drafts, in the condition of the first stage with clients that join: one run,
-    # which check_shortened_run.py reads
-    SHORTEN_SMOKE: Plan("fanout", {64: (_lag(f"{SHORTEN_WORD} dynsmoke", 15.0),)}, {"1": (3961,)}, short=True, order=(((64, 0),), ())),
+    # the added controller with the batch rule that shortens drafts, in the condition of the first stage with clients that join: two
+    # seeds, one in each slot. check_shortened_run.py reads them
+    SHORTEN_SMOKE: Plan("fanout", {64: (_lag(f"{SHORTEN_WORD} dynsmoke", 15.0),)}, {"1": (3961, 3962)}, short=True, order=(((64, 0),), ())),
 }
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3

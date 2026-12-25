@@ -1,6 +1,6 @@
 # s8 runs: launch kit
 
-This branch, `s13-wait`, has seven stages with 167 runs in 20 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
+This branch, `s13-wait`, has seven stages with 168 runs in 20 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
 `s13_steady` and `s13_shorten_smoke`. **Each is sent on its own: run only the stages that the message names, from the commit that it
 names, and only after a go message.** Only one of them may be started from this commit, see section 2. Two more stages, both with short
 runs, belong to an earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the
@@ -8,8 +8,8 @@ first section is the README of earlier branches, kept for their stages.
 
 ## Seven stages, each on its own
 
-Each job has two slots of four GPUs; the only job of `s13_shorten_smoke` uses one of them. Each stage has jobs, folders and a package of
-its own, so the stages do not touch each other or the jobs of another branch. All jobs may run at the same time.
+Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
+jobs of another branch. All jobs may run at the same time.
 
 ### 1. Setup (once for each commit): a worktree of its own, in a new shell
 
@@ -24,7 +24,7 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (900 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (901 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
@@ -46,7 +46,7 @@ Only `s13_shorten_smoke` is started from this commit. The other six stages are i
 started from the commit that its own message names.
 
 ```bash
-bash scripts/s8/submit_s8.sh s13_shorten_smoke go   # PREFLIGHT OK (1 runs), then 1 job, about 15 min
+bash scripts/s8/submit_s8.sh s13_shorten_smoke go   # PREFLIGHT OK (2 runs), then 1 job, about 15 min
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -103,7 +103,7 @@ with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 | `s13_steady`, N = 32 | the same | 3941 to 3945 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio`, `fanout_lag_n32_sync_cap20`, `fanout_beta1_n32_sync_betatuned1e6`, `fanout_lift_n32_sync_x13.36` |
 | `s13_steady`, N = 40 | the same | 3941 to 3945 | `fanout_lag_n40_sync_cap20_add-k0.3half-first-stallfix-ratio_train_long450`, `fanout_lag_n40_sync_cap20_train_long450`, `fanout_beta1_n40_sync_betatuned_train_long450`, `fanout_lift_n40_sync_train_x12.6` |
 | `s13_stall` | 1 | 3951 to 3953 | `fanout_lag_n40_sync_cap20_stall20never`, `fanout_lag_n40_sync_cap20_stallfix_stall20never` |
-| `s13_shorten_smoke` | 1 | 3961 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio-shorten_dynsmoke` |
+| `s13_shorten_smoke` | 1 | 3961 to 3962 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio-shorten_dynsmoke` |
 
 | Word in a tag | Meaning |
 |---|---|
@@ -126,8 +126,15 @@ with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 rejections, acceptance or verified positions from these runs must use `gamma - lag_shorten_own_dropped` in place of `gamma`. The columns
 `lag_shorten_acted` and `lag_shorten_dropped` are of the whole batch.
 
-`s13_shorten_smoke` only shows that this part works, and no rate of it is read. `check_shortened_run.py` reads its package and prints PASS,
-FAIL or NO EVIDENCE for each of five checks. It is run away from the cluster, on the package that was sent.
+**What `s13_shorten_smoke` has to show.** The stage only shows that this part works, and no rate of it is read. `check_shortened_run.py`
+reads its package, away from the cluster, and prints PASS, FAIL or NO EVIDENCE for each of five checks of each run. This rule was written
+before the first run:
+
+- A run passes if all five checks pass. It fails if one check fails. Otherwise it has no evidence: with fewer than 10 shortened batches,
+  or with too few batches to compare their times.
+- The stage passes if at least one run passes and no run fails. A run without evidence does not stop the other.
+- If no run fails and none passes, the stage has no evidence, and it does not pass.
+- A run that is not in the package, or that cannot be read, counts as a run that fails.
 
 On CNN/DailyMail every seed gives a client the same articles, as in the earlier stages: the spread over the seeds does not contain the
 spread over articles.

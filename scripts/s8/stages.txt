@@ -105,5 +105,5 @@ s13_steady             3  fanout  06:00:00  go      s13_steady_3A.txt  s13_stead
 s13_steady             4  fanout  06:00:00  go      s13_steady_4A.txt  s13_steady_4B.txt
 s13_steady             5  fanout  06:00:00  go      s13_steady_5A.txt  s13_steady_5B.txt
 s13_stall              1  fanout  03:00:00  go      s13_stall_1A.txt  s13_stall_1B.txt
-# One short run of the batch rule that shortens drafts, on one half of the node. check_shortened_run.py reads its package.
-s13_shorten_smoke      1  fanout  01:00:00  go      s13_shorten_smoke_1A.txt  -
+# Two short runs of the batch rule that shortens drafts, side by side. check_shortened_run.py reads their package.
+s13_shorten_smoke      1  fanout  01:00:00  go      s13_shorten_smoke_1A.txt  s13_shorten_smoke_1B.txt

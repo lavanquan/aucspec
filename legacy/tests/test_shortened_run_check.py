@@ -1,6 +1,6 @@
 """scripts/s8/check_shortened_run.py and the check of the packager, on whole runs of the program with controller.lag_rule_shorten_to_fit.
 
-The run has the settings of the short GPU run of this option, 64 clients of which some join and leave, but a budget of 90 positions, so
+The runs have the settings of the short GPU runs of this option, 64 clients of which some join and leave, but a budget of 90 positions, so
 that the rule acts more often. Fixed formulas and random numbers of a fixed seed stand in for the two models.
 """
 
@@ -33,7 +33,7 @@ from edge_specsim.models import VerificationResult  # noqa: E402
 from edge_specsim.verification_queue import VerificationRequest  # noqa: E402
 
 PASS, FAIL, NONE = check.PASS, check.FAIL, check.NONE
-TAG = next(iter(check.kc.STAGE_TAGS[check.STAGE]))
+TAGS = sorted(check.kc.STAGE_TAGS[check.STAGE])
 PROFILE = {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}
 SANITY = {"exit": "0", "problems": "none", "missing_columns": "none", "tree_clean": "yes", "shorten_to_fit": "True", "packager_sha256": "a1"}
 
@@ -76,13 +76,19 @@ def _run(folder, seed=1, budget=90, **parts):
         patch.setattr(program, "_Target", _target(seed))
         sim = program._run(program._simulator(patch, folder, "lag_rule", change=settings))
     text = pd.DataFrame(sim.records).to_csv(index=False)
-    return check.Run(TAG, dict(SANITY), {"exit": "0"}, sim.cfg, json.loads((folder / "run_artifacts" / "summary.json").read_text()),
+    return check.Run(TAGS[0], dict(SANITY), {"exit": "0"}, sim.cfg, json.loads((folder / "run_artifacts" / "summary.json").read_text()),
                      pr.read_raw_rounds(io.StringIO(text)))
 
 
 @pytest.fixture(scope="module")
 def good(tmp_path_factory):
     return _run(tmp_path_factory.mktemp("good"))
+
+
+@pytest.fixture(scope="module")
+def without(tmp_path_factory):
+    """A budget that is never full."""
+    return _run(tmp_path_factory.mktemp("without"), budget=200)
 
 
 def _words(run):
@@ -130,9 +136,9 @@ def test_a_server_that_verifies_whole_drafts_and_charges_the_shorter_ones(tmp_pa
     assert (word, reason) == (FAIL, f"{over} rounds accepted more tokens than were verified")
 
 
-def test_too_few_shortened_batches_are_no_evidence(tmp_path):
-    """A budget that is never full: no check fails, and the run does not pass."""
-    run = _run(tmp_path, budget=200)
+def test_too_few_shortened_batches_are_no_evidence(without):
+    """No check fails, and the run does not pass."""
+    run = without
     assert _words(run) == [PASS, NONE, PASS, NONE, PASS]
     batches = check.batches_of(run.rounds)
     assert check.check_number(batches)[1].startswith(f"0 of {len(batches)} batches were shortened and lost 0 tokens")
@@ -200,47 +206,77 @@ def test_a_log_without_one_round_cannot_be_replayed(good):
     assert word == FAIL and ("so the log does not hold every round" in reason or "were not found again" in reason)
 
 
-# --- the package ---------------------------------------------------------------------------------------------------------
+# --- the package and the stage -------------------------------------------------------------------------------------------
 
-def _package(path, run, tags=(TAG,), leave_out=""):
-    files = {"sanity.txt": "".join(f"{k}={v}\n" for k, v in run.sanity.items()).encode(), "run.meta": b"exit=0\n",
-             "run.yaml": yaml.safe_dump(run.cfg).encode(), "summary.json": json.dumps(run.summary).encode(),
-             "rounds_reduced.csv.gz": gzip.compress(run.rounds.to_csv(index=False).encode())}
+def _files(run):
+    """The files of a run in the package, made by the packager of this commit."""
+    sanity = {**run.sanity, "packager_sha256": pr._sha256(KIT / "package_runs.py")}
+    return {"sanity.txt": "".join(f"{k}={v}\n" for k, v in sanity.items()).encode(), "run.meta": b"exit=0\n",
+            "run.yaml": yaml.safe_dump(run.cfg).encode(), "summary.json": json.dumps(run.summary).encode(),
+            "rounds_reduced.csv.gz": gzip.compress(run.rounds.to_csv(index=False).encode())}
+
+
+def _package(path, *runs):
+    """runs: (tag, files). Like the packager, it adds the output of the jobs in two folders of their own."""
+    beside = (("jobs", {"s13_shorten_smoke_1_7.out": b""}), ("logs", {"run_meta_7_A.txt": b"", "run_meta_7_B.txt": b""}))
     with tarfile.open(path, "w:gz") as tar:
-        for tag in tags:
+        for tag, files in (*runs, *beside):
             for name, content in files.items():
-                if name != leave_out:
-                    member = tarfile.TarInfo(f"s8_{check.STAGE}_all/{tag}/{name}")
-                    member.size = len(content)
-                    tar.addfile(member, io.BytesIO(content))
+                member = tarfile.TarInfo(f"s8_{check.STAGE}_all/{tag}/{name}")
+                member.size = len(content)
+                tar.addfile(member, io.BytesIO(content))
     return str(path)
 
 
-def test_the_lines_and_the_exit_codes(good, tmp_path, capsys):
-    ours = dataclasses.replace(good, sanity={**SANITY, "packager_sha256": pr._sha256(KIT / "package_runs.py")})
-    assert check.main([_package(tmp_path / "a.tar.gz", ours)]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert [line.split(":")[0] for line in lines] == [*(f"{k}. PASS" for k in range(1, 6)), "RUN OK"]
-    assert check.main([_package(tmp_path / "b.tar.gz", good)]) == 1    # made by another packager
-    assert capsys.readouterr().out.splitlines()[-1] == "RUN NOT OK: at least one check fails"
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(check, "MIN_SHORTENED", 1000)
-        assert check.main([_package(tmp_path / "c.tar.gz", ours)]) == 2
-    out = capsys.readouterr().out.splitlines()
-    assert out[1].startswith("2. NO EVIDENCE: ") and out[-1].startswith("NO EVIDENCE: ")
+@pytest.fixture(scope="module")
+def kinds(good, without):
+    """Files of a run that passes, of one without evidence, of one with a FAIL in check 1 only, and of runs that cannot be read."""
+    files = _files(good)
+    failed = files | {"sanity.txt": files["sanity.txt"].replace(b"problems=none", b"problems=late_drafts")}
+    return {PASS: files, NONE: _files(without), FAIL: failed, "absent": None, "no summary": {k: v for k, v in files.items() if k != "summary.json"},
+            "damaged": files | {"rounds_reduced.csv.gz": files["rounds_reduced.csv.gz"][:-900]}}
 
 
-def test_a_package_that_cannot_be_checked(good, tmp_path, capsys):
-    other = TAG.replace("s3961", "s3962")
-    for name, tags, leave_out, reason in (("a", (), "", "0 runs in the package"), ("b", (TAG, other), "", "2 runs in the package"),
-                                          ("c", (other,), "", f"{other} is not the run of"), ("d", (TAG,), "summary.json", "summary.json is not in")):
-        assert check.main([_package(tmp_path / name, good, tags, leave_out)]) == 3
+@pytest.mark.parametrize("first, second, stage, code", [
+    (PASS, PASS, PASS, 0), (PASS, NONE, PASS, 0), (NONE, PASS, PASS, 0),
+    (PASS, FAIL, FAIL, 1), (FAIL, PASS, FAIL, 1), (NONE, FAIL, FAIL, 1), (NONE, NONE, NONE, 2),
+    (PASS, "absent", FAIL, 1), ("no summary", PASS, FAIL, 1), (PASS, "damaged", FAIL, 1)])
+def test_the_stage(kinds, tmp_path, capsys, first, second, stage, code):
+    """One run that passes is enough if no run fails. A run that fails, or two runs without evidence, must not pass."""
+    package = _package(tmp_path / "a.tar.gz", *((tag, kinds[kind]) for tag, kind in zip(TAGS, (first, second)) if kinds[kind] is not None))
+    assert check.main([package]) == code
+    *runs, last = capsys.readouterr().out.strip().split("\n\n")
+    assert last.startswith(f"stage: {stage}, ") and len(runs) == 2
+    for tag, kind, text in zip(TAGS, (first, second), runs, strict=True):
+        lines = text.splitlines()
+        assert lines[0] == tag and [line.split(".")[0] for line in lines[1:6]] == list("12345") and len(lines) == 7
+        words = [line.split(". ")[1].split(":")[0] for line in lines[1:6]]
+        assert (words, lines[6]) == {
+            PASS: ([PASS] * 5, "run: PASS"), NONE: ([PASS, NONE, PASS, NONE, PASS], "run: NO EVIDENCE"),
+            FAIL: ([FAIL, PASS, PASS, PASS, PASS], "run: FAIL")}.get(kind, ([FAIL, NONE, NONE, NONE, NONE], "run: FAIL")), text
+
+
+def test_a_run_that_cannot_be_read_says_why(kinds):
+    assert check.check_files(TAGS[0], {}, "a1")[0] == (FAIL, "the run cannot be checked: the run is not in the package")
+    assert check.check_files(TAGS[0], kinds["no summary"], "a1")[0] == (FAIL, "the run cannot be checked: summary.json not in the package")
+    rounds = gzip.decompress(kinds[PASS]["rounds_reduced.csv.gz"]).replace(b"lag_shorten_own_dropped", b"other", 1)
+    word, reason = check.check_files(TAGS[0], kinds[PASS] | {"rounds_reduced.csv.gz": gzip.compress(rounds)}, "a1")[0]
+    assert word == FAIL and "lag_shorten_own_dropped" in reason
+
+
+def test_a_package_that_cannot_be_checked(tmp_path, capsys):
+    files = {"sanity.txt": b"exit=0\n"}
+    other = TAGS[0].replace("s3961", "s3963")
+    for name, runs, reason in (("a", (), "there is no run in the package"), ("b", ((TAGS[0], files), (other, files)), f"{other} is not a run of"),
+                               ("c", ((TAGS[0], files), (TAGS[0], files)), "is twice in the package")):
+        assert check.main([_package(tmp_path / name, *runs)]) == 3
         assert reason in capsys.readouterr().err
     (tmp_path / "e").write_bytes(b"no archive")
     assert check.main([str(tmp_path / "e")]) == 3 and check.main([str(tmp_path / "f")]) == 3
 
 
-def test_the_run_is_that_of_the_first_stage_with_clients_that_join():
-    """The same controller parts, load, events and length; the batch rule and the seed are what is new."""
+def test_the_runs_are_that_of_the_first_stage_with_clients_that_join():
+    """The same controller parts, load, events and length; the batch rule and the seeds are what is new."""
     old = next(tag for tag in check.kc.STAGE_TAGS["s13_fanout_smoke"] if "dynsmoke" in tag)
-    assert TAG == old.replace(check.kc.ADDED_WORD, check.kc.SHORTEN_WORD).replace("_s3900", "_s3961")
+    new = old.replace(check.kc.ADDED_WORD, check.kc.SHORTEN_WORD)
+    assert TAGS == [new.replace("_s3900", "_s3961"), new.replace("_s3900", "_s3962")]
