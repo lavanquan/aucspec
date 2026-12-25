@@ -210,7 +210,11 @@ S11_EVAL_STAGES = (
 # verifier, fixed depths under the fan-out verifier. They are also in S11_STAGES, because package_runs.py and the general
 # checks treat them as the stages with the same arms.
 S12_LIMITS, S12_DEPTHS = "s12_limits_native64", "s12_depths_fanout"
-S12_STAGES = (S12_LIMITS, S12_DEPTHS)
+# Two stages of the same kind, one per load, independent of each other: the depth set 0 to 8 for every arm under the native verifier.
+S14_N128, S14_N64 = "s14_native128", "s14_native64"
+S14_STAGES = (S14_N128, S14_N64)
+S12_STAGES = (S12_LIMITS, S12_DEPTHS) + S14_STAGES
+S12_NATIVE_STAGES = (S12_LIMITS,) + S14_STAGES
 S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES + S12_STAGES
 S11_SMOKE_SEEDS = (3300,)
 S11_EVAL_SEEDS = (3301, 3302, 3303, 3304, 3305)
@@ -224,6 +228,8 @@ S11_LIFT_CONST_X = {("fanout", 64): 11.0, ("native", 128): 7.0}
 S12_JOB_SEEDS = {
     S12_LIMITS: {"1": (3701,), "2": (3702,), "3": (3703,)},
     S12_DEPTHS: {"1": (3751, 3752, 3753), "2": (3754, 3755)},
+    S14_N128: {"1": (4021, 4022), "2": (4023, 4024), "3": (4025,)},
+    S14_N64: {"1": (4011, 4012), "2": (4013, 4014), "3": (4015,)},
 }
 # Tuned target rate of a fixed depth under the fan-out verifier, by load and depth
 S12_FIXED_DEPTH_X = {
@@ -248,6 +254,17 @@ class S12Arm:
         return PAPER_TAIL if self.largest == PAPER_DEPTH else self.largest + 1
 
 
+def s14_arms(wisp_x: float, fixed_x: float, fairness: str) -> tuple[S12Arm, ...]:
+    """The five arms of a stage in S14_STAGES. fairness: the word with the scale and the window of the windowed fairness arm."""
+    return (
+        S12Arm("lag", ("sync", "cap20", "gmax8"), largest=8),
+        S12Arm("wisp_stop", ("sync", "gmax8"), x=wisp_x, largest=8),
+        S12Arm("static_depth8", ("sync",), x=fixed_x, largest=8),
+        S12Arm("beta1", ("sync", fairness, "joinwarm3s", "gmax8"), largest=8),
+        S12Arm("fcfs_depth8", ("sync",), largest=8),
+    )
+
+
 S12_ARMS = {
     S12_LIMITS: {64: (
         S12Arm("lag", ("sync", "cap20")),
@@ -263,11 +280,13 @@ S12_ARMS = {
         S12Arm("lag", ("sync", "cap20")),
         *(S12Arm(f"static_depth{depth}", ("sync",), x=S12_FIXED_DEPTH_X[n, depth]) for depth in (2, 3)),
     ) for n in (40, 64)},
+    S14_N128: {128: s14_arms(wisp_x=8.4, fixed_x=8.0, fairness="betatuned")},
+    S14_N64: {64: s14_arms(wisp_x=12.6, fixed_x=15.0, fairness="beta1e5")},
 }
 
 
 def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
-    head = f"native_{arm.arm}_n{n}_tail{arm.tail}" if stage == S12_LIMITS else f"fanout_{arm.arm}_n{n}"
+    head = f"native_{arm.arm}_n{n}_tail{arm.tail}" if stage in S12_NATIVE_STAGES else f"fanout_{arm.arm}_n{n}"
     x = "" if arm.x is None else f"_x{arm.x:g}"
     return f"{head}_{'_'.join(arm.words)}{x}_s{seed}"
 

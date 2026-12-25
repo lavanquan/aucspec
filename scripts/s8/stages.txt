@@ -81,3 +81,10 @@ s12_depths_fanout      2  fanout  07:00:00  go      s12_depths_fanout_2A.txt    
 s12_limits_native64    1  native  07:00:00  go      s12_limits_native64_1A.txt  s12_limits_native64_1B.txt
 s12_limits_native64    2  native  07:00:00  go      s12_limits_native64_2A.txt  s12_limits_native64_2B.txt
 s12_limits_native64    3  native  07:00:00  go      s12_limits_native64_3A.txt  s12_limits_native64_3B.txt
+# The depth set 0 to 8 under the native verifier, one stage per load, independent of each other (s14_lists.py).
+s14_native128          1  native  11:00:00  go      s14_native128_1A.txt  s14_native128_1B.txt
+s14_native128          2  native  11:00:00  go      s14_native128_2A.txt  s14_native128_2B.txt
+s14_native128          3  native  11:00:00  go      s14_native128_3A.txt  s14_native128_3B.txt
+s14_native64           1  native  10:00:00  go      s14_native64_1A.txt  s14_native64_1B.txt
+s14_native64           2  native  10:00:00  go      s14_native64_2A.txt  s14_native64_2B.txt
+s14_native64           3  native  10:00:00  go      s14_native64_3A.txt  s14_native64_3B.txt

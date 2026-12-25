@@ -455,7 +455,7 @@ class Preflight:
         is_dyn = stage in ("ra_fanout_dyn", "s11_dyn_fanout", "s11_dyn_native", "s11_dyn_native_cyc", "s11_g3_dynfair")
         use_train_layout = is_dyn or stage in (
             "ra_core_native", "ra_native_smoke", "s11_core_native64",
-            "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke", kc.S12_LIMITS,
+            "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke", *kc.S12_NATIVE_STAGES,
         ) or (
             stage == "s11_smoke" and (mode == "native" or "dynsmoke" in kc.tag_words(m))
         )

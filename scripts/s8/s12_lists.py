@@ -44,17 +44,19 @@ ORDER = {
 
 
 def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12Arm, seed: int) -> str:
-    mode = "native" if stage == kc.S12_LIMITS else "fanout"
-    fixed = arm.arm.startswith("static_")
-    ref_line, = reference[kc.paper_reference_key(mode, f"static_depth{kc.PAPER_DEPTH}" if fixed else arm.arm)]
+    mode = "native" if stage in kc.S12_NATIVE_STAGES else "fanout"
+    order, _, depth = arm.arm.partition("_depth")   # depth: of an arm with a fixed depth, else empty
+    ref_line, = reference[kc.paper_reference_key(mode, f"{order}_depth{kc.PAPER_DEPTH}" if depth else arm.arm)]
     parts = [ref_line]
     if arm.arm == "lag":
         parts.append("--set controller.lag_rule=true")
+    elif arm.arm == "beta1":
+        parts.append("--set controller.beta_fair_ra=true")
     elif arm.arm == "wisp_stop":
         parts.append(f"--set verification_batching.wisp_batch_time_ms=[{','.join(map(str, kc.WISP_BATCH_TIME_MS[mode]))}]")
         parts.append("--set verification_batching.wisp_stop=true")
     else:
-        parts.append(f"--set controller.fixed_gamma={arm.arm.removeprefix('static_depth')}")
+        parts.append(f"--set controller.fixed_gamma={depth}")
     if mode == "native":
         parts.append(f"--set dataset.split={kc.SPLIT}")
     layout = kc.layout_for_n(n) if mode == "native" else kc.paper_layout_for_n(n)
@@ -73,12 +75,13 @@ def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12
     return " ".join(parts)
 
 
-def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
-    """File name -> content."""
+def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE, orders: dict = ORDER) -> dict[str, str]:
+    """File name -> content, for the stages in orders."""
     reference = kc.read_reference(reference_file)
     out: dict[str, str] = {}
-    for stage, jobs in kc.S12_JOB_SEEDS.items():
-        order = dict(zip((seed for seeds in jobs.values() for seed in seeds), ORDER[stage], strict=True))
+    for stage, stage_order in orders.items():
+        jobs = kc.S12_JOB_SEEDS[stage]
+        order = dict(zip((seed for seeds in jobs.values() for seed in seeds), stage_order, strict=True))
         for job, seeds in jobs.items():
             for k, slot in enumerate("AB"):
                 out[f"{stage}_{job}{slot}.txt"] = "".join(
