@@ -2,8 +2,9 @@
 
 This branch, `s13-main`, has six stages with 158 runs in 18 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
 `s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
-message.** The two stages with `smoke` in their name belong to an earlier commit with a worktree and a README of its own; please leave
-that worktree as it is. Everything after the first section is the README of earlier branches, kept for their stages.
+message.** Only three of them may be started from this commit, see section 2. The two stages with `smoke` in their name belong to an
+earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the first section is the
+README of earlier branches, kept for their stages.
 
 ## Six stages, each on its own
 
@@ -41,12 +42,12 @@ not tested on the cluster.
 
 ### 2. Submit the stages that the message names
 
+These three may be started from this commit, and no other. `s13_trace`, `s13_mixed` and `s13_cnn_fanout` are in the tree, but please do
+not submit them: they come with a later commit and a message of their own.
+
 ```bash
 bash scripts/s8/submit_s8.sh s13_stall go          # PREFLIGHT OK (6 runs), then 1 job, about 1.5 h
-bash scripts/s8/submit_s8.sh s13_trace go          # PREFLIGHT OK (20 runs), then 5 jobs, about 2.5 h each
 bash scripts/s8/submit_s8.sh s13_rtt200 go         # PREFLIGHT OK (12 runs), then 1 job, about 2.5 h
-bash scripts/s8/submit_s8.sh s13_cnn_fanout go     # PREFLIGHT OK (50 runs), then 5 jobs, about 2 to 3 h each
-bash scripts/s8/submit_s8.sh s13_mixed go          # PREFLIGHT OK (10 runs), then 1 job, about 4 h
 bash scripts/s8/submit_s8.sh s13_steady go         # PREFLIGHT OK (60 runs), then 5 jobs, about 3 h each
 ```
 
@@ -72,7 +73,8 @@ bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --
 The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
 another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason in its
 `sanity.txt`. The packing then ends with exit code 1. If it says `tarball exists, not overwritten`, the stage was packed before: please
-pack it again with `--dest results/s8/packages_repeat` and send both packages.
+pack it again with `--dest results/s8/packages_repeat` and send both packages. A line that begins with `!!` names a run that could only be
+packed in part. The other runs are packed all the same: please send the package, and keep the raw files.
 
 ### 4. What to send back, for each stage
 

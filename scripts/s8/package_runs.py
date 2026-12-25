@@ -32,11 +32,15 @@ results/s8/<stage>/runs/:
   another window than that of the YAML, the rounds file does not have the number
   of rounds that the run log says, the clients of
   the run were not all checked against the population file, a client differs
-  from it, a prompt is not in the catalog, or the repair for a client whose
+  from it, a client had no question left, a prompt is not in the catalog, the
+  commit is not that of the other runs of the stage, lag_price_ratio is empty in a
+  run with lag_rule_price_profile, or the repair for a client whose
   request does not arrive removed another client than that of
   simulation.stall_event, or did not remove that one exactly once.
 * a run whose rounds file has no rounds, or ends inside a line, is a problem. It
   is packed without rounds, and the other runs of the stage as usual.
+* if anything else goes wrong while a run is packed, the run and the error are
+  named, its package holds what could be packed, and the other runs follow.
 * native runs of the lag rule in the stages of s8_common.PLANS: a problem if a
   round is not at full depth. With controller.lag_rule_first_requests the first
   round of each client that joins later has depth 0 instead.
@@ -57,6 +61,8 @@ Tarballs: results/s8/packages/s8_<stage>_<group>.tar.gz, one group per stage
 except loadsweep, whose *_repeat run is packed alone in its own tarball.
 Exit codes: 0 packed; 1 a run has a problem (in its sanity.txt); 3 a run is
 missing; 4 a written rounds file differs from its raw file, no tarball written.
+In the stages of PLANS and CNN_STAGES code 4 is not used: such a run is a problem
+like any other, without rounds in the package.
 """
 
 from __future__ import annotations
@@ -75,6 +81,7 @@ import sys
 import tarfile
 import tempfile
 import warnings
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -198,6 +205,33 @@ def option_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
     return problems
 
 
+def is_main_stage(stage: str) -> bool:
+    return stage in kc.PLANS or stage in kc.CNN_STAGES
+
+
+def commits_of(outdir: Path, tags: list[str]) -> dict[str, str]:
+    """tag -> commit of the job that made it, over the runs that are there."""
+    found = {}
+    for tag in tags:
+        path = outdir / "runs" / f"{tag}.meta"
+        if path.is_file():
+            try:
+                meta = read_keyvalues(path)
+                found[tag] = slot_meta(outdir, meta.get("job", ""), meta.get("slot", "")).get("commit", "missing")
+            except (OSError, ValueError):   # package_run names the run and the error
+                found[tag] = "missing"
+    return found
+
+
+def commit_problems(tag: str, commits: dict[str, str]) -> list[str]:
+    """A run whose commit is not the one of most runs of its stage. Without a most frequent one, every run has the problem."""
+    counts = Counter(commits.values()).most_common()
+    if len(counts) < 2 or tag not in commits or (commits[tag] == counts[0][0] and counts[0][1] > counts[1][1]):
+        return []
+    others = ", ".join(sorted(commit for commit, _ in counts if commit != commits[tag]))
+    return [f"commit={commits[tag]}, other runs of the stage have {others}"]
+
+
 def main_stage_problems(fields: dict, cfg: dict, summary: Path) -> list[str]:
     """What makes a run of the stages in PLANS and CNN_STAGES unusable or doubtful, from its sanity fields and its summary.json."""
     problems = [f"{key}={fields[key]}" for key, good in (("exit", "0"), ("tree_clean", "yes")) if fields[key] != good]
@@ -209,6 +243,8 @@ def main_stage_problems(fields: dict, cfg: dict, summary: Path) -> list[str]:
             problems.append(f"clients_checked={fields['clients_checked']} of {clients}")
         if fields["clients_param_mismatch"]:
             problems.append(f"clients_param_mismatch={fields['clients_param_mismatch']}")
+    if fields.get("clients_catalog_ran_out", 0):
+        problems.append(f"clients_catalog_ran_out={fields['clients_catalog_ran_out']}")
     outside = fields.get("rows_prompt_not_in_catalog", "not checked")
     if outside != 0:
         problems.append(f"rows_prompt_not_in_catalog={outside}")
@@ -246,6 +282,14 @@ def settings_problems(stage: str, tag: str, cfg: dict, df: pd.DataFrame) -> list
         if column in df.columns and not (df[column] == time).all():
             problems.append(f"{column} of the rounds is not {time:g}, as in the run YAML")
     return problems
+
+
+def ratio_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
+    """The program writes the measured ratio of the price into every round of a run with a price profile."""
+    if cfg.get("controller", {}).get("lag_rule_price_profile") is None or "lag_price_ratio" not in df.columns:
+        return []   # option_problems and the list of missing columns name a run without the column
+    empty = int(df["lag_price_ratio"].isna().sum())
+    return [f"lag_price_ratio is empty in {empty} of {len(df)} rounds"] if empty else []
 
 
 def count_problems(rounds: int, log: Path) -> list[str]:
@@ -639,7 +683,7 @@ def package_decisions(source: Path, dest: Path, rounds: int) -> tuple[dict[str, 
 
 
 def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, catalog_fn,
-                population: pd.DataFrame | None) -> tuple[dict, list[str]]:
+                population: pd.DataFrame | None, commits: dict[str, str] | None = None) -> tuple[dict, list[str]]:
     """Copy and reduce one run into staging/<tag>/; returns its sanity fields
     and the problems found (missing files or columns)."""
     run_dir, dest = outdir / "runs" / tag, staging / tag
@@ -656,7 +700,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
         "companion_runs": ",".join(companions(outdir, meta)) or "none",
     }
     tail = {"pandas_version": pd.__version__, "packager_sha256": PACKAGER_SHA256}   # after every key of the old format
-    problems = []
+    problems = commit_problems(tag, commits) if commits else []
     for name in (f"{tag}.log", f"{tag}.meta"):
         src = outdir / "runs" / name
         if src.is_file():
@@ -717,11 +761,15 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
             written = dest / "rounds_reduced.csv.gz"
-            with gzip.open(written, "wt", newline="", encoding="utf-8") as handle:
-                reduced.to_csv(handle, index=False)
-            differ = rounds_differences(csv_path, written, cfg)
-            if differ:
-                raise RoundsDiffer(", ".join(differ))
+            try:
+                with gzip.open(written, "wt", newline="", encoding="utf-8") as handle:
+                    reduced.to_csv(handle, index=False)
+                differ = rounds_differences(csv_path, written, cfg)
+                if differ:
+                    raise RoundsDiffer(", ".join(differ))
+            except Exception:   # rounds that were not compared, or that differ, are in no package
+                written.unlink(missing_ok=True)
+                raise
             if cfg is not None:
                 fields.update(v2_sanity(df, cfg, tag, catalog_fn, population))
                 if is_lag_stage:
@@ -743,9 +791,10 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     shutil.copy2(artifacts / name, dest / name)
             if cfg is not None:
                 problems += option_problems(cfg, df, artifacts / "run_config.json")
-                if stage in kc.PLANS or stage in kc.CNN_STAGES:
+                if is_main_stage(stage):
                     problems += main_stage_problems(fields, cfg, artifacts / "summary.json")
                     problems += settings_problems(stage, tag, cfg, df)
+                    problems += ratio_problems(cfg, df)
                     problems += count_problems(len(df), outdir / "runs" / f"{tag}.log")
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)
@@ -759,6 +808,35 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
             shutil.copy2(run_dir / "smoke_summary.json", dest / "smoke_summary.json")
     fields["problems"] = "; ".join(problems) or "none"
     _write_sanity(dest / "sanity.txt", {**fields, **tail})
+    return fields, problems
+
+
+def package_rest(stage: str, mode: str, tag: str, outdir: Path, staging: Path, error: Exception) -> tuple[dict[str, object], list[str]]:
+    """After an error in package_run: the small files of the run as they are beside what is in the package already, and a sanity.txt with
+    the error. Nothing of the run is read here, except its exit code."""
+    dest = staging / tag
+    dest.mkdir(parents=True, exist_ok=True)
+    raw = outdir / "runs" / tag / "raw"
+    sources = [(outdir / "runs" / f"{tag}.log", "run.log"), (outdir / "runs" / f"{tag}.meta", "run.meta"), *((p, "run.yaml") for p in raw.glob("*.yaml")),
+               *((folder / name, name) for folder in raw.glob("*_artifacts") for name in UNREAD_FILES),
+               (outdir / "runs" / tag / "smoke_summary.json", "smoke_summary.json")]
+    lost = []
+    for source, name in sources:
+        try:
+            if source.is_file():
+                shutil.copy2(source, dest / name)
+        except OSError as exc:
+            lost.append(f"{name} was not copied: {type(exc).__name__}")
+    try:
+        code = read_keyvalues(outdir / "runs" / f"{tag}.meta").get("exit", "missing")
+    except (OSError, ValueError):
+        code = "missing"
+    text = " ".join(str(error).split())[:300].encode("ascii", "backslashreplace").decode()
+    rounds = "" if (dest / "rounds_reduced.csv.gz").is_file() else ", without its rounds"
+    problems = [f"packed only in part{rounds}: {type(error).__name__}: {text}", *lost]
+    fields: dict[str, object] = {"tag": tag, "stage": stage, "mode": mode, "exit": code, "problems": "; ".join(problems),
+                                 "pandas_version": pd.__version__, "packager_sha256": PACKAGER_SHA256}
+    _write_sanity(dest / "sanity.txt", fields)
     return fields, problems
 
 
@@ -812,6 +890,7 @@ def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | N
     if existing:
         raise SystemExit(f"tarball exists, not overwritten: {', '.join(existing)}")
     status, differ = 0, 0
+    commits = commits_of(outdir, tags) if is_main_stage(stage) else None
     # every run of every group is staged and compared before the first tarball is written
     with tempfile.TemporaryDirectory() as tmp:
         roots = {}
@@ -825,12 +904,16 @@ def package_stage(stage: str, outdir: Path, dest_dir: Path, population: Path | N
                     continue
                 try:
                     fields, problems = package_run(
-                        stage, mode_by_tag.get(tag, mode), tag, outdir, root, cached_catalog, pop
+                        stage, mode_by_tag.get(tag, mode), tag, outdir, root, cached_catalog, pop, commits
                     )
-                except RoundsDiffer as exc:
-                    print(f"{tag} differs from its raw rounds file in: {exc}")
-                    differ += 1
-                    continue
+                except Exception as exc:  # noqa: BLE001 - one run must not stop the package of its stage
+                    if isinstance(exc, RoundsDiffer):
+                        print(f"{tag} differs from its raw rounds file in: {exc}")
+                        if not is_main_stage(stage):
+                            differ += 1
+                            continue
+                    fields, problems = package_rest(stage, mode_by_tag.get(tag, mode), tag, outdir, root, exc)
+                    print(f"!! {tag}: {problems[0]}")
                 print(f"{tag} packaged exit={fields['exit']}" + (" problems" if problems else ""))
                 if problems:
                     status = max(status, 1)

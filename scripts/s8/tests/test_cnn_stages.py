@@ -870,6 +870,7 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 README = "## Six stages, each on its own"
 NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady")   # in the order of the README
+STARTED = ("s13_stall", "s13_rtt200", "s13_steady")   # the ones that may be started from this commit
 
 
 def _readme_commands():
@@ -894,12 +895,14 @@ def test_the_readme_gives_the_steps_in_order():
         f"{env}preflight.py --split-rows {ROWS}",
         """bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; """
         """load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'""",
-        *(f"bash scripts/s8/submit_s8.sh {stage} go" for stage in NOW),
+        *(f"bash scripts/s8/submit_s8.sh {stage} go" for stage in STARTED),
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["891", *(str(len(kc.PLANNED_RUNS[stage])) for stage in NOW)]
-    for stage in NOW:
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["891", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
+    waiting = ", ".join(f"`{stage}`" for stage in NOW if stage not in STARTED).replace(", `s13_cnn_fanout`, `s13_mixed`", ", `s13_mixed` and `s13_cnn_fanout`")
+    assert f"{waiting} are in the tree, but please do\nnot submit them" in text
+    for stage in STARTED:
         assert re.search(rf"submit_s8.sh {stage} go .*then {len(kc.JOB_SEEDS[stage])} jobs?,", text)
 
 

@@ -41,7 +41,7 @@ def test_a_good_run_has_no_problem(tmp_path):
 @pytest.mark.parametrize("fields, problem", [
     ({"exit": "1"}, "exit=1"), ({"exit": "missing"}, "exit=missing"), ({"tree_clean": "no"}, "tree_clean=no"), ({"tree_clean": "unknown"}, "tree_clean=unknown"),
     ({"clients_checked": 39}, "clients_checked=39 of 40"), ({"clients_param_mismatch": 1}, "clients_param_mismatch=1"),
-    ({"rows_prompt_not_in_catalog": 3}, "rows_prompt_not_in_catalog=3"),
+    ({"clients_catalog_ran_out": 2}, "clients_catalog_ran_out=2"), ({"rows_prompt_not_in_catalog": 3}, "rows_prompt_not_in_catalog=3"),
     ({"rows_prompt_not_in_catalog": "prompt column missing"}, "rows_prompt_not_in_catalog=prompt column missing")])
 def test_a_field_that_only_stood_in_the_file_is_a_problem(tmp_path, fields, problem):
     assert _problems(tmp_path, fields) == [problem]
@@ -135,6 +135,25 @@ def test_another_number_of_rounds_than_the_log_says_is_a_problem(tmp_path, log, 
     assert pr.count_problems(3, tmp_path / "r.log") == problems
 
 
+PROFILE = {"controller": {"lag_rule_price_profile": {"fixed_ms": 45.72}}}
+
+
+@pytest.mark.parametrize("cfg, ratios, problems", [
+    (PROFILE, [1.0, 1.1, 1.1], []), (PROFILE, [None] * 3, ["lag_price_ratio is empty in 3 of 3 rounds"]),
+    (PROFILE, [1.0, None, 1.1], ["lag_price_ratio is empty in 1 of 3 rounds"]), ({"controller": {}}, [None] * 3, [])])
+def test_an_empty_price_ratio_is_a_problem_in_a_run_with_the_profile(cfg, ratios, problems):
+    assert pr.ratio_problems(cfg, pd.DataFrame({"lag_price_ratio": ratios}, dtype=float)) == problems
+
+
+@pytest.mark.parametrize("commits, wrong", [
+    ({"a": "x", "b": "x", "c": "x"}, {}), ({"a": "x"}, {}), ({}, {}),
+    ({"a": "x", "b": "y", "c": "x"}, {"b": "commit=y, other runs of the stage have x"}),
+    ({"a": "x", "b": "missing", "c": "x"}, {"b": "commit=missing, other runs of the stage have x"}),
+    ({"a": "x", "b": "y"}, {"a": "commit=x, other runs of the stage have y", "b": "commit=y, other runs of the stage have x"})])
+def test_the_run_with_another_commit_than_most_has_a_problem(commits, wrong):
+    assert {tag: problem for tag in commits for problem in pr.commit_problems(tag, commits)} == wrong
+
+
 # --- through the whole packager -----------------------------------------------------------------------------------------------------
 
 NEW, OLD = "s13_rtt200", "s12_depths_fanout"
@@ -174,3 +193,96 @@ def test_a_rounds_file_that_cannot_be_read_is_reported_and_the_others_are_packed
     assert tk._sanity(members, empty, stage)["problems"] == problem
     assert {f"{root}/{empty}/run.yaml", f"{root}/{empty}/summary.json", f"{root}/{good}/rounds_reduced.csv.gz"} <= set(members)
     assert f"{root}/{empty}/rounds_reduced.csv.gz" not in members
+
+
+def _pack(tmp_path, stage, damage, count=3, catalog=lambda ds, n: tk.PROMPTS[:n]):
+    """Runs with seeds in a row, the second one damaged: (exit code, files of the package, tags)."""
+    first = TAGS.get(stage, "native_static_depth4_n64_tail8_s1")
+    tags = [first[:-1] + str(int(first[-1]) + k) for k in range(count)]
+    stages, lists, outdir = tk._fake_stage(tmp_path, stage, tags)
+    damage(outdir, tags[1])
+    code = pr.package_stage(stage, outdir, tmp_path / "packages", stages_file=stages, lists_dir=lists, catalog_fn=catalog)
+    return code, tk._members(tmp_path / f"packages/s8_{stage}_all.tar.gz"), tags
+
+
+def _cut_after_a_break_in_a_prompt(outdir, tag):
+    path = outdir / "runs" / tag / "raw/label.csv"
+    df = pd.read_csv(path)
+    df["prompt"] = df["prompt"].astype(str) + "\nsecond line, with a comma"
+    whole = df.to_csv(index=False)
+    path.write_text(whole[:whole.rindex("\nsecond line") + 1], encoding="utf-8")
+
+
+def _damaged_bytes(outdir, tag):
+    path = outdir / "runs" / tag / "raw/label.csv"
+    whole = path.read_bytes()
+    path.write_bytes(whole[:len(whole) // 2] + b"\xff\xfe\x00\x81" + whole[len(whole) // 2 + 4:])
+
+
+def _no_time_column(outdir, tag):
+    path = outdir / "runs" / tag / "raw/label.csv"
+    pd.read_csv(path).drop(columns="client_receive_ms").to_csv(path, index=False)
+
+
+def _cut_yaml(outdir, tag):
+    path = outdir / "runs" / tag / "raw/label.yaml"
+    text = "dataset: {name: gsm8k}\nsimulation:\n  num_clients: 32\n  seed: 1\n"
+    path.write_text(text[:text.index("num_clients") + 5], encoding="utf-8")
+
+
+@pytest.mark.parametrize("damage, error", [
+    (_cut_after_a_break_in_a_prompt, "ParserError"), (_damaged_bytes, "UnicodeDecodeError"), (_no_time_column, "KeyError"), (_cut_yaml, "AttributeError")])
+@pytest.mark.parametrize("stage", [NEW, "tailcheck"])
+def test_an_error_in_one_run_is_named_and_the_others_are_packed(tmp_path, capsys, stage, damage, error):
+    code, members, tags = _pack(tmp_path, stage, damage)
+    out, root = capsys.readouterr().out, f"s8_{stage}_all"
+    assert code == 1 and f"!! {tags[1]}: packed only in part" in out and f"{tags[1]} packaged exit=0 problems" in out
+    sanity = tk._sanity(members, tags[1], stage)
+    assert error in sanity["problems"] and sanity["exit"] == "0" and sanity["tag"] == tags[1]
+    for name in ("run.log", "run.meta", "run.yaml", "summary.json", "smoke_summary.json"):
+        assert f"{root}/{tags[1]}/{name}" in members
+    for tag in (tags[0], tags[2]):
+        assert f"{root}/{tag}/rounds_reduced.csv.gz" in members and "packed only in part" not in tk._sanity(members, tag, stage)["problems"]
+
+
+def test_an_error_after_the_rounds_were_compared_keeps_them(tmp_path):
+    code, members, tags = _pack(tmp_path, NEW, _no_time_column)
+    assert "without its rounds" not in tk._sanity(members, tags[1], NEW)["problems"] and f"s8_{NEW}_all/{tags[1]}/rounds_reduced.csv.gz" in members
+
+
+@pytest.mark.parametrize("stage", [NEW, OLD])
+def test_rounds_that_differ_from_the_raw_file_stop_only_the_older_stages(tmp_path, monkeypatch, capsys, stage):
+    """They are never packed. In the newer stages the other runs are."""
+    compare = pr.rounds_differences
+    bad = TAGS[stage][:-1] + "2"
+    monkeypatch.setattr(pr, "rounds_differences", lambda raw, *rest: ["upload_ms"] if f"/{bad}/" in str(raw) else compare(raw, *rest))
+    if stage == OLD:
+        with pytest.raises(FileNotFoundError):
+            _pack(tmp_path, stage, lambda outdir, tag: None)
+    else:
+        code, members, tags = _pack(tmp_path, stage, lambda outdir, tag: None)
+        assert code == 1 and tags[1] == bad and "RoundsDiffer: upload_ms" in tk._sanity(members, bad, stage)["problems"]
+        assert [f"s8_{stage}_all/{tag}/rounds_reduced.csv.gz" in members for tag in tags] == [True, False, True]
+    assert f"{bad} differs from its raw rounds file in: upload_ms" in capsys.readouterr().out
+
+
+def test_another_commit_is_named_in_the_package(tmp_path):
+    def other(outdir, tag):
+        meta = outdir / "runs" / f"{tag}.meta"
+        meta.write_text(meta.read_text().replace("job=7", "job=8"), encoding="utf-8")
+        (outdir / "logs/run_meta_8_A.txt").write_text(
+            "commit=def\njob=8\nslot=A\nstatus_rc=0\nstatus_short_begin\nstatus_short_end\n", encoding="utf-8")
+    _, members, tags = _pack(tmp_path, NEW, other)
+    assert ["commit=def, other runs of the stage have abc" in tk._sanity(members, tag, NEW)["problems"] for tag in tags] == [False, True, False]
+
+
+def test_an_empty_price_ratio_is_named_in_the_package(tmp_path):
+    def no_ratio(outdir, tag):
+        raw = outdir / "runs" / tag / "raw"
+        pd.read_csv(raw / "label.csv").assign(lag_price_ratio=None).to_csv(raw / "label.csv", index=False)
+        text = (raw / "label.yaml").read_text(encoding="utf-8")
+        assert "controller:\n" in text
+        (raw / "label.yaml").write_text(text.replace(
+            "controller:\n", "controller:\n  lag_rule_price_profile: {fixed_ms: 45.72, per_request_ms: 0.0, per_position_ms: 1.701}\n"), encoding="utf-8")
+    _, members, tags = _pack(tmp_path, NEW, no_ratio)
+    assert ["lag_price_ratio is empty in " in tk._sanity(members, tag, NEW)["problems"] for tag in tags] == [False, True, False]
