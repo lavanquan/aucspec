@@ -82,6 +82,9 @@ class VerificationRequest:
     # (fcfs, weighted_utility, knapsack, ...) are byte-for-byte unchanged.
     server_queue_price: float = 0.0       # Q_s at submission time
     theta_f_ms_per_token: float = 0.0     # DPP compute-work price (ms/verifier-token)
+    # First round of a question: the verifier must read the prompt. Counted per batch
+    # for LagRuleState.on_batch_end; no scheduler reads it.
+    starts_question: bool = False
 
     @property
     def verifier_token_cost(self) -> int:

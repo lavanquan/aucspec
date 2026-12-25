@@ -1,4 +1,4 @@
-"""With the depth form, first requests and speed factors off, a run is that of commit bbbbd8c, which has none of them.
+"""With the depth form, first requests, speed factors and price profile off, a run is that of commit bbbbd8c, which has none of them.
 
 The program of that commit is taken from the history of this repository (`git archive`) and runs in a process of its own, with
 the same fixed models, settings and seed. Nothing is rounded: every round (all columns but the real times), the report of
@@ -9,8 +9,11 @@ the state, run_config.json and summary.json are compared as text.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +97,27 @@ def test_off_equals_the_base(base, tmp_path, method, scene):
     rows = json.loads(now)[0][0]
     assert len(rows) > 500 and len({r["gamma"] for r in rows}) > (1 if method != "fcfs" else 0)
     assert now == before
+
+
+def _module(folder, name):
+    """edge_specsim.lag_rule of the program in this folder, under a package name of its own."""
+    spec = importlib.util.spec_from_file_location(name, folder / "edge_specsim" / "__init__.py", submodule_search_locations=[str(folder / "edge_specsim")])
+    sys.modules[name] = package = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package)
+    return importlib.import_module(name + ".lag_rule")
+
+
+def test_a_depth_score_without_a_ratio_has_every_bit_of_the_base(base):
+    now, before = _module(HERE.parent / "src", "program_now").score_depth, _module(base, "program_before").score_depth
+    draw, depths, other = random.Random(7), set(), 0
+    for _ in range(20000):
+        case = ([draw.random() for _ in range(4)], 4, draw.uniform(-1500.0, 1500.0), draw.uniform(0.0, 120.0), draw.choice((2.15, 0.028, 4.3)),
+                draw.randrange(0, 129))
+        choices = draw.choice((None, [], [0, 2, 4], [3]))
+        assert now(*case, gamma_choices=choices) == before(*case, gamma_choices=choices)
+        depths.add(now(*case)[0])
+        other += now(*case, cost_ratio=1.0 + 1e-9) != now(*case)
+    assert depths == {0, 1, 2, 3, 4} and other > 19000
 
 
 if __name__ == "__main__":

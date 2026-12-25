@@ -139,6 +139,15 @@ def test_equal_arrivals_go_by_client_number_and_the_group_stops_at_the_first_tha
     assert _plan(state, requests, 110.0, budget=4).first_ids == ()
 
 
+def test_first_requests_use_up_the_token_budget():
+    """3 positions in all, for first requests of 1 position (90 ms) and 3 positions (100 ms). The first leaves 2, so the second
+    waits: neither its group nor the knapsack may place it, or the batch would hold 4."""
+    state = _state()
+    requests = [_request(EARLIER, 90), _request(LATER, 100, gamma=2)]
+    plan = _plan(state, requests, 110.0, budget=3)
+    assert plan.first_ids == (EARLIER,) and [r.client_id for r in plan.selected] == [EARLIER]
+
+
 def test_an_overdue_first_request_counts_as_overdue():
     state, requests = _worked_queue(LagRuleState)
     state.skipped = {id(requests[4]): 100}   # client 4, the later arrival

@@ -110,6 +110,28 @@ class DepthForm:
         return float(self.reaction)
 
 
+@dataclass(frozen=True)
+class PriceProfile:
+    """Time of a verifier batch in which no question starts, measured before the run on the machine of the run:
+
+        fixed_ms + per_request_ms * requests + per_position_ms * positions
+    """
+
+    fixed_ms: float
+    per_request_ms: float
+    per_position_ms: float
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not is_number or not math.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f"controller.lag_rule_price_profile.{name} must be a finite number >= 0, got {value!r}"
+                )
+        if self.per_position_ms == 0.0:
+            raise ValueError("controller.lag_rule_price_profile.per_position_ms must be > 0")
+
+
 def membership_event_setting(
     sim_cfg: dict[str, Any],
     batching_cfg: dict[str, Any] | None = None,
@@ -266,6 +288,48 @@ def lag_rule_first_requests_setting(
     if raw and not lag_rule_enabled:
         raise ValueError("controller.lag_rule_first_requests: true requires controller.lag_rule: true")
     return raw
+
+
+def lag_rule_price_profile_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+    batching_cfg: dict[str, Any] | None = None,
+) -> PriceProfile | None:
+    """Parse optional controller.lag_rule_price_profile (default None = the told price
+    is taken as right). A mapping with exactly the three fields of PriceProfile.
+
+    When set, the cost of depth is multiplied by the measured slowdown of the
+    verifier against this profile (LagRuleState.price_ratio).
+
+    The profile holds the time of whole batches with no draft beside them. So it
+    needs service_time_model: batch_wall (per_request_average divides the time by
+    the batch size) and wait_for_all_drafts: true (drafts beside a batch make it
+    longer, and that time would be read as a price).
+    """
+    cfg = controller_cfg or {}
+    if "lag_rule_price_profile" not in cfg:
+        return None
+    raw = cfg["lag_rule_price_profile"]
+    if not isinstance(raw, dict) or set(raw) != {"fixed_ms", "per_request_ms", "per_position_ms"}:
+        raise ValueError(
+            "controller.lag_rule_price_profile must have fixed_ms, per_request_ms and per_position_ms, "
+            f"got {raw!r}"
+        )
+    profile = PriceProfile(**raw)
+    if not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_price_profile requires controller.lag_rule: true")
+    batching = batching_cfg or {}
+    if batching.get("wait_for_all_drafts", False) is not True:
+        raise ValueError(
+            "controller.lag_rule_price_profile requires verification_batching.wait_for_all_drafts: true"
+        )
+    model = batching.get("service_time_model", "per_request_average")
+    if str(model).lower() != "batch_wall":
+        raise ValueError(
+            "controller.lag_rule_price_profile requires "
+            f"verification_batching.service_time_model: batch_wall, got {model!r}"
+        )
+    return profile
 
 
 def stall_repair_setting(
@@ -496,6 +560,7 @@ def score_depth(
     n_act: int,
     tie_tol: float = TIE_TOL,
     gamma_choices: Sequence[int] | None = None,
+    cost_ratio: float = 1.0,
 ) -> tuple[int, float]:
     """R4 step 4: argmax_g score(g; z_val) over {0..gmax}, tie-break to smaller g.
 
@@ -505,22 +570,29 @@ def score_depth(
 
     profile_up is 0-indexed [alpha_1, ..., alpha_gmax] (matching
     ClientProfile.positional_acceptance_profile).
+    cost_ratio multiplies the sum of the two cost terms. At exactly 1.0 the
+    expression without it is used, so that no last bit of a score moves.
     Returns (best_g, best_score).
     """
     n_eff = max(1, int(n_act))
     pos_w = max(0.0, V_CONST + float(z_val))
     candidates = sorted({int(g) for g in gamma_choices}) if gamma_choices is not None else list(range(int(gmax) + 1))
     if not candidates:
+        if cost_ratio != 1.0:
+            return 0, pos_w - cost_ratio * (float(q_s) * float(theta) + 0.5 * W_CONST * n_eff * float(theta) ** 2)
         return 0, pos_w - float(q_s) * float(theta) - 0.5 * W_CONST * n_eff * float(theta) ** 2
+
+    def score(phi: float, w: float) -> float:
+        if cost_ratio != 1.0:
+            return pos_w * phi - cost_ratio * (float(q_s) * w + 0.5 * W_CONST * n_eff * w * w)
+        return pos_w * phi - float(q_s) * w - 0.5 * W_CONST * n_eff * w * w
 
     best_g = candidates[0]
     phi0 = 1.0 if best_g == 0 else expected_useful_tokens_from_profile(list(profile_up[:best_g]))
-    w0 = float(theta) * (best_g + 1)
-    best_s = pos_w * phi0 - float(q_s) * w0 - 0.5 * W_CONST * n_eff * w0 * w0
+    best_s = score(phi0, float(theta) * (best_g + 1))
     for g in candidates[1:]:
         phi = expected_useful_tokens_from_profile(list(profile_up[:g]))
-        wg = float(theta) * (g + 1)
-        s = pos_w * phi - float(q_s) * wg - 0.5 * W_CONST * n_eff * wg * wg
+        s = score(phi, float(theta) * (g + 1))
         if s > best_s + tie_tol:
             best_g = g
             best_s = s
@@ -825,6 +897,7 @@ class LagRuleState:
         stall_repair: bool = False,
         depth_form: DepthForm | None = None,
         first_requests: bool = False,
+        price_profile: PriceProfile | None = None,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -863,6 +936,7 @@ class LagRuleState:
         self.stall_repair = bool(stall_repair)
         self.depth_form = depth_form
         self.first_requests = bool(first_requests)
+        self.price_profile = price_profile
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -888,6 +962,13 @@ class LagRuleState:
         self.tbar: float | None = None
         self.pbar: float | None = None
         self.kbar: float | None = None
+        # How much slower the verifier is than price_profile, and the sums behind it: over all
+        # batches so far in which no question starts (quiet), their number, their time, and the
+        # part of their time that grows with requests and positions by the profile.
+        self.price_ratio = 1.0
+        self.quiet_batches = 0
+        self.quiet_ms = 0.0
+        self.quiet_work = 0.0
         self._seen_batch_ids: set[int] = set()
         self._state_version: int = 0
         self.recent: list[tuple[float, int, float]] = []
@@ -939,6 +1020,14 @@ class LagRuleState:
             }
         if self.first_requests:
             info["first_requests"] = True
+        if self.price_profile is not None:
+            info["price_profile"] = {
+                "fixed_ms": self.price_profile.fixed_ms,
+                "per_request_ms": self.price_profile.per_request_ms,
+                "per_position_ms": self.price_profile.per_position_ms,
+            }
+            info["price_ratio"] = self.price_ratio
+            info["quiet_batches"] = self.quiet_batches
         return info
 
     def _apply_surplus_cap(
@@ -1064,7 +1153,8 @@ class LagRuleState:
         # The sign of z, and not of lag_i, decides below whether the client leads.
         z = W_Z_CONST * k * reading
         g1, _ = score_depth(
-            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+            profile_up, self.gmax, z, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices,
+            cost_ratio=self.price_ratio,
         )
         g0: int | None = None
         evaluated = False
@@ -1072,13 +1162,14 @@ class LagRuleState:
             g = g1
         else:
             g0, _ = score_depth(
-                profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices
+                profile_up, self.gmax, 0.0, q_s, self.theta, max(1, n_act), gamma_choices=gamma_choices,
+                cost_ratio=self.price_ratio,
             )
             if self.hold_back_mode == "deployed":
                 f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
                 g, evaluated = hold_switch_choose(
                     g1, g0, self.tbar, self.pbar, self.kbar,
-                    self.n_i.get(c), self.theta, f_i, tau_i,
+                    self.n_i.get(c), self.price_ratio * self.theta, f_i, tau_i,
                 )
                 if evaluated:
                     if g < g0:
@@ -1126,6 +1217,8 @@ class LagRuleState:
             terms["lag_term"] = float(k * reading)
             terms["lag_form_reaction"] = str(form.reaction)
             terms["lag_form_half_round"] = form.half_round
+        if self.price_profile is not None:
+            terms["lag_price_ratio"] = float(self.price_ratio)
         return int(g), terms
 
     def plan_batch(
@@ -1306,8 +1399,14 @@ class LagRuleState:
         positions: int,
         start_ms: float,
         end_ms: float,
+        new_questions: int = 0,
     ) -> tuple[float | None, float | None, float | None]:
-        """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05)."""
+        """R4: update Tbar, Pbar, kbar (initialized to batch 1, then EMA 0.05).
+
+        With a price profile and no question that starts in the batch (new_questions
+        0), also update price_ratio. A start is left out because the time to read
+        its prompt is not a price of positions.
+        """
         if batch_id in self._seen_batch_ids:
             return self.tbar, self.pbar, self.kbar
         self._seen_batch_ids.add(int(batch_id))
@@ -1320,6 +1419,14 @@ class LagRuleState:
             self.tbar = (1.0 - BATCH_EMA_W) * self.tbar + BATCH_EMA_W * t_ms
             self.pbar = (1.0 - BATCH_EMA_W) * self.pbar + BATCH_EMA_W * float(positions)
             self.kbar = (1.0 - BATCH_EMA_W) * self.kbar + BATCH_EMA_W * float(k)
+        if self.price_profile is not None and new_questions == 0:
+            profile = self.price_profile
+            self.quiet_batches += 1
+            self.quiet_ms += t_ms
+            self.quiet_work += profile.per_request_ms * k + profile.per_position_ms * positions
+            self.price_ratio = max(0.0, self.quiet_ms / self.quiet_batches - profile.fixed_ms) / (
+                self.quiet_work / self.quiet_batches
+            )
         self._state_version += 1
         return self.tbar, self.pbar, self.kbar
 

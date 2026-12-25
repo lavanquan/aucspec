@@ -44,6 +44,7 @@ from .lag_rule import (
     lag_rule_depth_form_setting,
     lag_rule_first_requests_setting,
     lag_rule_hold_back_mode_setting,
+    lag_rule_price_profile_setting,
     lag_rule_setting,
     lag_rule_surplus_cap_setting,
     lift_join_active_mean_setting,
@@ -274,6 +275,9 @@ class EdgeSpecSimulator:
         lag_surplus_cap = lag_rule_surplus_cap_setting(controller_cfg, lag_rule_enabled)
         lag_depth_form = lag_rule_depth_form_setting(controller_cfg, lag_rule_enabled)
         lag_first_requests = lag_rule_first_requests_setting(controller_cfg, lag_rule_enabled)
+        lag_price_profile = lag_rule_price_profile_setting(
+            controller_cfg, lag_rule_enabled, self.cfg.get("verification_batching", {})
+        )
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
@@ -594,6 +598,7 @@ class EdgeSpecSimulator:
                     stall_repair=stall_repair,
                     depth_form=lag_depth_form,
                     first_requests=lag_first_requests,
+                    price_profile=lag_price_profile,
                 )
             else:
                 assert beta_fair_cfg is not None
@@ -620,11 +625,25 @@ class EdgeSpecSimulator:
             self.verifier.weight_refresh = None
             info = self._lag_rule.startup_info()
             if lag_rule_enabled:
+                options = ""   # only those that are on, so that the line of other runs stays as it was
+                if lag_depth_form is not None:
+                    options += (
+                        f" depth_form_reaction={lag_depth_form.reaction}"
+                        f" depth_form_half_round={lag_depth_form.half_round}"
+                    )
+                if lag_first_requests:
+                    options += " first_requests=True"
+                if lag_price_profile is not None:
+                    options += (
+                        f" price_profile={lag_price_profile.fixed_ms},{lag_price_profile.per_request_ms},"
+                        f"{lag_price_profile.per_position_ms} price_ratio={info['price_ratio']} "
+                        f"quiet_batches={info['quiet_batches']}"
+                    )
                 print(
                     f"lag_rule enabled=true theta={info['theta']} b={info['b']} "
                     f"K0={info['K0']} m_guard_cw={info['m_guard_cw']} "
                     f"hold_back_mode={info['hold_back_mode']} aging_only={info['aging_only']} "
-                    f"surplus_cap={info['surplus_cap']} n_i_timing_mode={info['n_i_timing_mode']}"
+                    f"surplus_cap={info['surplus_cap']} n_i_timing_mode={info['n_i_timing_mode']}{options}"
                 )
             else:
                 print(
@@ -634,6 +653,8 @@ class EdgeSpecSimulator:
                     f"join_warmup_ms={info['join_warmup_ms']} "
                     f"theta={info['theta']} K0={info['K0']} m_guard_cw={info['m_guard_cw']}"
                 )
+        if self._draft_speed_factors is not None:
+            print("draft_speed_factors=" + ",".join(str(factor) for factor in self._draft_speed_factors))
 
     @staticmethod
     def _prefix_hash(token_ids: list[int]) -> int:
@@ -1407,6 +1428,7 @@ class EdgeSpecSimulator:
             # no-op for every legacy scheduler, see verification_queue.py).
             server_queue_price=self.controller.server_queue,
             theta_f_ms_per_token=self.controller.current_verifier_theta_f_ms_per_token,
+            starts_question=round_id == 0,
         )
         self._awaiting_verify.discard(client.client_id)
         batch_id = batch_metadata.batch_id
