@@ -150,14 +150,11 @@ ADDED_WORD = added_word()
 # word -> the parts that are on
 ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)}
 # mixed: the first half of the clients by number drafts twice as fast, the second half at half the speed. rtt200: every client has a
-# round trip of 200 ms. stagger: the first answer of each client is shorter, by another length for each, so that the clients do not all
-# start their questions together. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
+# round trip of 200 ms. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
 # of 75 s. stall20never: in its first round after 60 s, the request of client 20 never comes.
-STAGGER_OPTION = "simulation.stagger_first_answer"   # the name of the option in the program; preflight refuses the word until it is there
 CLIENT_WORDS = {
     "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
     "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
-    "stagger": {STAGGER_OPTION: True},
     "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},
     "stall20never": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 60000, "simulation.stall_event.delay_ms": "never"},
 }
@@ -377,7 +374,7 @@ class Plan:
 
 
 # The stages that are planned with balanced_lists.py. A stage here also needs its jobs in stages.txt. After a change, run it.
-# The first two show that the new parts run: no rate of theirs is read.
+# The first one shows that the new parts run: no rate of it is read.
 _LAG = ("sync", "cap20")
 PLANS: dict[str, Plan] = {
     "s13_fanout_smoke": Plan("fanout", {
@@ -385,9 +382,6 @@ PLANS: dict[str, Plan] = {
         32: (S12Arm("lag", (*_LAG, ADDED_WORD, "rtt200"), minutes=15.0),),
         40: (S12Arm("lag", (*_LAG, "stallfix", "late20"), minutes=15.0),),
     }, {"1": (3900,)}, short=True, order=(((64, 0), (40, 0)), ((32, 0), (64, 1)))),
-    "s13_native_smoke": Plan("native", {
-        128: (S12Arm("lag", (*_LAG, "stagger"), minutes=20.0), S12Arm("goodspeed", ("sync", "gs600", "stagger"), minutes=20.0)),
-    }, {"1": (3900,)}, short=True, order=(((128, 0),), ((128, 1),))),
 }
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3

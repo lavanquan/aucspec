@@ -250,21 +250,17 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (785 runs)"], r.stdout   # 720 + 4 + 2 + 9 + 50
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (783 runs)"], r.stdout   # 720 + 4 + 9 + 50
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
         assert r.returncode == 1 and r.stdout.splitlines() == [
             f"!! stages: stage {stage} cannot run: the program in legacy/src does not read lag_rule_price_profile, stall_repair",
             "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)"], r.stdout
-    r = _check(script, None)   # a check of all stages names the three and leaves them out; the native one has none of these parts
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (722 runs)", r.stdout
+    r = _check(script, None)   # a check of all stages names the three and leaves them out
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)", r.stdout
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke")]
-    _forget(script, "stagger_first_answer")
-    r = _check(script, "s13_native_smoke")
-    assert r.returncode == 1 and "stage s13_native_smoke cannot run: the program in legacy/src does not read stagger_first_answer" in r.stdout
-    assert _check(script, None).stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)"
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -832,8 +828,8 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## Three short stages"
-SHORT = (SMOKE, "s13_fanout_smoke", "s13_native_smoke")
+README = "## Two short stages"
+SHORT = (SMOKE, "s13_fanout_smoke")
 
 
 def _readme_commands():
@@ -845,7 +841,7 @@ def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
     assert all(f"`{stage}`" in opening for stage in (*SHORT, EVAL)) and "s12" not in opening
-    assert "15 runs in three\njobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in SHORT) == 15
+    assert "13 runs in two\njobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in SHORT) == 13
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -862,7 +858,7 @@ def test_the_readme_gives_the_steps_in_order():
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>',
         f"{env}fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz"]
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["785", *(str(len(kc.PLANNED_RUNS[stage])) for stage in SHORT)]
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["783", *(str(len(kc.PLANNED_RUNS[stage])) for stage in SHORT)]
 
 
 def test_the_readme_names_every_short_run_and_explains_its_words():
@@ -875,7 +871,7 @@ def test_the_readme_names_every_short_run_and_explains_its_words():
     explained = {word for line in table if not line.startswith("| `s13_") for word in re.findall(r"`([^`]+)`", line.split("|")[1])}
     assert explained == {word for stage in SHORT for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words} - {"sync", "cap20", "gs600"}
     jobs = [str(len(kc.JOB_SEEDS[stage])) for stage in SHORT]
-    assert jobs == ["1"] * 3 and len(kc.PLANNED_RUNS[EVAL]) == 50 and "`s13_cnn_fanout` has 50 runs in five jobs" in text
+    assert jobs == ["1"] * 2 and len(kc.PLANNED_RUNS[EVAL]) == 50 and "`s13_cnn_fanout` has 50 runs in five jobs" in text
 
 
 def test_the_setup_check_of_the_readme_passes(kit):

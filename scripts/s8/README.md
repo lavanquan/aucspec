@@ -1,10 +1,10 @@
 # s8 runs: launch kit
 
-This branch, `s13-eval`, has three short stages to run first: `s13_cnn_smoke`, `s13_fanout_smoke` and `s13_native_smoke`, 15 runs in three
-jobs. **Run only these three from this commit, and only after a go message.** The stage `s13_cnn_fanout` is here too; it runs later, from
+This branch, `s13-eval`, has two short stages to run first: `s13_cnn_smoke` and `s13_fanout_smoke`, 13 runs in two
+jobs. **Run only these two from this commit, and only after a go message.** The stage `s13_cnn_fanout` is here too; it runs later, from
 another commit and a worktree of its own. Everything after the first section is the README of earlier branches, kept for their stages.
 
-## Three short stages
+## Two short stages
 
 Each job has two slots of four GPUs. The jobs have names, folders and packages of their own, so they do not touch the jobs of another
 stage. They only show that the new parts run and how long a batch takes with long prompts.
@@ -22,7 +22,7 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (785 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (783 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
@@ -37,12 +37,11 @@ bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"
 
 This command is not tested on the cluster. It worked on another machine, and the check passed after it.
 
-### 2. Submit the three stages, one directly after the other
+### 2. Submit the two stages, one directly after the other
 
 ```bash
 bash scripts/s8/submit_s8.sh s13_cnn_smoke go        # PREFLIGHT OK (9 runs), then 1 job, about 1 to 1.5 h
 bash scripts/s8/submit_s8.sh s13_fanout_smoke go     # PREFLIGHT OK (4 runs), then 1 job, about 0.5 to 1 h
-bash scripts/s8/submit_s8.sh s13_native_smoke go     # PREFLIGHT OK (2 runs), then 1 job, about 0.5 h
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -50,14 +49,14 @@ names it and submits nothing. Submit each stage once. If a check fails, please s
 
 When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
 last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, see section 5. Please do not change or update this worktree before
-the three stages are packed: all runs of a stage must have the same commit.
+the two stages are packed: all runs of a stage must have the same commit.
 
 ### 3. Check and pack one stage, only after its job has ended
 
 `<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
 
 ```bash
-st=s13_cnn_smoke   # for the others, the same commands with st=s13_fanout_smoke and st=s13_native_smoke
+st=s13_cnn_smoke   # for the other, the same commands with st=s13_fanout_smoke
 P=results/s8/packages
 mkdir -p "$P"
 bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
@@ -81,15 +80,14 @@ the sections 3 and 4 here.
 
 ### 6. The runs
 
-All runs have 96 new tokens, a warmup of 15 s and a window of 60 s, at most 32 requests per batch and `wait_for_all_drafts` on. Under
-the fan-out verifier the token budget of a batch is 100 and the depth set is 0 to 4.
+All runs: fan-out verifier, 96 new tokens, a warmup of 15 s and a window of 60 s, a token budget of 100, at most 32 requests per batch,
+depth set 0 to 4, `wait_for_all_drafts` on.
 
 | Stage | Seed | Tags, without the seed |
 |---|---|---|
 | `s13_cnn_smoke`, first 1,280 articles of the shuffled test split | 4000 | `fanout_lag_n64_sync_cap20_cnn`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_cnn`, `fanout_fcfs_depth0_n64_sync_cnn`, `fanout_lift_n64_sync_cnn_gsm8kset_x5.1`, `fanout_lag_n48_sync_cap20_cnn` |
 | `s13_cnn_smoke`, the same four settings on GSM8K | 4000 | `fanout_lag_n64_sync_cap20`, `fanout_fcfs_depth0_n64_sync`, `fanout_lift_n64_sync_x5.1`, `fanout_lag_n48_sync_cap20` |
 | `s13_fanout_smoke` | 3900 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_dynsmoke`, `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio_rtt200`, `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio_mixed`, `fanout_lag_n40_sync_cap20_stallfix_late20` |
-| `s13_native_smoke` | 3900 | `native_lag_n128_tail8_sync_cap20_stagger`, `native_goodspeed_n128_tail8_sync_gs600_stagger` |
 
 | Word in a tag | Meaning |
 |---|---|
@@ -100,7 +98,6 @@ the fan-out verifier the token budget of a batch is 100 and the depth set is 0 t
 | `rtt200` | every client has a round trip of 200 ms |
 | `mixed` | the first half of the clients drafts twice as fast, the second half at half the speed |
 | `late20` | one request of client 20 comes 20 s late |
-| `stagger` | the first answer of each client is shorter, by another length for each |
 
 ### 7. The time of a batch with long prompts
 
