@@ -69,14 +69,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (720 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (770 runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (770 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (819 runs)"
+    assert r.stdout.strip().splitlines()[-1] == "PREFLIGHT OK (869 runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -101,11 +101,12 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_gs_native128": 10, "s11_llama_ra": 12,
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
         "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
-        "s12_depths_fanout": 30, "s12_limits_native64": 24}
+        "s12_depths_fanout": 30, "s12_limits_native64": 24,
+        "s14_native128": 25, "s14_native64": 25}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 50
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1417,7 +1418,15 @@ WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_meas
 
 def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_clock: bool = False,
               write: bool = False) -> pd.DataFrame:
-    """Rounds of the real simulator, controller, batcher and scheduler with a fake draft and a fake verifier. With write,
+    """The rounds of _run_simulator with a tail that every depth set may use."""
+    if cfg["models"].get("target_verify_mode") == "v1_native":
+        cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
+    rounds = pd.DataFrame(_run_simulator(sim, monkeypatch, tmp_path, cfg, label, write).records)
+    return rounds if wall_clock else rounds.drop(columns=WALL_CLOCK_COLUMNS)
+
+
+def _run_simulator(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, write: bool = False):
+    """The real simulator, controller, batcher and scheduler after a short run with a fake draft and a fake verifier. With write,
     the simulator also writes its output files, at simulation.output_csv."""
     import asyncio
 
@@ -1431,8 +1440,6 @@ def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_cloc
 
     monkeypatch.setattr(sim, "load_samples", lambda ds: [
         PromptSample(f"gsm8k-train-{i}", "gsm8k", f"p{i}", ds["max_new_tokens"]) for i in range(ds["num_questions"])])
-    if cfg["models"].get("target_verify_mode") == "v1_native":
-        cfg["models"]["target_native_tail"] = 16  # the tail both sets may use
     cfg["experiment"].update(warmup_seconds=2.0, measurement_seconds=20.0)
     path = tmp_path / f"{label}.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -1440,8 +1447,7 @@ def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_cloc
     if not write:
         run._write_results = lambda: None
     asyncio.run(run.run())
-    rounds = pd.DataFrame(run.records)
-    return rounds if wall_clock else rounds.drop(columns=WALL_CLOCK_COLUMNS)
+    return run
 
 
 @pytest.mark.usefixtures("legacy_path")

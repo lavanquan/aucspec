@@ -1,5 +1,144 @@
 # s8 runs: launch kit
 
+The first section is for the branch `s14-native8`: two new stages, `s14_native128` and `s14_native64`. **Run only these two stages
+from this branch.** Everything after it is the README of earlier branches, kept for their stages.
+
+## Depth set 0 to 8 at native N = 128 and N = 64
+
+Two stages of 25 runs, one per load. They are independent: each can be submitted, checked, packed and sent without the other, in any
+order. Each has three jobs with two slots of four GPUs. No file of the program changed; only the kit did.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+```bash
+cd <main clone>
+git fetch origin
+git worktree add <new worktree> origin/s14-native8
+export AUCSPEC_REPO=<new worktree>
+export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started again by itself
+cd "$AUCSPEC_REPO"
+git rev-parse --short=7 HEAD     # must print the commit named in the message
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319     # last line: PREFLIGHT OK (770 runs)
+```
+
+In every later shell, first repeat the lines with `export` and `cd "$AUCSPEC_REPO"`.
+
+### 2. Submit, both stages together or one of them
+
+```bash
+bash scripts/s8/submit_s8.sh s14_native128 go   # PREFLIGHT OK (25 runs), then 3 jobs, about 7 h, 7 h and 4 h, time limit 11 h
+bash scripts/s8/submit_s8.sh s14_native64 go    # PREFLIGHT OK (25 runs), then 3 jobs, about 6 h, 6 h and 4 h, time limit 10 h
+```
+
+The six jobs do not depend on each other and can run at the same time. Submit each stage once. If a check fails, nothing is
+submitted: please send the output.
+
+When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and
+the last line `=== SEQ_SLOTS_S8_DONE ===`.
+
+* The last line is there, and a run has another code than 0: the other runs went on, and this run is not repeated. Go on with
+  section 3 and mention the run.
+* The job has ended and the last line is absent, for example after a node failure or at the time limit: see section 5.
+* A run printed `exit=97` when the stage was submitted for the first time: the job was started twice. Treat it as in section 5.
+
+Please do not update this worktree (no `git pull`) before both stages are packed: all runs of a stage must have the same commit.
+
+### 3. Check and pack one stage, after its jobs have ended
+
+`<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
+
+```bash
+st=s14_native128   # for the other stage, the same commands with st=s14_native64
+P=results/s8/packages
+mkdir -p "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --population <population file>
+```
+
+The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
+another code. If the packing says `tarball exists, not overwritten`, set `P=results/s8/packages_repeat` and run the last three
+commands again.
+
+If one or two jobs of a stage have ended, the others still wait in the queue and none of them is running, the finished runs can be
+packed and sent already: the same commands with `P=results/s8/packages_part`. The check then prints `overlap exit=2`, and the packing
+prints `<tag> missing` for each run that has not started. When all jobs of the stage have ended, pack the whole stage with the
+commands above.
+
+### 4. What to send back, for each stage
+
+From the folder `P` of section 3, unopened:
+
+* `s8_<stage>_all.tar.gz` and `s8_<stage>_all.tar.gz.sha256`
+* `s8_<stage>_overlap.txt`, the output of the check. It belongs to this archive, and the runs cannot be read without it.
+
+Also the job output files `results/s8/<stage>/jobs/*.out`. Please keep the raw files in `results/s8/<stage>/runs/`, and please do
+not quote numbers from any file or log in chat.
+
+### 5. If a job dies
+
+This is for a job that has ended (`squeue --me` no longer shows it) and whose `.out` file has no line
+`=== SEQ_SLOTS_S8_DONE ===`. **Please do not submit it again before an answer:** the decision is recorded first. The other jobs go
+on, and nothing is deleted.
+
+1. Keep the record of the scheduler, set aside all runs of this job, the finished ones too, and pack them. The three values stand
+   in the name of the job output file, `<stage>_<job>_<jobid>.out`.
+
+   ```bash
+   st=<stage>; j=<job>; id=<jobid>
+   D="results/s8/$st/set_aside/$id"; P=results/s8/packages; A="s8_${st}_set_aside_$id.tar.gz"
+   mkdir -p "$D" "$P"
+   sacct -j "$id" --format=JobID%20,JobName%40,State%40,ExitCode,Submit,Start,End,Elapsed,Timelimit,NodeList%20,Reason%60 > "$D/sacct.txt"
+   cp "results/s8/$st/jobs/${st}_${j}_$id.out" "results/s8/$st/logs/run_meta_${id}_"*.txt "$D"/
+   for tag in $(grep -oh -e '--tag [^ ]*' "scripts/s8/lists/${st}_${j}A.txt" "scripts/s8/lists/${st}_${j}B.txt" | cut -d' ' -f2); do
+     for f in "$tag" "$tag.log" "$tag.meta"; do
+       if [ -e "results/s8/$st/runs/$f" ]; then mv "results/s8/$st/runs/$f" "$D"/; fi
+     done
+   done
+   tar -czf "$P/$A" -C "results/s8/$st/set_aside" "$id"
+   (cd "$P" && sha256sum "$A" > "$A.sha256")
+   ```
+
+   A run that had not started has no files. Run this block once per job.
+2. Send `sacct.txt`, the job output file, and `s8_<stage>_set_aside_<jobid>.tar.gz` with its `.sha256` file. If you know the cause,
+   add a sentence on it. Please do not open the files of the runs. **Then wait for the answer.**
+3. After the answer, and after all jobs of the stage have ended, submit the stage again from the same worktree:
+   `bash scripts/s8/submit_s8.sh <stage> go`. The jobs whose runs are complete print `<tag> exit=97` for each run and end within
+   minutes, and their runs stay as they are. The job that died runs again as a whole, with the same seeds.
+4. When all these jobs have ended, run the commands of section 3 with `P=results/s8/packages_repeat`, and send the files of
+   section 4 from that folder.
+
+A job is repeated once. If it dies again, please send the new record and submit nothing.
+
+### 6. The runs
+
+All runs: native verifier, GSM8K train split, depth set 0 to 8, tail 9, a token budget of 100, at most 32 requests per batch, 30 s
+warmup and 120 s window, `wait_for_all_drafts` on. A tag ends in `_s<seed>`. All runs of a seed are in the same job.
+
+`s14_native128`: N = 128, seeds 4021 and 4022 in job 1, 4023 and 4024 in job 2, 4025 in job 3.
+
+| Tag | Depth | Target rate x |
+|---|---|---|
+| `native_lag_n128_tail9_sync_cap20_gmax8` | chosen by the rule | not used |
+| `native_wisp_stop_n128_tail9_sync_gmax8_x8.4` | chosen by the rule | 8.4 |
+| `native_static_depth8_n128_tail9_sync_x8` | always 8 | 8 |
+| `native_beta1_n128_tail9_sync_betatuned_joinwarm3s_gmax8` | chosen by the rule | not used |
+| `native_fcfs_depth8_n128_tail9_sync` | always 8 | not used |
+
+`s14_native64`: N = 64, seeds 4011 and 4012 in job 1, 4013 and 4014 in job 2, 4015 in job 3.
+
+| Tag | Depth | Target rate x |
+|---|---|---|
+| `native_lag_n64_tail9_sync_cap20_gmax8` | chosen by the rule | not used |
+| `native_wisp_stop_n64_tail9_sync_gmax8_x12.6` | chosen by the rule | 12.6 |
+| `native_static_depth8_n64_tail9_sync_x15` | always 8 | 15 |
+| `native_beta1_n64_tail9_sync_beta1e5_joinwarm3s_gmax8` | chosen by the rule | not used |
+| `native_fcfs_depth8_n64_tail9_sync` | always 8 | not used |
+
+`lag` is the lag rule with a surplus cap of 20. `beta1` is windowed fairness: `beta1e5` is a scale of 100000 with a window of 10 s,
+`betatuned` a scale of 600000 with a window of 60 s, both with 3 s for a joining client. `fcfs` serves in arrival order.
+
+## README of the branch `s12-pilot`
+
 The first section is for the branch `s12-pilot`: two new stages, `s12_depths_fanout` and `s12_limits_native64`. **Run only these
 two stages from this branch.** Everything after it is the README of earlier branches, kept for their stages.
 
