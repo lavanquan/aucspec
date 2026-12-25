@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, Literal
+from typing import Any, Deque, Iterable, Literal
 
 
 @dataclass(frozen=True)
@@ -229,6 +229,29 @@ class ClientProfile:
             scalar_alpha = self.alpha_ucb if use_ucb else self.alpha_hat
             return [scalar_alpha for _ in range(gamma)]
         return [self.positional_alpha(position, use_ucb) for position in range(1, gamma + 1)]
+
+    def shared_acceptance_bounds(
+        self,
+        clients: Iterable[ClientProfile],
+        gamma: int,
+        total_rounds: int,
+    ) -> tuple[list[float], list[float], list[float]]:
+        """Bound of the acceptance at positions 1 to gamma from the counts of all `clients` together, by the formula and
+        the constants of this client's own bound. A position at which none of them has a count keeps the value of this
+        client. Returns (bounds, accepted, rejected), the last two summed over the clients."""
+        clients = list(clients)
+        bounds, accepted, rejected = [], [], []
+        for position in range(1, gamma + 1):
+            good = math.fsum(c.alpha_position_successes.get(position, 0.0) for c in clients)
+            bad = math.fsum(c.alpha_position_failures.get(position, 0.0) for c in clients)
+            accepted.append(good)
+            rejected.append(bad)
+            bounds.append(
+                self._bernstein_ucb(good, bad, total_rounds)[1]
+                if good + bad > 0.0
+                else self.positional_alpha(position, use_ucb=True)
+            )
+        return bounds, accepted, rejected
 
     def observe_acceptance_feedback(
         self,

@@ -1,6 +1,7 @@
 """With the depth form, first requests, speed factors and price profile off, a run is that of commit bbbbd8c, which has none of them.
+With them on, and without the shared acceptance and the order alone, it is that of commit c1ed985, which has neither of the two.
 
-The program of that commit is taken from the history of this repository (`git archive`) and runs in a process of its own, with
+The program of each commit is taken from the history of this repository (`git archive`) and runs in a process of its own, with
 the same fixed models, settings and seed. Nothing is rounded: every round (all columns but the real times), the report of
 the state, run_config.json and summary.json are compared as text.
 
@@ -21,19 +22,29 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-BASE = "bbbbd8c"
+BASE, BEFORE_SHARED = "bbbbd8c", "c1ed985"
 METHODS = ("lag_rule", "windowed_fairness", "deficit", "wisp", "fcfs")
 # steady: all clients from the start. join: client 0 joins at 60 s. trace: 16 clients, 32 join at 30 s and 16 at 45 s, 40
 # leave at 60 s. late: the request of client 3 comes 20 s late, with the stall repair. off: the option that can be written
 # as "off" is written.
 SCENES = [(m, s) for m in METHODS for s in ("steady", "join", "trace")] + [
     ("lag_rule", "late"), ("windowed_fairness", "late"), ("lag_rule", "off")]
+# First requests first without a draft (true), alone and with the depth form and the price ratio; the shared acceptance written as off.
+PARTS = [("lag_rule", scene, parts) for scene in ("steady", "join", "trace") for parts in ("first", "all")] + [
+    ("lag_rule", "late", "all"), ("lag_rule", "trace", "off"), ("lag_rule", "trace", "")]
 # Names and times of one run. They differ between two runs of the same program.
 OF_ONE_RUN = {"run_id", "timestamp", "config_path", "output_csv", "artifacts_dir", "git_commit"}
 
 
-def _change(method, scene):
+def _change(method, scene, parts=""):
     def change(cfg):
+        if parts in ("first", "all"):
+            cfg["controller"]["lag_rule_first_requests"] = True
+        if parts == "all":
+            cfg["controller"]["lag_rule_depth_form"] = {"reaction": 0.3, "half_round": True}
+            cfg["controller"]["lag_rule_price_profile"] = {"fixed_ms": 40.0, "per_request_ms": 0.0, "per_position_ms": 1.5}
+        if parts == "off":
+            cfg["controller"]["lag_rule_shared_acceptance"] = False
         cfg["verification_batching"]["theta_f_fixed_ms"] = 4.0   # a price at which the depth is not at its limit
         if method == "fcfs":
             cfg["controller"]["policy"] = "fixed_gamma"
@@ -51,14 +62,14 @@ def _change(method, scene):
     return change
 
 
-def _write(folder, method, scene):
+def _write(folder, method, scene, parts=""):
     import test_stall_event as program
 
     late = scene == "late"
     patch = pytest.MonkeyPatch()
     sim = program._run(program._simulator(
         patch, folder, "deficit" if method == "fcfs" else method, event=program.LATE if late else None, repair=late,
-        change=_change(method, scene)))
+        change=_change(method, scene, parts)))
     files = {name: json.loads((folder / "run_artifacts" / name).read_text()) for name in ("run_config.json", "summary.json")}
     files = {name: {k: v for k, v in content.items() if k not in OF_ONE_RUN} for name, content in files.items()}
     files["run_config.json"]["simulation"].pop("output_csv")
@@ -67,21 +78,33 @@ def _write(folder, method, scene):
     (folder / "program.txt").write_text(program_file)
 
 
-@pytest.fixture(scope="module")
-def base(tmp_path_factory):
-    folder = tmp_path_factory.mktemp("base")
-    git = subprocess.run(["git", "-C", str(HERE.parents[1]), "archive", "--output", str(folder / "base.tar"), f"{BASE}:legacy/src"],
+def _program_of(commit, folder):
+    git = subprocess.run(["git", "-C", str(HERE.parents[1]), "archive", "--output", str(folder / "base.tar"), f"{commit}:legacy/src"],
                          capture_output=True, text=True)
     if git.returncode != 0:
-        pytest.skip(f"commit {BASE} is not in this copy of the repository: {git.stderr.strip()}")
+        pytest.skip(f"commit {commit} is not in this copy of the repository: {git.stderr.strip()}")
     subprocess.run(["tar", "-xf", str(folder / "base.tar"), "-C", str(folder)], check=True)
+    return folder
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory):
+    folder = _program_of(BASE, tmp_path_factory.mktemp("base"))
     assert "DepthForm" not in (folder / "edge_specsim" / "lag_rule.py").read_text()
     return folder
 
 
-def _case(source, folder, method, scene):
+@pytest.fixture(scope="module")
+def before_shared(tmp_path_factory):
+    folder = _program_of(BEFORE_SHARED, tmp_path_factory.mktemp("before_shared"))
+    text = (folder / "edge_specsim" / "lag_rule.py").read_text()
+    assert "PriceProfile" in text and "shared_acceptance" not in text and "order_only" not in text
+    return folder
+
+
+def _case(source, folder, method, scene, parts=""):
     folder.mkdir()
-    done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(folder), method, scene],
+    done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(folder), method, scene, parts],
                           env={**os.environ, "PYTHONPATH": str(source)}, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-3000:]
     assert Path((folder / "program.txt").read_text()).parent == Path(source).resolve() / "edge_specsim"
@@ -96,6 +119,19 @@ def test_off_equals_the_base(base, tmp_path, method, scene):
         now = now.replace('"lag_rule_first_requests": false, ', "", 1).replace(', "lag_rule_first_requests": false', "", 1)
     rows = json.loads(now)[0][0]
     assert len(rows) > 500 and len({r["gamma"] for r in rows}) > (1 if method != "fcfs" else 0)
+    assert now == before
+
+
+@pytest.mark.parametrize("method, scene, parts", PARTS)
+def test_the_earlier_options_give_the_run_of_the_commit_before(before_shared, tmp_path, method, scene, parts):
+    now = _case(HERE.parent / "src", tmp_path / "now", method, scene, parts)
+    before = _case(before_shared, tmp_path / "before", method, scene, parts if parts != "off" else "")
+    if parts == "off":   # the written option stands in the saved settings, and nowhere else
+        now = now.replace('"lag_rule_shared_acceptance": false, ', "", 1).replace(', "lag_rule_shared_acceptance": false', "", 1)
+    rows, report = json.loads(now)[0]
+    assert len(rows) > 500 and len({r["gamma"] for r in rows}) > 1
+    joiners = {"steady": 0, "join": 1, "trace": 48, "late": 1}[scene]
+    assert len(report.get("first_request_events", [])) == (joiners if parts in ("first", "all") else 0)
     assert now == before
 
 
@@ -122,4 +158,4 @@ def test_a_depth_score_without_a_ratio_has_every_bit_of_the_base(base):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
-    _write(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+    _write(Path(sys.argv[1]), *sys.argv[2:])

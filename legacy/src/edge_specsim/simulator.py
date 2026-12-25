@@ -46,6 +46,7 @@ from .lag_rule import (
     lag_rule_hold_back_mode_setting,
     lag_rule_price_profile_setting,
     lag_rule_setting,
+    lag_rule_shared_acceptance_setting,
     lag_rule_surplus_cap_setting,
     lift_join_active_mean_setting,
     membership_event_setting,
@@ -278,6 +279,7 @@ class EdgeSpecSimulator:
         lag_price_profile = lag_rule_price_profile_setting(
             controller_cfg, lag_rule_enabled, self.cfg.get("verification_batching", {})
         )
+        lag_shared_acceptance = lag_rule_shared_acceptance_setting(controller_cfg, lag_rule_enabled, verify_mode)
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
@@ -599,7 +601,12 @@ class EdgeSpecSimulator:
                     depth_form=lag_depth_form,
                     first_requests=lag_first_requests,
                     price_profile=lag_price_profile,
+                    shared_acceptance=lag_shared_acceptance,
                 )
+                if lag_shared_acceptance:
+                    self.controller.shared_acceptance_bounds = lambda client, gamma: client.shared_acceptance_bounds(
+                        self.clients, gamma, self.total_rounds
+                    )
             else:
                 assert beta_fair_cfg is not None
                 self._lag_rule = BetaFairRAState(
@@ -632,7 +639,9 @@ class EdgeSpecSimulator:
                         f" depth_form_half_round={lag_depth_form.half_round}"
                     )
                 if lag_first_requests:
-                    options += " first_requests=True"
+                    options += f" first_requests={lag_first_requests}"
+                if lag_shared_acceptance:
+                    options += " shared_acceptance=True"
                 if lag_price_profile is not None:
                     options += (
                         f" price_profile={lag_price_profile.fixed_ms},{lag_price_profile.per_request_ms},"

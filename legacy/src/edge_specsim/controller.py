@@ -5,6 +5,7 @@ import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .expectations import expected_useful_tokens, expected_useful_tokens_from_profile
 from .models import ClientProfile
@@ -153,6 +154,10 @@ class OnlineController:
         self._server_slot_state: tuple[int, float, float] | None = None
         self._device_slot_state: dict[int, tuple[int, float, float]] = {}
         self.last_decision_terms: dict[str, float] = {}
+        # controller.lag_rule_shared_acceptance: (client, depth limit) -> the bounds and counts of all clients together
+        self.shared_acceptance_bounds: (
+            Callable[[ClientProfile, int], tuple[list[float], list[float], list[float]]] | None
+        ) = None
         # goodspeed_orig state and parameters (set by the simulator)
         self.goodspeed_budget_tokens = 24
         self.goodspeed_beta = 0.5
@@ -713,6 +718,16 @@ class OnlineController:
         """Verbatim R4 lag rule depth selection (Q_i = 0, pre-truncation)."""
         gmax = max(self.gamma_choices)
         profile = self.decision_acceptance_profile(client, gmax, use_ucb=True)
+        shared = None
+        if (
+            self.shared_acceptance_bounds is not None
+            and client.client_id in self.lag_rule.join_at
+            and client.alpha_observed_tokens == 0
+        ):
+            # For this choice only. The value of the request in a batch still reads the client's own estimate.
+            shared = self.shared_acceptance_bounds(client, gmax)
+            profile = shared[0]
+            self.lag_rule.shared_acceptance_decisions += 1
         q_s = self.server_queue if self.use_virtual_queues else 0.0
         gamma, terms = self.lag_rule.choose_depth(
             client_id=client.client_id,
@@ -722,6 +737,10 @@ class OnlineController:
             q_s=q_s,
             gamma_choices=self.gamma_choices,
         )
+        if self.shared_acceptance_bounds is not None:
+            # By position, joined by commas; empty where the client's own estimate was used.
+            for name, values in zip(("lag_shared_up", "lag_shared_accepted", "lag_shared_rejected"), shared or ((),) * 3):
+                terms[name] = ",".join(repr(value) for value in values)
         self.last_decision_terms = terms
         return gamma
 
