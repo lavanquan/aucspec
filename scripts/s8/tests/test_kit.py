@@ -47,6 +47,8 @@ OUTCOME_WORDS = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepte
                  "questions_completed", "tokens_per", "throughput", "latency")
 # Stages with gate repack: they ran already, and are only packed again, from the worktree where they ran.
 PACKED_AGAIN = ("wisp_fanout_grid", "wisp_native_rest")
+# Stages that are not sent
+CLOSED = ("s13_mixed", "s13_shorten_smoke", "s13_light", "s15_native_steady")
 
 
 def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -59,6 +61,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 # Preflight leaves out a stage with a part that the program does not read
 S13_RUNS = {"s13_fanout_smoke": 4, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50,
             "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6, "s13_shorten_smoke": 2, "s13_light": 10}
+S15_RUNS = {"s15_own": 100, "s15_mixed_own": 20, "s15_native_trace": 10, "s15_native_steady": 20}
 WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
     {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
@@ -76,14 +79,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count, and so are those that the program cannot run yet."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 150} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
     """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 150} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -109,11 +112,11 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
         "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
         "s12_depths_fanout": 30, "s12_limits_native64": 24,
-        **S13_RUNS}
+        **S13_RUNS, **S15_RUNS}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 150
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -128,7 +131,8 @@ def test_shipped_lists_follow_the_stage_table():
     assert [g.gate for g in jobs if g.stage in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES)] == ["open"] * 10
     assert [(g.stage, g.gate) for g in jobs if g.stage in PACKED_AGAIN] == [
         ("wisp_fanout_grid", "repack"), ("wisp_fanout_grid", "repack"), ("wisp_native_rest", "repack")]
-    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES, *PACKED_AGAIN))
+    assert all(g.gate == "go" for g in jobs if g.stage not in ("smoke", "agreement", "tailcheck", *kc.LAG_SMOKE_STAGES, *kc.RA_SMOKE_STAGES, *kc.S11_SMOKE_STAGES, *PACKED_AGAIN, *CLOSED))
+    assert {g.stage for g in jobs if g.gate == "closed"} == set(CLOSED)
 
 
 def test_dropped_common_flag_fails(tmp_path):
@@ -1012,6 +1016,9 @@ def test_values_of_the_words():
     shared = {"controller.lag_rule_shared_acceptance": True}
     profile = {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
                "controller.lag_rule_price_profile.per_position_ms": 1.701}
+    native = {"controller.lag_rule_price_profile.fixed_ms": 20.5, "controller.lag_rule_price_profile.per_request_ms": 3.86,
+              "controller.lag_rule_price_profile.per_position_ms": 0.028}
+    slow, fast = (form | {"controller.lag_rule_depth_form.reaction": reaction} for reaction in (0.15, 0.6))
     for depth, budget in ((4, 100), (8, 180)):
         assert {word: settings(depth) for word, settings in kc.VARIANTS.items()} == {
             "pair2": {"models.target": SECOND_PAIR[0], "models.draft": SECOND_PAIR[1],
@@ -1055,7 +1062,9 @@ def test_values_of_the_words():
                     "dataset.max_new_tokens": 96, "dataset.streaming": False},
             "gsm8kset": {},
             "k0.3half": form, "first": first, "order": {"controller.lag_rule_first_requests": "order_only"}, "shared": shared, "stallfix": repair, "ratio": profile,
-            "shorten": {"controller.lag_rule_shorten_to_fit": True},
+            "shorten": {"controller.lag_rule_shorten_to_fit": True}, "natratio": native, "k0.15half": slow, "k0.6half": fast, "drawn": {},
+            "add-k0.15half-first-stallfix-ratio": slow | first | repair | profile, "add-k0.6half-first-stallfix-ratio": fast | first | repair | profile,
+            "add-k0.3half-first-shared-stallfix-natratio": form | first | shared | repair | native,
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
             "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,
@@ -1757,7 +1766,7 @@ def test_gate_repack_is_read_and_other_words_are_not(tmp_path):
     path.write_text("a 1 native 01:00:00 repack a_1A.txt -\n", encoding="utf-8")
     assert kc.read_stages(path)[0].gate == "repack"
     path.write_text("a 1 native 01:00:00 rerun a_1A.txt -\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="gate must be open, go or repack, got 'rerun'"):
+    with pytest.raises(ValueError, match="gate must be open, go, closed or repack, got 'rerun'"):
         kc.read_stages(path)
 
 

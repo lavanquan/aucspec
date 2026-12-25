@@ -28,6 +28,8 @@ For every line of every list in scripts/s8/stages.txt:
   450 s only with the long question list.
 * a stage in PLANS or CNN_STAGES has seeds that no other stage with the same
   verifier has.
+* a run with the word drawn has the clients and the prompts of its seed
+  (s8_common.drawn_settings), every key with exactly that value.
 * a stage with the words in PROGRAM_WORDS needs a program that reads their
   options, because another one ignores them silently. While the source in
   legacy/src does not name one of them, --stage with this stage fails, and a
@@ -480,7 +482,7 @@ class Preflight:
         if combination:
             self.problems.add(where, f"tag {tag}: {combination}")
             return
-        declared = {}
+        declared = kc.drawn_settings(int(m["seed"])) if kc.DRAWN in tag_words else {}
         for word in tag_words:
             if (
                 m["depth"] is None
@@ -493,6 +495,7 @@ class Preflight:
                 and word not in kc.CNN_WORDS
                 and word not in kc.PROGRAM_WORDS
                 and word not in kc.RUN_WORDS
+                and word != kc.DRAWN
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return

@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (911 runs)"], r.stdout   # 720 + 13 + 178
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1061 runs)"], r.stdout   # 720 + 13 + 178 + 150
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -261,7 +261,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (730 runs)", r.stdout   # s13_light needs no new part
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
-                               kc.SHORTEN_SMOKE)]
+                               kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady")]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -569,7 +569,7 @@ LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_de
     (ADDED, [("fixed_ms=45.72", "fixed_ms=42")], "controller.lag_rule_price_profile.fixed_ms = 42, expected 45.72"),
     (ADDED, [("per_position_ms=1.701", "per_position_ms=2.15")], "controller.lag_rule_price_profile.per_position_ms = 2.15, expected 1.701"),
     (ADDED, [(f"_{ADD}_", "_ratio_")], f"is not a run of stage {SMOKE}"),
-    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, order, shared, stallfix, ratio, shorten, add-"),
+    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, k0.15half, k0.6half, first, order, shared, stallfix, ratio, natratio, shorten, add-"),
     (ADDED, [(f"_{ADD}_", f"_{ADD}_ratio_")], f"unknown combination {ADD} + ratio"),
     (ADDED, [(f"_{ADD}_", "_add-first-ratio_")], "does not follow <mode>_<arm>"),
 ])
@@ -869,7 +869,7 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## Eight stages, each on its own"
+README = "## Eight stages, each on its own"     # of the branch s13-wait: its counts are those of its own worktree
 NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady", kc.SHORTEN_SMOKE, "s13_light")   # in the order of the README
 STARTED = (kc.SHORTEN_SMOKE, "s13_light")   # the ones that may be started from this commit
 
@@ -879,14 +879,16 @@ def _readme_commands():
             for line in block.removeprefix("bash\n").splitlines()]
 
 
-def test_the_readme_starts_with_the_stages_of_this_branch():
+def test_the_readme_of_s13_wait_starts_with_its_stages():
     text = (KIT / "README.md").read_text(encoding="utf-8")
-    opening = text[:text.index("\n## ")]
+    head = "\n## README of the branch `s13-wait`\n"
+    assert text.count(head) == 1
+    before, opening = text[text.index(head):text.index(f"\n{README}\n")].split("This branch, `s13-wait`, ")
+    assert set(re.findall(r"`(s13_\w+)`", before)) == {stage for stage in tk.CLOSED if stage.startswith("s13_")}
     assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
     assert "178 runs in 21 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 178
     assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 21
     assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 12 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 2
-    assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
 def test_the_readme_gives_the_steps_in_order():
@@ -920,12 +922,3 @@ def test_the_readme_names_every_run_and_explains_its_words():
     assert sorted(named) == sorted(tag for stage in NOW for tag in kc.PLANNED_RUNS[stage])
     explained = {word for line in table if line not in rows for word in re.findall(r"`([^`]+)`", line.split("|")[1])}
     assert explained == {word for stage in NOW for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words} - {"sync", "cap20", "gs600"}
-
-
-def test_the_setup_check_of_the_readme_passes(kit):
-    """The command as it is printed."""
-    script = kit()
-    line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
-    command, comment = line.split("   #")
-    r = script("preflight.py", *command.split("preflight.py ")[1].split())
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0], r.stdout

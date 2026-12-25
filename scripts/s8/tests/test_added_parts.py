@@ -35,6 +35,8 @@ ADD, WITHOUT_FIRST = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-stallfix
 JOINED = "add-k0.3half-first-shared-stallfix-ratio"     # for clients that join
 SHARED = {"controller.lag_rule_shared_acceptance"}
 SHORTENED = "add-k0.3half-first-shared-stallfix-ratio-shorten"   # in one short stage
+NATIVE = "add-k0.3half-first-shared-stallfix-natratio"            # under the native verifier
+CONSTANTS = tuple(f"add-k{constant}half-first-stallfix-ratio" for constant in ("0.15", "0.6"))
 SHORTEN = {"controller.lag_rule_shorten_to_fit"}
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
 Arm = kc.S12Arm
@@ -44,7 +46,7 @@ Arm = kc.S12Arm
 
 @pytest.mark.parametrize("arm, words, message", [
     ("lag", "sync cap20", None), ("lift", "sync", None), ("lift", "", None),
-    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", "shorten", ADD, WITHOUT_FIRST, JOINED, SHORTENED)),
+    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", "shorten", "natratio", ADD, WITHOUT_FIRST, JOINED, SHORTENED, NATIVE, *CONSTANTS)),
     ("lag", f"sync cap20 {WITHOUT_FIRST} dyn510", None), ("lift", "sync mixed", None), ("goodspeed", "sync gs600", None),
     ("lag", f"sync cap20 {ADD} train long450", None),
     ("lag", "sync cap20 first ratio", "unknown combination first + ratio"),
@@ -62,7 +64,7 @@ def test_the_known_combinations(arm, words, message):
 
 def test_a_word_names_the_parts_that_are_on():
     assert kc.ADDED_WORD == ADD and kc.JOIN_WORD == JOINED and kc.SHORTEN_WORD == SHORTENED
-    assert list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST, JOINED, SHORTENED]
+    assert list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST, JOINED, SHORTENED, NATIVE, *CONSTANTS]
     for word, parts in kc.ADDED_WORDS.items():
         assert word.removeprefix("add-").split("-") == list(parts)
         assert kc.VARIANTS[word](None) == {key: value for part in parts for key, value in kc.SWITCHES[part].items()}
@@ -90,7 +92,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (911 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (1061 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -169,7 +171,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 44 list files (154 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 74 list files (304 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 
@@ -281,7 +283,7 @@ def _tags_of_slots(stage, job):
 def test_the_runs_of_the_main_stages(stage):
     mode, limit, jobs, heads = MAIN[stage]
     assert [(j.job, j.mode, j.time, j.gate) for j in kc.read_stages() if j.stage == stage] == [
-        (str(k), mode, limit, "go") for k in range(1, len(jobs) + 1)]
+        (str(k), mode, limit, "closed" if stage in tk.CLOSED else "go") for k in range(1, len(jobs) + 1)]
     for job, seeds in enumerate(jobs, 1):
         slots = _tags_of_slots(stage, job)
         assert sorted(sum(slots, [])) == sorted(f"{head}_s{seed}" for head in heads for seed in seeds)
@@ -401,7 +403,7 @@ def test_the_runs_with_shortened_drafts(kit):  # noqa: F811
     batch rule, the shared acceptance and the seed are new. The parts are those of the arm in s13_trace, and the batch rule."""
     tags = [f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s{seed}" for seed in (3961, 3962)]
     assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in kc.read_stages() if j.stage == "s13_shorten_smoke"] == [
-        ("1", "fanout", "01:00:00", "go", "s13_shorten_smoke_1A.txt", "s13_shorten_smoke_1B.txt")]
+        ("1", "fanout", "01:00:00", "closed", "s13_shorten_smoke_1A.txt", "s13_shorten_smoke_1B.txt")]
     assert _tags_of_slots("s13_shorten_smoke", 1) == [[tag] for tag in tags]
     for tag in tags:
         new, old = (pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(name)[2])) for name in (tag, SMOKES["s13_fanout_smoke", "A"][0]))
@@ -708,20 +710,22 @@ def test_full_depth_in_every_native_round_but_the_first_of_a_joiner(change, firs
 
 
 @pytest.mark.parametrize("stage, depth, problems", [("s13_native", 4, 0), ("s13_native", 0, 1), ("another_stage", 0, 0)])
-def test_the_package_of_a_planned_native_run_says_if_a_depth_is_wrong(tmp_path, monkeypatch, stage, depth, problems):
+@pytest.mark.parametrize("largest", [4, 8])
+def test_the_package_of_a_planned_native_run_says_if_a_depth_is_wrong(tmp_path, monkeypatch, stage, depth, problems, largest):
+    """With the depth set 0 to 8 the number of such rounds is reported, and it is no problem."""
     monkeypatch.setattr(kc, "PLANS", {"s13_native": kc.Plan("native", {}, {})})
     raw = tmp_path / "out/runs/x/raw"
     raw.mkdir(parents=True)
     for name in ("x.log", "x.meta"):
         (raw.parents[1] / name).write_text("exit=0\n")
     cfg = base._config()
-    cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, "gamma_choices": [0, 1, 2, 3, 4]}
+    cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, "gamma_choices": list(range(largest + 1))}
     (raw / "run.yaml").write_text(yaml.safe_dump(cfg))
-    df = base._rounds(**{name: [1.0, 2.0] for name in pr.PAPER_COLUMNS + pr.WAIT_COLUMNS + pr.LAG_COLUMNS}, selected_gamma=[4, depth])
+    df = base._rounds(**{name: [1.0, 2.0] for name in pr.PAPER_COLUMNS + pr.WAIT_COLUMNS + pr.LAG_COLUMNS}, selected_gamma=[largest, largest if depth == 4 else depth])
     df.to_csv(raw / "run.csv", index=False)
     fields, found = pr.package_run(stage, "native", "x", tmp_path / "out", tmp_path / "staging", lambda ds, count: [], None)
     # the made-up run is in no list and was not checked against clients or prompts, which the packager says too
-    assert [problem for problem in found if "full depth" in problem] == ["1 native rounds are not at full depth"] * problems
+    assert [problem for problem in found if "full depth" in problem] == ["1 native rounds are not at full depth"] * (problems if largest == 4 else 0)
     assert fields.get("native_rounds_not_at_full_depth") == (None if stage == "another_stage" else problems)
 
 

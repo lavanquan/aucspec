@@ -4,7 +4,8 @@
 # (seq_slots_s8.sh). Stages marked "go" are submitted only with the word go, after a go message.
 # Stages marked "repack" ran already and are only packed again: they are never submitted.
 # Runs preflight.py on the stage first and submits nothing if it fails.
-# A stage s13_* is submitted only from a committed state: nothing is submitted if a tracked file is changed, or if there is an
+# Stages marked "closed" are not sent: they are never submitted.
+# A stage s13_* or s15_* is submitted only from a committed state: nothing is submitted if a tracked file is changed, or if there is an
 # untracked file outside results/. Files that git ignores do not count.
 # --dependency=singleton: a job waits until every earlier job of the same name (stage and job number) has
 # ended, so a stage submitted twice does not share its runs between two jobs that run side by side.
@@ -23,10 +24,13 @@ ROWS=$(awk -v s="$STAGE" '$1 !~ /^#/ && $1 == s' $K/stages.txt)
 if awk '{print $5}' <<<"$ROWS" | grep -qx repack; then
   echo "!! stage $STAGE is only packed again, from the worktree where it ran: nothing was submitted (README, Pack again, no run)" >&2; exit 2
 fi
+if awk '{print $5}' <<<"$ROWS" | grep -qx closed; then
+  echo "!! stage $STAGE is closed: nothing was submitted" >&2; exit 2
+fi
 if awk '{print $5}' <<<"$ROWS" | grep -qx go && [ "$GO" != go ]; then
   echo "!! stage $STAGE runs only after a go message: bash $K/submit_s8.sh $STAGE go" >&2; exit 2
 fi
-if [[ $STAGE == s13_* ]]; then
+if [[ $STAGE == s13_* || $STAGE == s15_* ]]; then
   CHANGED=$(git status --porcelain --untracked-files=no) \
     && NEW=$(git status --porcelain --untracked-files=all -- . ":(exclude)results") \
     && OTHER=$(git status --porcelain --untracked-files=all -- results ":(exclude)results/s8") \

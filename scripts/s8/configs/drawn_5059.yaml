@@ -1,0 +1,743 @@
+# Written by scripts/s8/balanced_lists.py: configs/capacity_frontier_v2_screen.yaml with the clients and the prompts of seed 5059
+# (drawn_settings in s8_common.py). Client CC has the class pPP-cCC.
+decoding:
+  mode: greedy
+  temperature: 0.0
+models:
+  target: Qwen/Qwen2.5-7B-Instruct
+  draft: Qwen/Qwen2.5-1.5B-Instruct
+  draft_devices:
+  - cuda:1
+  - cuda:2
+  - cuda:3
+  - cuda:4
+  - cuda:5
+  - cuda:6
+  - cuda:7
+  target_gpu_memory_utilization: 0.7
+  target_max_model_len: 4096
+  target_dtype: auto
+  target_enforce_eager: false
+  target_enable_prefix_caching: true
+  target_verify_mode: prefix_fanout
+dataset:
+  name: gsm8k
+  split: test
+  num_questions: 300
+  shuffle: true
+  seed: 5059
+  shuffle_buffer: 1000
+  max_new_tokens: 96
+simulation:
+  seed: 42
+  num_clients: 8
+  draft_execution_mode: shared_gpu_emulation
+  gamma_max: 4
+  controller_v: 50.0
+  min_interactivity_tps: 2.0
+  server_price_scale: 0.02
+  nested_population: true
+  questions_per_client: 40
+  population_n_max: 30
+  output_csv: results/capacity_frontier/PLACEHOLDER/raw/PLACEHOLDER.csv
+experiment:
+  warmup_seconds: 30
+  stop_at_measurement_end: true
+  measurement_seconds: null
+  seeds:
+  - 1
+controller:
+  policy: capacity_dpp
+  gamma_choices:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  fixed_gamma: 4
+  min_exploration_rounds: 2
+  exploration_gamma: 1
+  exploration_epsilon: 0.05
+  V: 50.0
+  min_interactivity_tps: 2.0
+  server_price_scale: 0.02
+  verifier_price_lambda: 1.0
+  draft_latency_weight: 0.0
+  uplink_latency_weight: 0.0
+  use_virtual_queues: true
+  goodspeed_orig:
+    budget_tokens: 43
+    beta: 0.5
+    eta: 0.1
+    alpha0: 0.5
+    goodput_unit: per_second
+  learning:
+    mode: bernstein_censored
+    alpha_prior_success: 1.0
+    alpha_prior_failure: 1.0
+    confidence_delta: 0.05
+    alpha_min: 1.0e-06
+    alpha_max: 0.999999
+    discount: 0.98
+    ucb_coefficient: 1.5
+    window_size: 64
+control:
+  slot_ms: 100.0
+verification_batching:
+  scheduler: capacity_knapsack
+  max_batch_size: 32
+  batch_wait_ms: 150.0
+  budget_mode: fixed
+  verify_token_budget: 100
+  target_replication_factor: 1
+  utility_lambda: 0.25
+  service_time_model: batch_wall
+  causal_batching: true
+clients:
+  channel_model: iid_block_fading
+  rtt_ms_range:
+  - 15.0
+  - 100.0
+  uplink_mbps_range:
+  - 5.0
+  - 50.0
+  downlink_mbps_range:
+  - 10.0
+  - 100.0
+  uplink_base_snr_db_range:
+  - 8.0
+  - 18.0
+  downlink_base_snr_db_range:
+  - 10.0
+  - 20.0
+  uplink_snr_jitter_db_range:
+  - 1.0
+  - 4.0
+  downlink_snr_jitter_db_range:
+  - 1.0
+  - 4.0
+  snr_block_duration_ms_range:
+  - 100.0
+  - 100.0
+  snr_period_ms_range:
+  - 500.0
+  - 3000.0
+  packet_loss_range:
+  - 0.0
+  - 0.0
+  draft_tokens_per_second_range:
+  - 40.0
+  - 40.0
+  draft_fixed_latency_ms_range:
+  - 5.0
+  - 20.0
+  draft_speed_multiplier_range:
+  - 0.7
+  - 1.5
+  shared_wireless:
+    total_uplink_bandwidth_mhz: 40.0
+    total_downlink_bandwidth_mhz: 80.0
+    uplink_allocator: square-root
+    downlink_allocator: queue-weighted
+  client_classes:
+    p00-c02:
+      probability: 0.05138198310116138
+      rtt_ms:
+      - 30.647449148266332
+      - 30.647449148266332
+      draft_fixed_latency_ms_range:
+      - 19.017262868828876
+      - 19.017262868828876
+      draft_slowdown: 0.9466543158928808
+    p01-c32:
+      probability: 0.01124994804021101
+      rtt_ms:
+      - 51.46319204941202
+      - 51.46319204941202
+      draft_fixed_latency_ms_range:
+      - 16.467410803663363
+      - 16.467410803663363
+      draft_slowdown: 1.0493414855414964
+    p02-c45:
+      probability: 0.005731422803589958
+      rtt_ms:
+      - 61.8421646048406
+      - 61.8421646048406
+      draft_fixed_latency_ms_range:
+      - 10.010943874660711
+      - 10.010943874660711
+      draft_slowdown: 1.3196653535486123
+    p03-c21:
+      probability: 0.01411583978451314
+      rtt_ms:
+      - 31.07757177181647
+      - 31.07757177181647
+      draft_fixed_latency_ms_range:
+      - 17.760412591713205
+      - 17.760412591713205
+      draft_slowdown: 0.6876565657980497
+    p04-c51:
+      probability: 0.00976471536184248
+      rtt_ms:
+      - 86.06119432937892
+      - 86.06119432937892
+      draft_fixed_latency_ms_range:
+      - 11.169816810237961
+      - 11.169816810237961
+      draft_slowdown: 1.5294857999441056
+    p05-c35:
+      probability: 0.0018074048233150397
+      rtt_ms:
+      - 93.35596366943317
+      - 93.35596366943317
+      draft_fixed_latency_ms_range:
+      - 15.85546839675604
+      - 15.85546839675604
+      draft_slowdown: 0.8712752953643761
+    p06-c13:
+      probability: 0.002745740153368814
+      rtt_ms:
+      - 24.4828494103024
+      - 24.4828494103024
+      draft_fixed_latency_ms_range:
+      - 9.792034422705898
+      - 9.792034422705898
+      draft_slowdown: 1.3320794314128759
+    p07-c20:
+      probability: 0.014989975575625591
+      rtt_ms:
+      - 42.11657076900887
+      - 42.11657076900887
+      draft_fixed_latency_ms_range:
+      - 14.605772197621608
+      - 14.605772197621608
+      draft_slowdown: 1.120364700574516
+    p08-c58:
+      probability: 0.02025518026950246
+      rtt_ms:
+      - 29.570596885769962
+      - 29.570596885769962
+      draft_fixed_latency_ms_range:
+      - 12.179046173999051
+      - 12.179046173999051
+      draft_slowdown: 1.455930490965275
+    p09-c11:
+      probability: 0.007467535169285888
+      rtt_ms:
+      - 86.92808536445254
+      - 86.92808536445254
+      draft_fixed_latency_ms_range:
+      - 9.87870904474973
+      - 9.87870904474973
+      draft_slowdown: 0.7514867334423458
+    p10-c12:
+      probability: 0.0016103443553359131
+      rtt_ms:
+      - 33.8468660130463
+      - 33.8468660130463
+      draft_fixed_latency_ms_range:
+      - 7.79633888568214
+      - 7.79633888568214
+      draft_slowdown: 0.691114768728658
+    p11-c49:
+      probability: 0.0036078078834093086
+      rtt_ms:
+      - 99.30705456944831
+      - 99.30705456944831
+      draft_fixed_latency_ms_range:
+      - 18.612527675727467
+      - 18.612527675727467
+      draft_slowdown: 0.7084613096113581
+    p12-c19:
+      probability: 0.030353729280304442
+      rtt_ms:
+      - 52.95141443614479
+      - 52.95141443614479
+      draft_fixed_latency_ms_range:
+      - 9.441292049131182
+      - 9.441292049131182
+      draft_slowdown: 1.0306045531551014
+    p13-c61:
+      probability: 0.0287581743913099
+      rtt_ms:
+      - 35.82099517899453
+      - 35.82099517899453
+      draft_fixed_latency_ms_range:
+      - 16.364151222360192
+      - 16.364151222360192
+      draft_slowdown: 1.491274012998822
+    p14-c28:
+      probability: 0.007620437222899179
+      rtt_ms:
+      - 27.92522918901973
+      - 27.92522918901973
+      draft_fixed_latency_ms_range:
+      - 18.903891087328656
+      - 18.903891087328656
+      draft_slowdown: 1.4229529402429195
+    p15-c10:
+      probability: 0.008613073349034606
+      rtt_ms:
+      - 64.55982954365598
+      - 64.55982954365598
+      draft_fixed_latency_ms_range:
+      - 9.837764794594674
+      - 9.837764794594674
+      draft_slowdown: 0.8844669052162472
+    p16-c47:
+      probability: 0.03632397279841659
+      rtt_ms:
+      - 95.98347111943862
+      - 95.98347111943862
+      draft_fixed_latency_ms_range:
+      - 16.730475878377067
+      - 16.730475878377067
+      draft_slowdown: 1.7149976865859928
+    p17-c57:
+      probability: 0.03987144795302794
+      rtt_ms:
+      - 94.40635116356938
+      - 94.40635116356938
+      draft_fixed_latency_ms_range:
+      - 16.076470994230974
+      - 16.076470994230974
+      draft_slowdown: 0.6730942703960388
+    p18-c56:
+      probability: 0.012553013504764288
+      rtt_ms:
+      - 60.690362892006995
+      - 60.690362892006995
+      draft_fixed_latency_ms_range:
+      - 15.314965814372968
+      - 15.314965814372968
+      draft_slowdown: 0.7245918883032454
+    p19-c26:
+      probability: 0.014375213238878082
+      rtt_ms:
+      - 32.29955819117076
+      - 32.29955819117076
+      draft_fixed_latency_ms_range:
+      - 6.446506445975357
+      - 6.446506445975357
+      draft_slowdown: 1.446850166741981
+    p20-c23:
+      probability: 0.008276906622871338
+      rtt_ms:
+      - 89.83126979650645
+      - 89.83126979650645
+      draft_fixed_latency_ms_range:
+      - 18.03305098383676
+      - 18.03305098383676
+      draft_slowdown: 0.7364051398800353
+    p21-c59:
+      probability: 0.001468959345549914
+      rtt_ms:
+      - 73.78686315620371
+      - 73.78686315620371
+      draft_fixed_latency_ms_range:
+      - 17.27146489174666
+      - 17.27146489174666
+      draft_slowdown: 0.8524571435289074
+    p22-c42:
+      probability: 0.010520408375952306
+      rtt_ms:
+      - 62.33420163042438
+      - 62.33420163042438
+      draft_fixed_latency_ms_range:
+      - 7.7192149445342215
+      - 7.7192149445342215
+      draft_slowdown: 0.7044990621111341
+    p23-c25:
+      probability: 0.01245711870294497
+      rtt_ms:
+      - 72.83971092507826
+      - 72.83971092507826
+      draft_fixed_latency_ms_range:
+      - 5.9926697441125185
+      - 5.9926697441125185
+      draft_slowdown: 1.4880376296586597
+    p24-c08:
+      probability: 0.015726988478685033
+      rtt_ms:
+      - 27.977002920902958
+      - 27.977002920902958
+      draft_fixed_latency_ms_range:
+      - 19.69932871701308
+      - 19.69932871701308
+      draft_slowdown: 1.0407542240575847
+    p25-c00:
+      probability: 0.0423219922256764
+      rtt_ms:
+      - 19.18968408440159
+      - 19.18968408440159
+      draft_fixed_latency_ms_range:
+      - 8.882475205812376
+      - 8.882475205812376
+      draft_slowdown: 1.020467399962511
+    p26-c30:
+      probability: 0.05034119504310092
+      rtt_ms:
+      - 76.61563960282805
+      - 76.61563960282805
+      draft_fixed_latency_ms_range:
+      - 6.520874910629787
+      - 6.520874910629787
+      draft_slowdown: 0.9196637041544906
+    p27-c04:
+      probability: 0.02329671101178199
+      rtt_ms:
+      - 99.95902145404985
+      - 99.95902145404985
+      draft_fixed_latency_ms_range:
+      - 19.432313738053253
+      - 19.432313738053253
+      draft_slowdown: 1.1346310389888048
+    p28-c55:
+      probability: 0.017712968794845796
+      rtt_ms:
+      - 96.25037970427658
+      - 96.25037970427658
+      draft_fixed_latency_ms_range:
+      - 18.7075611999145
+      - 18.7075611999145
+      draft_slowdown: 1.8131246783393187
+    p29-c31:
+      probability: 0.021638426459311022
+      rtt_ms:
+      - 96.43996983159866
+      - 96.43996983159866
+      draft_fixed_latency_ms_range:
+      - 16.758466681890635
+      - 16.758466681890635
+      draft_slowdown: 0.7216952492072815
+    p30-c16:
+      probability: 0.010818161768753942
+      rtt_ms:
+      - 27.494179735297017
+      - 27.494179735297017
+      draft_fixed_latency_ms_range:
+      - 19.790557772559794
+      - 19.790557772559794
+      draft_slowdown: 1.0402126158304363
+    p31-c50:
+      probability: 0.007333236205695592
+      rtt_ms:
+      - 36.83329915901651
+      - 36.83329915901651
+      draft_fixed_latency_ms_range:
+      - 16.079996127857235
+      - 16.079996127857235
+      draft_slowdown: 1.9874169324939284
+    p32-c63:
+      probability: 0.004766859222353204
+      rtt_ms:
+      - 46.61038805935854
+      - 46.61038805935854
+      draft_fixed_latency_ms_range:
+      - 7.077856669704754
+      - 7.077856669704754
+      draft_slowdown: 0.9762203933650017
+    p33-c29:
+      probability: 0.006291786257491161
+      rtt_ms:
+      - 59.33676569051941
+      - 59.33676569051941
+      draft_fixed_latency_ms_range:
+      - 8.915284528000097
+      - 8.915284528000097
+      draft_slowdown: 0.8253857707560946
+    p34-c24:
+      probability: 0.02468919912411338
+      rtt_ms:
+      - 20.962767654334527
+      - 20.962767654334527
+      draft_fixed_latency_ms_range:
+      - 7.8590427027495
+      - 7.8590427027495
+      draft_slowdown: 0.7373808210488575
+    p35-c18:
+      probability: 0.026041702899622265
+      rtt_ms:
+      - 44.98995026809448
+      - 44.98995026809448
+      draft_fixed_latency_ms_range:
+      - 16.81674660785216
+      - 16.81674660785216
+      draft_slowdown: 1.1966901924348348
+    p36-c40:
+      probability: 0.011681877445343436
+      rtt_ms:
+      - 32.802975341233875
+      - 32.802975341233875
+      draft_fixed_latency_ms_range:
+      - 10.075679228300821
+      - 10.075679228300821
+      draft_slowdown: 1.071519948229197
+    p37-c39:
+      probability: 0.014263158363972628
+      rtt_ms:
+      - 68.60288049362887
+      - 68.60288049362887
+      draft_fixed_latency_ms_range:
+      - 17.742374775727914
+      - 17.742374775727914
+      draft_slowdown: 0.9223906240688384
+    p38-c27:
+      probability: 0.039188358445943816
+      rtt_ms:
+      - 84.68502590945504
+      - 84.68502590945504
+      draft_fixed_latency_ms_range:
+      - 18.73915703483
+      - 18.73915703483
+      draft_slowdown: 1.3851555081187579
+    p39-c44:
+      probability: 0.03237442633958976
+      rtt_ms:
+      - 22.258369115407984
+      - 22.258369115407984
+      draft_fixed_latency_ms_range:
+      - 6.267154654570728
+      - 6.267154654570728
+      draft_slowdown: 1.8879363402778548
+    p40-c17:
+      probability: 0.0033054387359834347
+      rtt_ms:
+      - 73.52159781586468
+      - 73.52159781586468
+      draft_fixed_latency_ms_range:
+      - 5.77005814132904
+      - 5.77005814132904
+      draft_slowdown: 1.0230835722395892
+    p41-c37:
+      probability: 0.01255316106597748
+      rtt_ms:
+      - 26.585866897875153
+      - 26.585866897875153
+      draft_fixed_latency_ms_range:
+      - 5.513389069625924
+      - 5.513389069625924
+      draft_slowdown: 0.7198909837229689
+    p42-c43:
+      probability: 0.03739716799299497
+      rtt_ms:
+      - 58.54717887107924
+      - 58.54717887107924
+      draft_fixed_latency_ms_range:
+      - 18.749268367242134
+      - 18.749268367242134
+      draft_slowdown: 0.8890823878751494
+    p43-c38:
+      probability: 0.0345619988638981
+      rtt_ms:
+      - 19.06869194499798
+      - 19.06869194499798
+      draft_fixed_latency_ms_range:
+      - 12.662745691091878
+      - 12.662745691091878
+      draft_slowdown: 0.9326665044800858
+    p44-c14:
+      probability: 0.007189675923557681
+      rtt_ms:
+      - 29.186888733448725
+      - 29.186888733448725
+      draft_fixed_latency_ms_range:
+      - 18.735516028546037
+      - 18.735516028546037
+      draft_slowdown: 0.8133968943000871
+    p45-c62:
+      probability: 0.0019712400325906376
+      rtt_ms:
+      - 33.25144959525602
+      - 33.25144959525602
+      draft_fixed_latency_ms_range:
+      - 14.786810453472391
+      - 14.786810453472391
+      draft_slowdown: 1.969735752371743
+    p46-c48:
+      probability: 0.01431808346665342
+      rtt_ms:
+      - 16.58203267981831
+      - 16.58203267981831
+      draft_fixed_latency_ms_range:
+      - 16.42257751258101
+      - 16.42257751258101
+      draft_slowdown: 1.3440501277928878
+    p47-c41:
+      probability: 0.01325392475639453
+      rtt_ms:
+      - 92.87511405572974
+      - 92.87511405572974
+      draft_fixed_latency_ms_range:
+      - 16.291068568460062
+      - 16.291068568460062
+      draft_slowdown: 1.2716294330345115
+    p48-c06:
+      probability: 0.006013969075757131
+      rtt_ms:
+      - 55.01952587488985
+      - 55.01952587488985
+      draft_fixed_latency_ms_range:
+      - 11.317206385378565
+      - 11.317206385378565
+      draft_slowdown: 1.7899167692164188
+    p49-c36:
+      probability: 0.01031046130013169
+      rtt_ms:
+      - 84.30697918867412
+      - 84.30697918867412
+      draft_fixed_latency_ms_range:
+      - 6.303810944067033
+      - 6.303810944067033
+      draft_slowdown: 1.362487985079224
+    p50-c22:
+      probability: 0.017498035390366318
+      rtt_ms:
+      - 41.498457495795535
+      - 41.498457495795535
+      draft_fixed_latency_ms_range:
+      - 13.658012285286004
+      - 13.658012285286004
+      draft_slowdown: 0.9875255387942795
+    p51-c53:
+      probability: 0.01988504728893803
+      rtt_ms:
+      - 93.13478283086806
+      - 93.13478283086806
+      draft_fixed_latency_ms_range:
+      - 18.573975932980904
+      - 18.573975932980904
+      draft_slowdown: 1.3618635521814753
+    p52-c01:
+      probability: 0.00828668624226836
+      rtt_ms:
+      - 84.1357088444767
+      - 84.1357088444767
+      draft_fixed_latency_ms_range:
+      - 11.184231204934887
+      - 11.184231204934887
+      draft_slowdown: 0.7067557794481649
+    p53-c09:
+      probability: 0.012875279759876901
+      rtt_ms:
+      - 37.766597139952786
+      - 37.766597139952786
+      draft_fixed_latency_ms_range:
+      - 9.38277788727977
+      - 9.38277788727977
+      draft_slowdown: 0.7740850885902539
+    p54-c34:
+      probability: 0.012679154647133761
+      rtt_ms:
+      - 55.82321026271181
+      - 55.82321026271181
+      draft_fixed_latency_ms_range:
+      - 8.177059274600031
+      - 8.177059274600031
+      draft_slowdown: 1.3671429764135676
+    p55-c46:
+      probability: 0.0011199257141234487
+      rtt_ms:
+      - 83.87053247164387
+      - 83.87053247164387
+      draft_fixed_latency_ms_range:
+      - 14.536670793497356
+      - 14.536670793497356
+      draft_slowdown: 0.841600168345312
+    p56-c05:
+      probability: 0.0007229632928541507
+      rtt_ms:
+      - 44.73522154509864
+      - 44.73522154509864
+      draft_fixed_latency_ms_range:
+      - 13.915409064574135
+      - 13.915409064574135
+      draft_slowdown: 1.1510634724239572
+    p57-c33:
+      probability: 0.0020076995957084565
+      rtt_ms:
+      - 60.02038711296586
+      - 60.02038711296586
+      draft_fixed_latency_ms_range:
+      - 8.890657932031885
+      - 8.890657932031885
+      draft_slowdown: 1.0135150235669501
+    p58-c60:
+      probability: 0.02349999533062963
+      rtt_ms:
+      - 74.63365882599967
+      - 74.63365882599967
+      draft_fixed_latency_ms_range:
+      - 15.824283513101896
+      - 15.824283513101896
+      draft_slowdown: 1.584320936754452
+    p59-c03:
+      probability: 0.022775131971811247
+      rtt_ms:
+      - 47.34329427983006
+      - 47.34329427983006
+      draft_fixed_latency_ms_range:
+      - 18.35515847523576
+      - 18.35515847523576
+      draft_slowdown: 1.3009792720489197
+    p60-c07:
+      probability: 0.010897157335547858
+      rtt_ms:
+      - 89.37817471157948
+      - 89.37817471157948
+      draft_fixed_latency_ms_range:
+      - 5.873082578972061
+      - 5.873082578972061
+      draft_slowdown: 1.9676474204505991
+    p61-c15:
+      probability: 0.012710779322153476
+      rtt_ms:
+      - 84.83055507575291
+      - 84.83055507575291
+      draft_fixed_latency_ms_range:
+      - 10.61818895188863
+      - 10.61818895188863
+      draft_slowdown: 1.172079879337818
+    p62-c52:
+      probability: 0.005356215026555922
+      rtt_ms:
+      - 40.079446417202284
+      - 40.079446417202284
+      draft_fixed_latency_ms_range:
+      - 5.54803256877285
+      - 5.54803256877285
+      draft_slowdown: 1.430222904674696
+    p63-c54:
+      probability: 0.00440340767469849
+      rtt_ms:
+      - 84.64628978786305
+      - 84.64628978786305
+      draft_fixed_latency_ms_range:
+      - 17.515461982748086
+      - 17.515461982748086
+      draft_slowdown: 0.6745776613713199
+capacity_search:
+  x_L: 2.0
+  x_U: 6.0
+  x_grid_final:
+  - 3.0
+  - 4.5
+  - 6.0
+  n_ref: 30
+  n_search_cap: 30
+  n_lo_feasible: 1
+  confidence_delta: 0.05
+  initial_seeds: 3
+  max_seeds: 5
+  min_final_seeds: 3
+  warmup_seconds: 30
+  measurement_seconds_final: 120
+  max_measurement_seconds: 240
+  x_tolerance_tps: 0.1
+  x_grid_pilot:
+  - 2.0
+  - 4.0
+  - 6.0
+  rate_tolerance_fraction: 0.05
+  queue_slope_tolerance: 0.02
+  measurement_seconds_pilot: 90

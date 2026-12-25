@@ -32,8 +32,9 @@ results/s8/<stage>/runs/:
   another window than that of the YAML, the rounds file does not have the number
   of rounds that the run log says, the run log has bytes that are not text,
   summary.json or run_config.json is missing or cannot be read, the clients of
-  the run were not all checked against the population file, a client differs
-  from it, a client had no question left, a prompt is not in the catalog, the
+  the run were not all checked against the population file (with the word drawn
+  in the tag: against the clients of the seed, s8_common.drawn_clients), a client
+  differs from it, a client had no question left, a prompt is not in the catalog, the
   commit is not that of the other runs of the stage, lag_price_ratio is empty in a
   run with lag_rule_price_profile, the columns of the shared acceptance are empty
   in the first round of a client that joined, or are not empty for a client that
@@ -46,9 +47,10 @@ results/s8/<stage>/runs/:
   is packed without rounds, and the other runs of the stage as usual.
 * if anything else goes wrong while a run is packed, the run and the error are
   named, its package holds what could be packed, and the other runs follow.
-* native runs of the lag rule in the stages of s8_common.PLANS: a problem if a
-  round is not at full depth. With controller.lag_rule_first_requests the first
-  round of each client that joins later has depth 0 instead.
+* native runs of the lag rule in the stages of s8_common.PLANS: the number of
+  rounds that are not at full depth, and a problem if there is one in a run with
+  the depth set 0 to 4. With controller.lag_rule_first_requests the first round of
+  each client that joins later has depth 0 instead.
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
@@ -256,7 +258,8 @@ def main_stage_problems(fields: dict, cfg: dict, summary: Path) -> list[str]:
             problems.append(f"clients_checked={fields['clients_checked']} of {clients}")
         if fields["clients_param_mismatch"]:
             problems.append(f"clients_param_mismatch={fields['clients_param_mismatch']}")
-    if fields.get("clients_catalog_ran_out", 0):
+    # with cycle_prompts a client starts its questions again after the last one
+    if fields.get("clients_catalog_ran_out", 0) and cfg["simulation"].get("cycle_prompts") is not True:
         problems.append(f"clients_catalog_ran_out={fields['clients_catalog_ran_out']}")
     outside = fields.get("rows_prompt_not_in_catalog", "not checked")
     if outside != 0:
@@ -568,6 +571,12 @@ def population_check(df: pd.DataFrame, population: pd.DataFrame, device_factor: 
             "clients_not_in_population_file": int(len(per.index.difference(pop.index)))}
 
 
+def drawn_population(seed: int) -> pd.DataFrame:
+    """The clients that a run with the word drawn must have, in the form of a population file."""
+    return pd.DataFrame([{"client_id": k, "rtt": client.rtt_ms, "dfix": client.fixed_ms, "tau_d": 1000.0 / client.tokens_per_second}
+                         for k, client in enumerate(kc.drawn_clients(seed))])
+
+
 class Catalog(list):
     """The prompts in order, for a dataset whose sample ids do not end in the place of the prompt. positions: sample id -> place."""
 
@@ -649,6 +658,8 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
     sim, ds, models, ctl = cfg["simulation"], cfg["dataset"], cfg.get("models", {}), cfg["controller"]
     batching = cfg.get("verification_batching", {})
     device_range, device_factor = device_settings(cfg)
+    m = kc.TAG_RE.match(tag)
+    drawn = m is not None and kc.DRAWN in kc.tag_words(m)
     n, qpc, n_max = int(sim["num_clients"]), int(sim["questions_per_client"]), int(sim["population_n_max"])
     out: dict[str, object] = {
         "verify_mode": models.get("target_verify_mode"),
@@ -664,9 +675,11 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         "max_requests": batching.get("max_batch_size", "not set"),
         "verify_token_budget": batching.get("verify_token_budget", "not set"),
         "target_x": sim.get("min_interactivity_tps", "not set"),
-        "device_range": ",".join(map(repr, device_range)),
-        "device_factor": "ends differ" if device_factor is None else f"{device_factor:.9g}",
+        "device_range": "drawn by the seed" if drawn else ",".join(map(repr, device_range)),
+        "device_factor": "drawn by the seed" if drawn else "ends differ" if device_factor is None else f"{device_factor:.9g}",
     }
+    if drawn:
+        out["dataset_seed"] = ds.get("seed", "not set")
     if ds.get("name", "gsm8k") != "gsm8k":   # gsm8k is the default of the loader
         out["dataset"] = ds["name"]
         out["max_article_chars"] = ds.get("max_article_chars", "not set")
@@ -731,12 +744,13 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
     prints = sorted(df["population_fingerprint"].dropna().astype(str).unique()) \
         if "population_fingerprint" in df.columns else []
     out["population_fingerprint"] = ",".join(prints) if prints else "missing"
-    if population is not None:
+    if drawn:   # the clients of the seed, and not those of the population file
+        out.update(population_check(df, drawn_population(int(m["seed"])), speed_factors=speed_factors))
+    elif population is not None:
         out.update(population_check(df, population, device_factor, rtt_ms, speed_factors))
     ran_out, early = run_out_counts(df, n, qpc)
     out["clients_catalog_ran_out"] = ran_out
     out["clients_last_receive_over_5s_before_window_end"] = early
-    m = kc.TAG_RE.match(tag)
     if m and m["depth"] is not None and ctl.get("policy") == "fixed_gamma":
         out["static_depth"] = int(m["depth"])
         out["static_rounds_not_fixed_depth_or_last_round_cut"] = static_depth_violations(df, int(m["depth"]))
@@ -883,7 +897,8 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)
                     fields["native_rounds_not_at_full_depth"] = count
-                    problems += [f"{count} native rounds are not at full depth"] if count else []
+                    if max(cfg["controller"]["gamma_choices"]) == kc.PAPER_DEPTH:   # with a larger depth set, another depth is no fault
+                        problems += [f"{count} native rounds are not at full depth"] if count else []
             if cfg is not None and cfg.get("verification_batching", {}).get("scheduler") == "wisp":
                 counts, found = package_decisions(artifacts / DECISION_LOG, dest, len(df))
                 fields.update(counts)

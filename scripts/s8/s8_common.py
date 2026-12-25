@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import subprocess
 from dataclasses import dataclass, replace
@@ -28,8 +29,9 @@ STATUS_PATHSPEC = ("--", ".", f":(exclude){RESULTS_DIR}")
 
 MODES = ("native", "fanout", "agreement")
 # Gate of a stage in stages.txt. open: submit_s8.sh STAGE; go: submit_s8.sh STAGE go, after a go message;
-# repack: the stage ran already and is only packed again, from the worktree where it ran; it is never submitted.
-GATES = ("open", "go", "repack")
+# closed: the stage is not sent, and its lists are still checked. repack: the stage ran already and is only packed again, from the
+# worktree where it ran. Neither of the two is ever submitted.
+GATES = ("open", "go", "closed", "repack")
 REPACK = "repack"
 
 # Per-client requirement x by number of clients N, the same for every arm.
@@ -120,12 +122,13 @@ CNN_DATASET = {
     "dataset.streaming": False,
 }
 # The parts that can be added to the lag rule, one word for each. All are off by default in the program.
-# k0.3half: the depth reacts to 0.3 x (lag + half of the client's mean tokens per round). first: the first request of a client that
+# k0.3half: the depth reacts to 0.3 x (lag + half of the client's mean tokens per round); k0.15half and k0.6half: the same with 0.15 and
+# with 0.6. first: the first request of a client that
 # joins is served before the others that are not overdue, and has no draft. order: it is served first too, but with its usual draft.
 # shared: until the first drafted token of a client that joined is judged, its depth is chosen with the acceptance of all clients
 # together; under the fan-out verifier the program takes it only with first. stallfix: a client whose request does not arrive leaves the active set.
 # ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
-# per request and per position, measured on GSM8K under the fan-out verifier.
+# per request and per position, measured on GSM8K under the fan-out verifier. natratio: the same with the profile of the native verifier.
 # shorten: some drafts lose their last token if all waiting requests then fit into the batch and it gives at least as many expected
 # tokens per ms of the same profile; the program takes it only with ratio. One stage of
 # two short runs has it, with all parts that the added controller has in a stage with clients that join.
@@ -134,12 +137,16 @@ CNN_DATASET = {
 # balanced_lists.py.
 SWITCHES = {
     "k0.3half": {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True},
+    "k0.15half": {"controller.lag_rule_depth_form.reaction": 0.15, "controller.lag_rule_depth_form.half_round": True},
+    "k0.6half": {"controller.lag_rule_depth_form.reaction": 0.6, "controller.lag_rule_depth_form.half_round": True},
     "first": {"controller.lag_rule_first_requests": True},
     "order": {"controller.lag_rule_first_requests": "order_only"},
     "shared": {"controller.lag_rule_shared_acceptance": True},
     "stallfix": {"controller.stall_repair": True},
     "ratio": {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
               "controller.lag_rule_price_profile.per_position_ms": 1.701},
+    "natratio": {"controller.lag_rule_price_profile.fixed_ms": 20.5, "controller.lag_rule_price_profile.per_request_ms": 3.86,
+                 "controller.lag_rule_price_profile.per_position_ms": 0.028},
     "shorten": {"controller.lag_rule_shorten_to_fit": True},
 }
 # The added controller is the lag rule with all of these parts. This line is the only place where its contents stand. After a change,
@@ -148,8 +155,14 @@ ADDED_SWITCHES = ("k0.3half", "first", "stallfix", "ratio")
 # In a stage with clients that join, it can have the shared acceptance too. Without such clients this part changes no round, so the other
 # stages do not have it.
 JOIN_SWITCHES = tuple(part for name in ADDED_SWITCHES for part in ((name, "shared") if name == "first" else (name,)))
+# Under the native verifier the added controller has the same parts, with the profile of this verifier.
+NATIVE_SWITCHES = tuple("natratio" if part == "ratio" else part for part in JOIN_SWITCHES)
 # Each of these parts can also be left out of the added controller, to see what it does.
 LEFT_OUT = ("first",)
+
+
+# And it can have another constant in place of 0.3.
+OTHER_CONSTANTS = ("k0.15half", "k0.6half")
 
 
 def added_word(left_out: str = "") -> str:
@@ -157,13 +170,24 @@ def added_word(left_out: str = "") -> str:
     return "add-" + "-".join(part for part in ADDED_SWITCHES if part != left_out)
 
 
+def constant_switches(constant: str) -> tuple[str, ...]:
+    """The parts of the added controller with another constant."""
+    return tuple(constant if part == "k0.3half" else part for part in ADDED_SWITCHES)
+
+
+def _constant_word(constant: str) -> str:
+    return "add-" + "-".join(constant_switches(constant))
+
+
 ADDED_WORD = added_word()
 JOIN_WORD = "add-" + "-".join(JOIN_SWITCHES)
+NATIVE_WORD = "add-" + "-".join(NATIVE_SWITCHES)
 SHORTEN_SWITCHES = (*JOIN_SWITCHES, "shorten")
 SHORTEN_WORD = "add-" + "-".join(SHORTEN_SWITCHES)
 # word -> the parts that are on
 ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)} | {
-    JOIN_WORD: JOIN_SWITCHES, SHORTEN_WORD: SHORTEN_SWITCHES}
+    JOIN_WORD: JOIN_SWITCHES, SHORTEN_WORD: SHORTEN_SWITCHES, NATIVE_WORD: NATIVE_SWITCHES} | {
+    _constant_word(constant): constant_switches(constant) for constant in OTHER_CONSTANTS}
 # mixed: the first half of the clients by number drafts twice as fast, the second half at half the speed. rtt200: every client has a
 # round trip of 200 ms. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
 # of 75 s. stall20never: in its first round after 60 s, the request of client 20 never comes.
@@ -184,6 +208,65 @@ RUN_WORDS = {
 LONG_WORDS = ("long300", "long450")
 
 
+# --- clients and prompts of a seed ---------------------------------------------------------------------------------------------------
+# A new simulation.seed alone gives no new clients: vLLM sets the random state of Python to random.seed(0) when it starts, and one number
+# of 32 bits is drawn before the clients are made. So each of the 128 clients had the same round trip, fixed delay and drafting speed in
+# every run. The prompts were the same too, because dataset.seed is always 42. With the word drawn, a run has clients and prompts of its
+# seed: every client has a class of its own in clients.client_classes, and the numbers with which the program chooses the class of each
+# client are known from that state. DRAWN_FOLDER has one config file per seed, written by balanced_lists.py: the usual file with these
+# settings.
+DRAWN = "drawn"
+DRAWN_CLIENTS = 64
+DRAWN_SPEED = 40.0   # the common drafting speed in tokens/s, which the class of a client divides
+DRAWN_FOLDER = "scripts/s8/configs"
+BASE_CONFIG = "configs/capacity_frontier_v2_screen.yaml"
+
+
+@dataclass(frozen=True)
+class Client:
+    rtt_ms: float
+    fixed_ms: float
+    tokens_per_second: float
+
+
+def drawn_clients(seed: int) -> list[Client]:
+    """The clients of a seed, from the ranges of the usual ones: round trip 15 to 100 ms, 20 to 60 tokens/s, fixed delay 5 to 20 ms. A
+    load takes the first ones."""
+    rng = random.Random(f"clients {seed}")
+    drawn = [(rng.uniform(15.0, 100.0), rng.uniform(20.0, 60.0), rng.uniform(5.0, 20.0)) for _ in range(DRAWN_CLIENTS)]
+    return [Client(rtt_ms=trip, fixed_ms=fixed, tokens_per_second=speed) for trip, speed, fixed in drawn]
+
+
+def drawn_classes(seed: int) -> dict[str, dict]:
+    """clients.client_classes for the clients of a seed. The class pPP-cCC belongs to client CC. The program draws one number in [0, 1)
+    for each client in turn, and the class whose interval holds it is the class of the client. The intervals lie in the order of the
+    names, and each border is halfway between two of the numbers."""
+    state = random.Random(0)
+    state.getrandbits(32)
+    numbers = [state.random() for _ in range(DRAWN_CLIENTS)]
+    order = sorted(range(DRAWN_CLIENTS), key=numbers.__getitem__)
+    borders = [0.0, *((numbers[a] + numbers[b]) / 2 for a, b in zip(order, order[1:])), 1.0]
+    clients = drawn_clients(seed)
+    return {f"p{place:02d}-c{client:02d}": {
+        "probability": borders[place + 1] - borders[place],
+        "rtt_ms": [clients[client].rtt_ms] * 2,
+        "draft_fixed_latency_ms_range": [clients[client].fixed_ms] * 2,
+        "draft_slowdown": DRAWN_SPEED / clients[client].tokens_per_second,
+    } for place, client in enumerate(order)}
+
+
+def drawn_settings(seed: int) -> dict[str, object]:
+    """The settings that the word drawn stands for in a run with this seed. The shuffle with dataset.seed gives every client other
+    questions, but the sample ids are the same for all seeds: across seeds, a prompt is known by its text only."""
+    classes = {f"clients.client_classes.{name}.{key}": value for name, settings in drawn_classes(seed).items() for key, value in settings.items()}
+    return {"dataset.seed": seed, "clients.draft_tokens_per_second_range": [DRAWN_SPEED] * 2, **classes}
+
+
+def drawn_config(seed: int) -> str:
+    """The config file with the clients and prompts of a seed, relative to the repository."""
+    return f"{DRAWN_FOLDER}/drawn_{seed}.yaml"
+
+
 def words_problem(arm: str, words: list[str]) -> str | None:
     """What is wrong with the combination of words in a tag, None if it is known. Of the parts of the controller a run has none, one
     alone, or a word of ADDED_WORDS."""
@@ -197,8 +280,14 @@ def words_problem(arm: str, words: list[str]) -> str | None:
         return f"unknown combination {' + '.join(found)}: a run has one of {', '.join((*SWITCHES, *ADDED_WORDS))}"
     if found and (arm != "lag" or "sync" not in words):
         return f"the word {found[0]} needs the arm lag and the word sync"
+    others = [word for word in words if word in ("rtt200", "slow1.5", "slow2")]   # mixed only multiplies the drafting speeds
+    if DRAWN in words and others:
+        return f"unknown combination {DRAWN} + {others[0]}: both set the clients"
     return None
 
+
+# Windowed fairness with a window of 60 s, an age weight of 0.1 and the scale of the word
+SCALES = {"betatuned1e6": 1000000.0, "betatuned3.5e5": 350000.0}
 
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
@@ -241,7 +330,7 @@ VARIANTS = {
         "controller.beta_fair_scale": scale,
         "controller.beta_fair_rate_window_ms": 60000.0,
         "controller.beta_fair_alpha_age": 0.1,
-    } for word, scale in (("betatuned1e6", 1000000.0), ("betatuned3.5e5", 350000.0))},
+    } for word, scale in SCALES.items()},
     "natdyn510": lambda depth: {"simulation.membership_event": "native_dyn_510s"},
     "liftjoin": lambda depth: {"controller.lift_join_active_mean": True},
     "joinwarm3s": lambda depth: {"controller.beta_fair_join_warmup_ms": 3000.0},
@@ -260,6 +349,7 @@ VARIANTS = {
     # words of CNN_STAGES. gsm8kset: the target rate or the constants of the arm are those of GSM8K at this load; the word only names it.
     "cnn": lambda depth: dict(CNN_DATASET),
     "gsm8kset": lambda depth: {},
+    DRAWN: lambda depth: {},   # its settings depend on the seed, see drawn_settings
     **{word: lambda depth, settings=settings: dict(settings) for word, settings in (SWITCHES | CLIENT_WORDS | RUN_WORDS).items()},
     **{word: lambda depth, parts=parts: {key: value for part in parts for key, value in SWITCHES[part].items()}
        for word, parts in ADDED_WORDS.items()},
@@ -269,7 +359,7 @@ WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama", "cyc")
-SCALE_WORDS = ("betatuned1e6", "betatuned3.5e5")
+SCALE_WORDS = tuple(SCALES)
 S12_WORDS = ("max12", "max10", "max6", "gmax8")
 CNN_WORDS = ("cnn", "gsm8kset")
 # Words whose options a program without these parts ignores silently: preflight looks for the options in the source.
@@ -379,7 +469,8 @@ S12_ARMS = {
 
 @dataclass(frozen=True)
 class Plan:
-    """A stage whose lists balanced_lists.py writes. arms: by load, with the same arms at the same places for every load. order: the runs
+    """A stage whose lists balanced_lists.py writes. arms: by load, with the same arms at the same places for every load; a load can have
+    fewer arms than another one, and then lacks the last ones. order: the runs
     (load, place) of slots A and B, written by hand for a stage whose runs are not compared with each other. Every second seed of a job has
     the two slots exchanged."""
     mode: str
@@ -436,6 +527,38 @@ PLANS: dict[str, Plan] = {
     # depth then never decides who is served, and both arms have the one of PAPER_X
     "s13_light": Plan("fanout", {16: (_lag("", 15.5), _arm("static_depth4", "sync", 15.5))}, {"1": (3971, 3972, 3973, 3974, 3975)}),
 }
+
+
+# --- the added controller, its base form and its constants ---------------------------------------------------------------------------------
+def _own(name: str, words: str, minutes: float) -> S12Arm:
+    """A run of these stages. words: of the clients, the prompts and the window. added and base: the lag rule with the added parts and
+    without them. unheld: the added controller without its test that holds back a client that is ahead."""
+    parts = {"added": ADDED_WORD, "base": "", "unheld": f"{ADDED_WORD} holdnever", **{constant: _constant_word(constant) for constant in OTHER_CONSTANTS}}
+    return _arm("fcfs_depth4", f"sync {words}", minutes) if name == "fcfs" else _lag(f"{parts[name]} {words}", minutes)
+
+
+# load -> (words of every run, planned minutes, arms). With 40 and 64 clients every seed has clients and prompts of its own.
+_FEW = ("added", "base", "fcfs")
+_OWN_LOADS = {8: ("", 11.0, _FEW), 16: ("", 15.5, (*_FEW, *OTHER_CONSTANTS)),
+              40: (DRAWN, 23.5, (*_FEW, *OTHER_CONSTANTS, "unheld")), 64: (DRAWN, 26.5, (*_FEW, *OTHER_CONSTANTS, "unheld"))}
+
+
+def _native(words: str, minutes: float) -> tuple[S12Arm, ...]:
+    """The added controller and its base form under the native verifier with the depth set 0 to 8."""
+    return tuple(replace(_lag(f"{word} gmax8 {words}", minutes), largest=8) for word in (NATIVE_WORD, ""))
+
+
+PLANS |= {
+    "s15_own": Plan("fanout", {n: tuple(_own(name, words, minutes) for name in names) for n, (words, minutes, names) in _OWN_LOADS.items()},
+                    {str(job): (5010 + job,) for job in range(1, 6)}),
+    # fast and slow devices, 300 s, with clients and prompts of the seed
+    "s15_mixed_own": Plan("fanout", {64: tuple(_own(name, f"mixed {DRAWN} train long300", 56.0) for name in ("added", "base"))},
+                          {"1": (5051, 5052, 5053, 5054, 5055), "2": (5056, 5057, 5058, 5059, 5060)}),
+    # clients join and leave under the native verifier: 16, 64, 128, 32. A client starts its questions again after the last one
+    "s15_native_trace": Plan("native", {128: _native("natdyn510 cyc", 185.0)}, {str(job): (5070 + job,) for job in range(1, 6)}),
+    "s15_native_steady": Plan("native", {n: _native("", 73.0) for n in (64, 128)}, {"1": (5081, 5082), "2": (5083, 5084), "3": (5085,)}),
+}
+
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3
 

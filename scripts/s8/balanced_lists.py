@@ -14,6 +14,9 @@ run side by side. The order keeps these rules:
 The order is found by a search that draws from random.Random(seed).random() only, so every version of Python finds the same one. If it
 keeps a rule of the first five not, no list is written. A stage whose runs are not compared can give its order by hand (kc.Plan.order).
 
+It also writes the config files with the clients and prompts of a seed, scripts/s8/configs/drawn_<seed>.yaml, for the runs with the word
+kc.DRAWN.
+
 Run, after a change of kc.PLANS:
     bash scripts/s8/python_env_s8.sh scripts/s8/balanced_lists.py     # or any Python from 3.10 on
 """
@@ -24,6 +27,8 @@ import itertools
 import random
 import sys
 from pathlib import Path
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import s12_lists  # noqa: E402
@@ -187,7 +192,26 @@ def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
     return {name: content for stage, plan in kc.PLANS.items() for name, content in stage_lists(reference, stage, plan).items()}
 
 
+def drawn_configs() -> dict[str, str]:
+    """File name -> content: one config file for each seed whose runs have the word kc.DRAWN."""
+    seeds = sorted({int(tag.rsplit("_s", 1)[1]) for runs in kc.PLANNED_RUNS.values() for tag, (_, arm) in runs.items() if kc.DRAWN in arm.words})
+    out = {}
+    for seed in seeds:
+        cfg = yaml.safe_load((kc.REPO_ROOT / kc.BASE_CONFIG).read_text(encoding="utf-8"))
+        for key, value in kc.drawn_settings(seed).items():
+            *parents, leaf = key.split(".")
+            node = cfg
+            for name in parents:
+                node = node.setdefault(name, {})
+            node[leaf] = value
+        out[Path(kc.drawn_config(seed)).name] = (f"# Written by scripts/s8/balanced_lists.py: {kc.BASE_CONFIG} with the clients and the prompts of seed {seed}\n"
+                                                 f"# (drawn_settings in s8_common.py). Client CC has the class pPP-cCC.\n" + yaml.safe_dump(cfg, sort_keys=False))
+    return out
+
+
 def main() -> None:
+    for name, content in drawn_configs().items():
+        (kc.REPO_ROOT / kc.DRAWN_FOLDER / name).write_text(content, encoding="utf-8")
     lists = all_lists()
     for name, content in lists.items():
         (kc.LISTS_DIR / name).write_text(content, encoding="utf-8")

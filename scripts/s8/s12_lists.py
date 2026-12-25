@@ -55,6 +55,8 @@ def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12
     kind, _, depth = arm.arm.partition("_depth")   # static or fcfs, and the depth, for an arm with a fixed depth
     ref_line, = reference[kc.paper_reference_key(mode, f"{kind}_depth{kc.PAPER_DEPTH}" if depth else arm.arm)]
     parts = [ref_line]
+    if kc.DRAWN in arm.words:   # after the config file of the launcher: the program takes the last one
+        parts.append(f"--config {kc.drawn_config(seed)}")
     if arm.arm == "lag":
         parts.append("--set controller.lag_rule=true")
     elif arm.arm == "beta1":
