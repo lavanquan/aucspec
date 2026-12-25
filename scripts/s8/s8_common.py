@@ -446,7 +446,7 @@ def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
 # The main controller in the stages with CNN/DailyMail: LIFT-RA. For another rule change this line, then run cnn_lists.py. A setting
 # that no word stands for yet first needs a word in VARIANTS and in CNN_WORDS.
 CNN_MAIN_ARM = S12Arm("lag", ("sync", "cap20"))
-# A second target rate of the target-rate controller, by load. In simulations of these articles it is stronger than the one for GSM8K.
+# A second target rate of the target-rate controller, by load, beside the one for GSM8K.
 CNN_LOWER_X = {48: 4.0, 64: 3.0}
 # Windowed fairness with its constants of GSM8K as one more arm of the comparison. After a change, run cnn_lists.py.
 CNN_WINDOWED_FAIRNESS = False

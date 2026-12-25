@@ -1,6 +1,6 @@
 # s8 runs: launch kit
 
-This branch, `s13-eval`, has six stages with 158 runs in 18 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
+This branch, `s13-main`, has six stages with 158 runs in 18 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
 `s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
 message.** The two stages with `smoke` in their name belong to an earlier commit with a worktree and a README of its own; please leave
 that worktree as it is. Everything after the first section is the README of earlier branches, kept for their stages.
@@ -36,7 +36,8 @@ there. If it prints `Failed to load dataset`, nothing was submitted, and the spl
 bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'
 ```
 
-If the short stages ran, the split is there already. This command is not tested on the cluster.
+If the short stages ran, the split is there already. The command prepares all splits, about 0.8 GB to download and 1.3 GB on disk. It is
+not tested on the cluster.
 
 ### 2. Submit the stages that the message names
 
@@ -69,7 +70,9 @@ bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --
 ```
 
 The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
-another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason.
+another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason in its
+`sanity.txt`. The packing then ends with exit code 1. If it says `tarball exists, not overwritten`, the stage was packed before: please
+pack it again with `--dest results/s8/packages_repeat` and send both packages.
 
 ### 4. What to send back, for each stage
 

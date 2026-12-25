@@ -392,6 +392,29 @@ def test_the_fit_by_hand():
     assert (fixed, question, price) == (pytest.approx(38.0), pytest.approx(112.0), pytest.approx(2.1))
 
 
+def test_the_standard_errors_by_hand():
+    """The four batches of the test above. Each lies 1 ms from the fit, so the squares sum to 4, with 4 - 3 = 1 degree of freedom.
+    Positions: the squared distances from the mean 20 sum to 400, so the error is sqrt(4 / 400) = 0.1. New questions: distances of 0.5,
+    sum of squares 1, error sqrt(4 / 1) = 2. Fixed part: sqrt(4 x (1 / 4 + 20^2 / 400 + 0.5^2 / 1)) = sqrt(6). The times lie
+    -76, -36, 34 and 78 from their mean 136, with squares that sum to 14312."""
+    batches = [(10, 0, 60.0), (30, 0, 100.0), (10, 1, 170.0), (30, 1, 214.0)]
+    errors, explained = fit_price.quality(batches, fit_price.fit(batches))
+    assert errors == (pytest.approx(6 ** 0.5), pytest.approx(2.0), pytest.approx(0.1))
+    assert explained == pytest.approx(1 - 4 / 14312)
+
+
+def test_the_error_of_the_difference_of_the_fixed_parts(tmp_path, capsys, monkeypatch):
+    """Errors of 3 and 4 ms give 5 ms. The values of the package are exact, so its own errors are 0."""
+    package = str(_smoke_package(tmp_path / "p.tar.gz"))
+    assert fit_price.main([package]) == 0
+    assert "difference +30.0 ms with a standard error of 0.0 ms" in capsys.readouterr().out
+    monkeypatch.setattr(fit_price, "quality", lambda batches, solution: ((3.0 if solution[0] > 60 else 4.0, 1.0, 0.1), 0.9))
+    assert fit_price.main([package]) == 0
+    out = capsys.readouterr().out
+    assert "standard errors: 3.0, 1.0 and 0.100 ms" in out and "standard errors: 4.0, 1.0 and 0.100 ms" in out
+    assert "difference +30.0 ms with a standard error of 5.0 ms" in out
+
+
 def test_the_reading_of_a_new_article_is_not_part_of_the_price():
     """T = 40 + 100 new + 2 positions, and large batches hold a new question more often. Positions alone would give
     (500 / 3 - 280 / 3) / 20 = 3.667."""
@@ -726,10 +749,16 @@ def _run_and_pack(sim, monkeypatch, tmp_path, stage, line):
     cfg["simulation"]["output_csv"] = str(raw / "label.csv")
     import edge_specsim.dataset as dataset
     monkeypatch.setattr(tk, "_FakeTarget", type("Fanout", (tk._FakeTarget,), {"verify_mode": "prefix_fanout"}))
-    setattr_ = monkeypatch.setattr
+    setattr_, dump, window = monkeypatch.setattr, yaml.safe_dump, dict(cfg["experiment"])
+
+    def with_the_window_of_the_line(settings, *args, **kwargs):   # the helper of the older tests cuts every run to 22 s
+        settings["experiment"].update(window)
+        return dump(settings, *args, **kwargs)
+    setattr_(tk.yaml, "safe_dump", with_the_window_of_the_line)
     monkeypatch.setattr = lambda owner, name, value: setattr_(owner, name, dataset.load_samples if name == "load_samples" else value)
     rounds = tk._simulate(sim, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
     (raw / "label.yaml").write_text(yaml.safe_dump(tk._written_for(cfg, stage, tag)), encoding="utf-8")
+    (outdir / "runs" / f"{tag}.log").write_text(f"Wrote {len(rounds)} records to label.csv\n", encoding="utf-8")
     dest = tmp_path / "packages"
     assert pr.package_stage(stage, outdir, dest, population_of(rounds, cfg, tmp_path), stages_file=stages, lists_dir=lists) == 0
     return tk._members(dest / f"s8_{stage}_all.tar.gz"), tag, raw / "label.csv"

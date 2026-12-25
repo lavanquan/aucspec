@@ -26,6 +26,17 @@ results/s8/<stage>/runs/:
   these options ignores them silently.
   In summary.json, stall_removed_events is a part of expired_events: a reader
   that adds the two lists counts every removal by the repair twice.
+* runs of the stages in PLANS and CNN_STAGES of s8_common: these are problems
+  too, and not only lines of sanity.txt: exit is not 0, tree_clean is not yes,
+  the run YAML differs from the list line of the tag, the rounds were made with
+  another window than that of the YAML, the rounds file does not have the number
+  of rounds that the run log says, the clients of
+  the run were not all checked against the population file, a client differs
+  from it, a prompt is not in the catalog, or the repair for a client whose
+  request does not arrive removed another client than that of
+  simulation.stall_event, or did not remove that one exactly once.
+* a run whose rounds file has no rounds, or ends inside a line, is a problem. It
+  is packed without rounds, and the other runs of the stage as usual.
 * native runs of the lag rule in the stages of s8_common.PLANS: a problem if a
   round is not at full depth. With controller.lag_rule_first_requests the first
   round of each client that joins later has depth 0 instead.
@@ -57,6 +68,7 @@ import hashlib
 import itertools
 import json
 import math
+import re
 import shutil
 import struct
 import sys
@@ -69,6 +81,7 @@ import pandas as pd
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compare_run_config as crc  # noqa: E402
 import s8_common as kc  # noqa: E402
 
 REDUCED_COLUMNS = [
@@ -183,6 +196,77 @@ def option_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
             problems.append(f"stall event: expected one late round, of client {event['client']}, "
                             f"found late rounds of clients: {', '.join(map(str, late)) or 'none'}")
     return problems
+
+
+def main_stage_problems(fields: dict, cfg: dict, summary: Path) -> list[str]:
+    """What makes a run of the stages in PLANS and CNN_STAGES unusable or doubtful, from its sanity fields and its summary.json."""
+    problems = [f"{key}={fields[key]}" for key, good in (("exit", "0"), ("tree_clean", "yes")) if fields[key] != good]
+    clients = int(cfg["simulation"]["num_clients"])
+    if "clients_checked" not in fields:
+        problems.append("the clients were not checked: no population file")
+    else:
+        if fields["clients_checked"] != clients:
+            problems.append(f"clients_checked={fields['clients_checked']} of {clients}")
+        if fields["clients_param_mismatch"]:
+            problems.append(f"clients_param_mismatch={fields['clients_param_mismatch']}")
+    outside = fields.get("rows_prompt_not_in_catalog", "not checked")
+    if outside != 0:
+        problems.append(f"rows_prompt_not_in_catalog={outside}")
+    if cfg.get("controller", {}).get("stall_repair") is True:
+        event = stall_event_of(cfg)
+        expected = [] if event is None else [event["client"]]
+        try:
+            removed = [int(entry[0]) for entry in json.loads(summary.read_text(encoding="utf-8"))["lag_rule"]["stall_removed_events"]]
+        except (OSError, ValueError, KeyError, TypeError, IndexError):   # missing, cut off, or of another program
+            problems.append("stall repair: summary.json has no list of the removed clients")
+        else:
+            if removed != expected:
+                problems.append(f"stall repair: expected removed clients: {', '.join(map(str, expected)) or 'none'}, "
+                                f"found: {', '.join(map(str, removed)) or 'none'}")
+    return problems
+
+
+def settings_problems(stage: str, tag: str, cfg: dict, df: pd.DataFrame) -> list[str]:
+    """The run YAML against the one that the shipped list line of the tag builds, key by key, and the window of the rounds against that of
+    the YAML. preflight.py compares the same lines with the words of the tag."""
+    try:
+        _, mode, line = crc.line_of_tag(tag, stage)
+        wanted = crc.pf.flatten(crc.config_of_line(mode, line))
+    except SystemExit as exc:   # the tag is in no list, or the line cannot be built
+        return [f"the settings were not compared: {exc}"]
+    have = crc.pf.flatten(cfg)
+    # the program writes the size of the catalog over dataset.num_questions when it starts, and the packager checks the output path itself
+    skipped = {"simulation.output_csv", "dataset.num_questions"}
+    problems = [f"{key} is {have.get(key, crc.ABSENT)}, the list line says {wanted.get(key, crc.ABSENT)}"
+                for key in sorted((have.keys() | wanted.keys()) - skipped) if have.get(key, crc.ABSENT) != wanted.get(key, crc.ABSENT)]
+    window = cfg.get("experiment", {})
+    start = 1000.0 * float(window.get("warmup_seconds", 0.0))
+    end = start + 1000.0 * float(window.get("measurement_seconds", 0.0))
+    for column, time in (("experiment_warmup_end_ms", start), ("experiment_measurement_end_ms", end)):
+        if column in df.columns and not (df[column] == time).all():
+            problems.append(f"{column} of the rounds is not {time:g}, as in the run YAML")
+    return problems
+
+
+def count_problems(rounds: int, log: Path) -> list[str]:
+    """Another number of rounds than the program wrote. It puts that number into the run log after the rounds file."""
+    text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+    said = re.findall(r"^Wrote (\d+) records to ", text, re.M)
+    if len(said) != 1:
+        return ["the run log does not say once how many rounds were written"]
+    return [] if rounds == int(said[0]) else [f"the rounds file has {rounds} rounds, the run log says {said[0]}"]
+
+
+def unreadable(path: Path) -> str | None:
+    """Why the rounds of a file cannot be packed: it has no line after its header, or it was cut off inside a line."""
+    lines, last = 0, b""
+    with path.open("rb") as handle:
+        for line in handle:
+            lines += bool(line.strip())
+            last = line
+    if lines < 2:
+        return "the rounds file has no rounds"
+    return None if last.endswith(b"\n") else "the rounds file ends inside a line"
 
 
 def native_depth_violations(df: pd.DataFrame, cfg: dict) -> int:
@@ -596,6 +680,12 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
         csvs = sorted(p for p in (run_dir / "raw").glob("*.csv"))
         if len(csvs) != 1:
             problems.append(f"{len(csvs)} rounds CSV files in {run_dir / 'raw'}")
+        elif (reason := unreadable(csvs[0])) is not None:
+            problems.append(reason)
+            for src, name in ((csvs[0].with_suffix(".yaml"), "run.yaml"),
+                              *((csvs[0].parent / f"{csvs[0].stem}_artifacts" / name, name) for name in UNREAD_FILES)):
+                if src.is_file():
+                    shutil.copy2(src, dest / name)
         else:
             csv_path = csvs[0]
             cfg_path = csv_path.with_suffix(".yaml")
@@ -653,6 +743,10 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     shutil.copy2(artifacts / name, dest / name)
             if cfg is not None:
                 problems += option_problems(cfg, df, artifacts / "run_config.json")
+                if stage in kc.PLANS or stage in kc.CNN_STAGES:
+                    problems += main_stage_problems(fields, cfg, artifacts / "summary.json")
+                    problems += settings_problems(stage, tag, cfg, df)
+                    problems += count_problems(len(df), outdir / "runs" / f"{tag}.log")
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)
                     fields["native_rounds_not_at_full_depth"] = count

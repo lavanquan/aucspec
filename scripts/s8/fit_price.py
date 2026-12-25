@@ -20,6 +20,10 @@ controller is not in a fit. The fit, fixed before the runs: ordinary least squar
 There is no fit if a run is missing, failed or has a problem, if there are fewer than MIN_BATCHES batches, if they do not tell the three
 terms apart, or if p is not above 0. The other dataset is then printed all the same, and the exit code is 1.
 
+Every fitted value comes with its ordinary standard error, and the difference of the two fixed parts with the root of the sum of the two
+squares. In earlier runs on GSM8K with four settings, the error of the fixed part was about as large as its spread between seeds and
+halves of a run (8 against 9 ms, and 6 against 5 ms). It says nothing about a fit over other settings.
+
 Also printed: the same fit without the term for new questions, the wall time of each run, and an estimate for the window of
 s13_cnn_fanout. No rate of any method is computed or printed.
 """
@@ -29,6 +33,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import io
+import math
 import sys
 import tarfile
 from pathlib import Path
@@ -77,15 +82,16 @@ def positions_only(batches: list[Batch]) -> tuple[float, float]:
     return fixed, price
 
 
-def quality(batches: list[Batch], solution: tuple[float, float, float]) -> tuple[float, float]:
-    """(standard error of p, share of the variance of the batch time that the fit explains)."""
+def quality(batches: list[Batch], solution: tuple[float, float, float]) -> tuple[tuple[float, float, float], float]:
+    """((standard errors of c0, cN and p in ms), share of the variance of the batch time that the fit explains)."""
     positions, new, times = (np.array(column, dtype=float) for column in zip(*batches, strict=True))
     fixed, question, price = solution
     rest = float(((times - fixed - question * new - price * positions) ** 2).sum())
     a = np.array([np.ones(len(times)), new, positions]).T
     variance = rest / max(len(times) - 3, 1)
     total = float(((times - times.mean()) ** 2).sum())
-    return float(np.sqrt(variance * np.linalg.inv(a.T @ a)[2, 2])), 1.0 - rest / total if total else 0.0
+    fixed_error, question_error, price_error = map(float, np.sqrt(variance * np.diag(np.linalg.inv(a.T @ a))))
+    return (fixed_error, question_error, price_error), 1.0 - rest / total if total else 0.0
 
 
 def batches_of(rounds: pd.DataFrame) -> list[Batch]:
@@ -147,8 +153,8 @@ def read_package(path: Path) -> dict[str, tuple[list[Batch], float, float] | NoF
     return runs
 
 
-def report(name: str, runs: dict) -> tuple[float, float, float]:
-    """Prints the fit of one dataset and returns it."""
+def report(name: str, runs: dict) -> tuple[tuple[float, float, float], float]:
+    """Prints the fit of one dataset and returns it with the standard error of its fixed part."""
     batches: list[Batch] = []
     for tag in sorted(FITS[name]):
         if isinstance(runs[tag], NoFit):
@@ -157,13 +163,13 @@ def report(name: str, runs: dict) -> tuple[float, float, float]:
     if len(batches) < MIN_BATCHES:
         raise NoFit(f"{len(batches)} batches, at least {MIN_BATCHES} are needed")
     solution = fit(batches)
-    error, explained = quality(batches, solution)
+    errors, explained = quality(batches, solution)
     plain = positions_only(batches)
     print(f"{name}: {len(batches)} batches of {len(FITS[name])} runs")
     print(f"  batch time = {solution[0]:.1f} + {solution[1]:.1f} x new questions + {solution[2]:.3f} x positions   (ms)")
-    print(f"  standard error of the time per position: {error:.3f} ms; explained part of the variance: {explained:.2f}")
+    print(f"  standard errors: {errors[0]:.1f}, {errors[1]:.1f} and {errors[2]:.3f} ms; explained part of the variance: {explained:.2f}")
     print(f"  without the term for new questions: {plain[0]:.1f} + {plain[1]:.3f} x positions")
-    return solution
+    return solution, errors[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,9 +188,10 @@ def main(argv: list[str] | None = None) -> int:
         except NoFit as exc:
             print(f"!! {name}: no fit: {exc}", file=sys.stderr)
     if len(found) == len(FITS):
-        cnn, gsm8k = found["cnn_dailymail"], found["gsm8k"]
+        (cnn, cnn_error), (gsm8k, gsm8k_error) = found["cnn_dailymail"], found["gsm8k"]
         print("cnn_dailymail against gsm8k:")
-        print(f"  fixed part of a batch: {cnn[0]:.1f} against {gsm8k[0]:.1f} ms, difference {cnn[0] - gsm8k[0]:+.1f} ms")
+        print(f"  fixed part of a batch: {cnn[0]:.1f} against {gsm8k[0]:.1f} ms, difference {cnn[0] - gsm8k[0]:+.1f} ms "
+              f"with a standard error of {math.hypot(cnn_error, gsm8k_error):.1f} ms")
         print(f"  time per position: {cnn[2]:.3f} against {gsm8k[2]:.3f} ms, ratio {cnn[2] / gsm8k[2]:.2f}")
     longer = sum(kc.WINDOW.values()) / sum(kc.SMOKE_WINDOW.values())
     print("wall time per run:")

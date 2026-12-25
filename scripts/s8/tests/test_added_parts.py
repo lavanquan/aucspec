@@ -407,14 +407,15 @@ def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypa
         monkeypatch.setattr(tk, "_FakeTarget", type("Fanout", (tk._FakeTarget,), {"verify_mode": "prefix_fanout"}))
     set_window = tk.yaml.safe_dump
 
-    window = {"warmup_seconds": 30.0, "measurement_seconds": 60.0} if "stall20never" in words else dict(kc.SMOKE_WINDOW)
+    window = dict(cfg["experiment"])
 
-    def with_the_short_window(settings, *args, **kwargs):   # the helper of the older tests cuts every run to 22 s
+    def with_the_window_of_the_line(settings, *args, **kwargs):   # the helper of the older tests cuts every run to 22 s
         settings["experiment"].update(window)
         return set_window(settings, *args, **kwargs)
-    monkeypatch.setattr(tk.yaml, "safe_dump", with_the_short_window)
+    monkeypatch.setattr(tk.yaml, "safe_dump", with_the_window_of_the_line)
     rounds = tk._simulate(_simulator, monkeypatch, tmp_path, cfg, "run", wall_clock=True, write=True)
     (raw / "label.yaml").write_text(set_window(tk._written_for(cfg, stage, tag)), encoding="utf-8")
+    (outdir / "runs" / f"{tag}.log").write_text(f"Wrote {len(rounds)} records to label.csv\n", encoding="utf-8")
     catalog = [f"p{k}" for k in range(cfg["simulation"]["population_n_max"] * cfg["simulation"]["questions_per_client"])]
     code = pr.package_stage(stage, outdir, tmp_path / "packages", population_of(rounds, cfg, tmp_path), stages_file=stages, lists_dir=lists, catalog_fn=lambda ds, count: catalog[:count])
     members = tk._members(tmp_path / f"packages/s8_{stage}_all.tar.gz")
@@ -424,7 +425,7 @@ def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypa
     first = rounds.sort_values("draft_start_ms").groupby("client_id").first()
     if "stall20never" in words:     # its request is served in the last batch, after the window
         late = rounds[rounds["stall_delay_ms"] > 0]
-        assert late["client_id"].tolist() == [20] and late["draft_start_ms"].min() >= 60000.0 and late["batch_start_ms"].min() >= 90000.0
+        assert late["client_id"].tolist() == [20] and late["draft_start_ms"].min() >= 60000.0 and late["batch_start_ms"].min() >= 150000.0
         summary = json.loads(members[f"s8_{stage}_all/{tag}/summary.json"])["lag_rule"]
         assert [event[0] for event in summary.get("stall_removed_events", [])] == ([20] if "stallfix" in words else [])
     if "dynsmoke" in words:     # the clients that join have no draft in their first round
@@ -633,7 +634,8 @@ def test_the_package_of_a_planned_native_run_says_if_a_depth_is_wrong(tmp_path, 
     df = base._rounds(**{name: [1.0, 2.0] for name in pr.PAPER_COLUMNS + pr.WAIT_COLUMNS + pr.LAG_COLUMNS}, selected_gamma=[4, depth])
     df.to_csv(raw / "run.csv", index=False)
     fields, found = pr.package_run(stage, "native", "x", tmp_path / "out", tmp_path / "staging", lambda ds, count: [], None)
-    assert found == ["1 native rounds are not at full depth"] * problems
+    # the made-up run is in no list and was not checked against clients or prompts, which the packager says too
+    assert [problem for problem in found if "full depth" in problem] == ["1 native rounds are not at full depth"] * problems
     assert fields.get("native_rounds_not_at_full_depth") == (None if stage == "another_stage" else problems)
 
 
