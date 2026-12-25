@@ -30,7 +30,8 @@ results/s8/<stage>/runs/:
   too, and not only lines of sanity.txt: exit is not 0, tree_clean is not yes,
   the run YAML differs from the list line of the tag, the rounds were made with
   another window than that of the YAML, the rounds file does not have the number
-  of rounds that the run log says, the clients of
+  of rounds that the run log says, the run log has bytes that are not text,
+  summary.json or run_config.json is missing or cannot be read, the clients of
   the run were not all checked against the population file, a client differs
   from it, a client had no question left, a prompt is not in the catalog, the
   commit is not that of the other runs of the stage, lag_price_ratio is empty in a
@@ -51,7 +52,7 @@ results/s8/<stage>/runs/:
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
 
 The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
-into the tarball unread. Nothing about the content is printed: the output is
+into the tarball as they are. Nothing about the content is printed: the output is
 one line per run (packaged or missing, with its exit code) and one per tarball
 (path and sha256 of the tarball). Nothing is written into the output folder of
 the stage: the raw rounds CSVs stay where they are, as they are.
@@ -216,7 +217,7 @@ def is_main_stage(stage: str) -> bool:
 
 
 def commits_of(outdir: Path, tags: list[str]) -> dict[str, str]:
-    """tag -> commit of the job that made it, over the runs that are there."""
+    """tag -> commit of the job that made it, over the runs that are there and whose .meta file can be read."""
     found = {}
     for tag in tags:
         path = outdir / "runs" / f"{tag}.meta"
@@ -224,8 +225,8 @@ def commits_of(outdir: Path, tags: list[str]) -> dict[str, str]:
             try:
                 meta = read_keyvalues(path)
                 found[tag] = slot_meta(outdir, meta.get("job", ""), meta.get("slot", "")).get("commit", "missing")
-            except (OSError, ValueError):   # package_run names the run and the error
-                found[tag] = "missing"
+            except (OSError, ValueError):   # package_run names this run and the error; it is no reason to doubt the others
+                continue
     return found
 
 
@@ -312,13 +313,32 @@ def shared_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
         ([f"shared acceptance: used in {others} rounds of clients that were there from the start"] if others else [])
 
 
-def count_problems(rounds: int, log: Path) -> list[str]:
-    """Another number of rounds than the program wrote. It puts that number into the run log after the rounds file."""
-    text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+def record_problems(artifacts: Path) -> list[str]:
+    """summary.json and run_config.json, which the program writes in every run: missing, or cut off or damaged."""
+    problems = []
+    for name in UNREAD_FILES:
+        path = artifacts / name
+        if not path.is_file():
+            problems.append(f"{name} missing")
+            continue
+        try:
+            whole = isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        except (OSError, ValueError):
+            whole = False
+        problems += [] if whole else [f"{name} cannot be read"]
+    return problems
+
+
+def log_problems(rounds: int, log: Path) -> list[str]:
+    """A run log with bytes that are not text, and another number of rounds than the program wrote. It puts that number into the run log
+    after the rounds file."""
+    content = log.read_bytes() if log.is_file() else b""
+    text = content.decode("utf-8", errors="replace")
+    problems = ["the run log has bytes that are not text"] if text.encode("utf-8") != content or b"\0" in content else []
     said = re.findall(r"^Wrote (\d+) records to ", text, re.M)
     if len(said) != 1:
-        return ["the run log does not say once how many rounds were written"]
-    return [] if rounds == int(said[0]) else [f"the rounds file has {rounds} rounds, the run log says {said[0]}"]
+        return [*problems, "the run log does not say once how many rounds were written"]
+    return problems if rounds == int(said[0]) else [*problems, f"the rounds file has {rounds} rounds, the run log says {said[0]}"]
 
 
 def unreadable(path: Path) -> str | None:
@@ -545,10 +565,10 @@ def load_catalog(dataset_cfg: dict, count: int) -> list[str]:
     return [s.prompt for s in samples] if dataset_cfg.get("name", "gsm8k") == "gsm8k" else Catalog(samples)
 
 
-def read_keyvalues(path: Path) -> dict[str, str]:
+def read_keyvalues(path: Path, errors: str = "strict") -> dict[str, str]:
     out = {}
     if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8", errors=errors).splitlines():
             key, sep, value = line.partition("=")
             if sep:
                 out.setdefault(key, value)
@@ -569,14 +589,18 @@ def slot_meta(outdir: Path, job: str, slot: str) -> dict[str, str]:
 
 
 def companions(outdir: Path, meta: dict[str, str]) -> list[str]:
-    """Runs of the other slot of the same job whose time overlaps this run."""
+    """Runs of the other slot of the same job whose time overlaps this run. The .meta file of another run may hold bytes that are not text:
+    that costs this run nothing, and package_run names the other one."""
     try:
         start, end = int(meta["start_epoch"]), int(meta["end_epoch"])
     except (KeyError, ValueError):
         return []
     found = []
     for path in sorted((outdir / "runs").glob("*.meta")):
-        other = read_keyvalues(path)
+        try:
+            other = read_keyvalues(path, errors="replace")
+        except OSError:
+            continue
         if other.get("job") != meta.get("job") or other.get("slot") == meta.get("slot"):
             continue
         try:
@@ -584,7 +608,7 @@ def companions(outdir: Path, meta: dict[str, str]) -> list[str]:
         except (KeyError, ValueError):
             continue
         if o_start < end and start < o_end:
-            found.append(other.get("tag", path.stem))
+            found.append(path.stem)
     return found
 
 
@@ -818,7 +842,8 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems += settings_problems(stage, tag, cfg, df)
                     problems += ratio_problems(cfg, df)
                     problems += shared_problems(cfg, df)
-                    problems += count_problems(len(df), outdir / "runs" / f"{tag}.log")
+                    problems += record_problems(artifacts)
+                    problems += log_problems(len(df), outdir / "runs" / f"{tag}.log")
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)
                     fields["native_rounds_not_at_full_depth"] = count

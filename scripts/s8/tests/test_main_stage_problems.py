@@ -123,6 +123,7 @@ def test_a_tag_of_no_list_is_a_problem():
     assert problem.startswith("the settings were not compared: no list line has the tag")
 
 
+DAMAGED = "the run log has bytes that are not text"
 SILENT = "the run log does not say once how many rounds were written"
 
 
@@ -132,7 +133,27 @@ SILENT = "the run log does not say once how many rounds were written"
 def test_another_number_of_rounds_than_the_log_says_is_a_problem(tmp_path, log, problems):
     if log is not None:
         (tmp_path / "r.log").write_text(log, encoding="utf-8")
-    assert pr.count_problems(3, tmp_path / "r.log") == problems
+    assert pr.log_problems(3, tmp_path / "r.log") == problems
+
+
+@pytest.mark.parametrize("content, problems", [
+    ("Prompts: 100%|\u2588\u2588| caf\u00e9\nWrote 3 records to y.csv\n".encode(), []),     # a progress bar is text
+    (b"\xff\xfe\x81\nWrote 3 records to y.csv\n", [DAMAGED]), (b"\0\0\0\nWrote 3 records to y.csv\n", [DAMAGED]),
+    (b"Wrote 3 records to y.csv\n\xe2\x96", [DAMAGED]), (b"\xff\nWrote 4 records to y.csv\n", [DAMAGED, "the rounds file has 3 rounds, the run log says 4"]),
+    (b"\xffWrote 3 records to y.csv\n", [DAMAGED, SILENT])])
+def test_bytes_that_are_not_text_in_the_run_log_are_a_problem(tmp_path, content, problems):
+    (tmp_path / "r.log").write_bytes(content)
+    assert pr.log_problems(3, tmp_path / "r.log") == problems
+
+
+def test_a_missing_or_damaged_record_of_the_program_is_a_problem(tmp_path):
+    assert pr.record_problems(tmp_path) == ["summary.json missing", "run_config.json missing"]
+    for name in ("summary.json", "run_config.json"):
+        (tmp_path / name).write_text('{"a": {"b": 1}}', encoding="utf-8")
+    assert pr.record_problems(tmp_path) == []
+    for damaged in (b"", b'{"a": {"b"', b'{"a": "\xff\xfe"}', b"[]"):
+        (tmp_path / "summary.json").write_bytes(damaged)
+        assert pr.record_problems(tmp_path) == ["summary.json cannot be read"]
 
 
 PROFILE = {"controller": {"lag_rule_price_profile": {"fixed_ms": 45.72}}}
@@ -316,3 +337,32 @@ def test_a_shared_acceptance_that_was_not_used_is_named_in_the_package(tmp_path)
         (raw / "label.yaml").write_text(text.replace("controller:\n", "controller:\n  lag_rule_shared_acceptance: true\n"), encoding="utf-8")
     _, members, tags = _pack(tmp_path, NEW, unused)
     assert ["shared acceptance: not used in the first round of" in tk._sanity(members, tag, NEW)["problems"] for tag in tags] == [False, True, False]
+
+
+@pytest.mark.parametrize("stage", [NEW, "tailcheck"])
+@pytest.mark.parametrize("count", [2, 3])
+def test_a_damaged_meta_file_costs_only_its_own_run(tmp_path, capsys, stage, count):
+    """The first run overlaps with the damaged one, which was in the other slot, and still names it."""
+    def damage(outdir, tag):
+        path = outdir / "runs" / f"{tag}.meta"
+        text = path.read_text(encoding="utf-8").replace("slot=A", "slot=B").replace("start_epoch=100", "start_epoch=20")
+        path.write_bytes(text.replace("node=n1", "node=n?").encode().replace(b"n?", b"\xff\xfe\x81"))
+    code, members, tags = _pack(tmp_path, stage, damage, count)
+    out, root = capsys.readouterr().out, f"s8_{stage}_all"
+    assert code == 1 and f"!! {tags[1]}: packed only in part, without its rounds: UnicodeDecodeError" in out and out.count("!! ") == 1
+    for tag in tags[:1] + tags[2:]:
+        assert f"{root}/{tag}/rounds_reduced.csv.gz" in members
+        problems = tk._sanity(members, tag, stage)["problems"]
+        assert "packed only in part" not in problems and "commit=" not in problems
+    assert tk._sanity(members, tags[0], stage)["companion_runs"] == tags[1]
+
+
+def test_a_missing_summary_and_a_damaged_log_are_named_in_the_package(tmp_path):
+    """The run has no part whose check reads the summary."""
+    def damage(outdir, tag):
+        (outdir / "runs" / tag / "raw/label_artifacts/summary.json").unlink()
+        log = outdir / "runs" / f"{tag}.log"
+        log.write_bytes(b"\xff\xfe\x81" + log.read_bytes())
+    _, members, tags = _pack(tmp_path, NEW, damage)
+    problems = [tk._sanity(members, tag, NEW)["problems"] for tag in tags]
+    assert ["summary.json missing" in text for text in problems] == [DAMAGED in text for text in problems] == [False, True, False]
