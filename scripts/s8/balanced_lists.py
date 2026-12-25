@@ -176,10 +176,10 @@ def balanced_order(plan: kc.Plan, search_seed: int = 1) -> dict[str, list[Block]
 
 
 def stage_lists(reference: dict[str, list[str]], stage: str, plan: kc.Plan) -> dict[str, str]:
-    """File name -> content."""
+    """File name -> content. A slot without a run has no file, and a - in its place in stages.txt."""
     return {f"{stage}_{job}{name}.txt": "".join(s12_lists.format_line(reference, stage, n, plan.arms[n][k], seed) + "\n"
                                                for seed, block in zip(plan.job_seeds[job], blocks, strict=True) for n, k in block[slot])
-            for job, blocks in balanced_order(plan).items() for slot, name in enumerate("AB")}
+            for job, blocks in balanced_order(plan).items() for slot, name in enumerate("AB") if any(block[slot] for block in blocks)}
 
 
 def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:

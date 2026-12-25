@@ -58,7 +58,7 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 
 # Preflight leaves out a stage with a part that the program does not read
 S13_RUNS = {"s13_fanout_smoke": 4, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50,
-            "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6}
+            "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6, "s13_shorten_smoke": 1}
 WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
     {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
@@ -113,7 +113,7 @@ def test_shipped_lists_follow_the_stage_table():
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 179
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 180
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1059,6 +1059,7 @@ def test_values_of_the_words():
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
             "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,
+            "add-k0.3half-first-stallfix-ratio-shorten": form | first | repair | profile | {"controller.lag_rule_shorten_to_fit": True},
             "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
             "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
             "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},

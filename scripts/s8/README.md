@@ -1,15 +1,15 @@
 # s8 runs: launch kit
 
-This branch, `s13-trace`, has six stages with 166 runs in 19 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed` and
-`s13_steady`. **Each is sent on its own: run only the stages that the message names, from the commit that it names, and only after a go
-message.** Only one of them may be started from this commit, see section 2. The two stages with `smoke` in their name belong to an
-earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the first section is the
-README of earlier branches, kept for their stages.
+This branch, `s13-wait`, has seven stages with 167 runs in 20 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
+`s13_steady` and `s13_shorten_smoke`. **Each is sent on its own: run only the stages that the message names, from the commit that it
+names, and only after a go message.** Only one of them may be started from this commit, see section 2. Two more stages, both with short
+runs, belong to an earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the
+first section is the README of earlier branches, kept for their stages.
 
-## Six stages, each on its own
+## Seven stages, each on its own
 
-Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
-jobs of another branch. All jobs may run at the same time.
+Each job has two slots of four GPUs; the only job of `s13_shorten_smoke` uses one of them. Each stage has jobs, folders and a package of
+its own, so the stages do not touch each other or the jobs of another branch. All jobs may run at the same time.
 
 ### 1. Setup (once for each commit): a worktree of its own, in a new shell
 
@@ -24,7 +24,7 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (899 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (900 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
@@ -42,11 +42,11 @@ not tested on the cluster.
 
 ### 2. Submit the stages that the message names
 
-Only `s13_trace` is started from this commit. The other five stages are in the tree, but please do not submit them from here: each is
+Only `s13_shorten_smoke` is started from this commit. The other six stages are in the tree, but please do not submit them from here: each is
 started from the commit that its own message names.
 
 ```bash
-bash scripts/s8/submit_s8.sh s13_trace go          # PREFLIGHT OK (20 runs), then 5 jobs, about 2.5 h each
+bash scripts/s8/submit_s8.sh s13_shorten_smoke go   # PREFLIGHT OK (1 runs), then 1 job, about 15 min
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -90,7 +90,7 @@ the sections 3 and 4 here.
 
 All runs: fan-out verifier, 96 new tokens, a token budget of 100, at most 32 requests per batch, depth set 0 to 4,
 `wait_for_all_drafts` on. The window is 120 s after a warmup of 30 s; 480 s with `dyn510`, 270 s with `long300`, 420 s
-with `long450`.
+with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 
 | Stage | Jobs | Seeds | Tags, without the seed |
 |---|---|---|---|
@@ -103,20 +103,31 @@ with `long450`.
 | `s13_steady`, N = 32 | the same | 3941 to 3945 | `fanout_lag_n32_sync_cap20_add-k0.3half-first-stallfix-ratio`, `fanout_lag_n32_sync_cap20`, `fanout_beta1_n32_sync_betatuned1e6`, `fanout_lift_n32_sync_x13.36` |
 | `s13_steady`, N = 40 | the same | 3941 to 3945 | `fanout_lag_n40_sync_cap20_add-k0.3half-first-stallfix-ratio_train_long450`, `fanout_lag_n40_sync_cap20_train_long450`, `fanout_beta1_n40_sync_betatuned_train_long450`, `fanout_lift_n40_sync_train_x12.6` |
 | `s13_stall` | 1 | 3951 to 3953 | `fanout_lag_n40_sync_cap20_stall20never`, `fanout_lag_n40_sync_cap20_stallfix_stall20never` |
+| `s13_shorten_smoke` | 1 | 3961 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio-shorten_dynsmoke` |
 
 | Word in a tag | Meaning |
 |---|---|
 | `add-k0.3half-first-stallfix-ratio` | the lag rule with four added parts, each named in the word. `SWITCHES` in `s8_common.py` has their settings |
 | `add-k0.3half-stallfix-ratio` | the same without the second part, first requests first |
 | `add-k0.3half-first-shared-stallfix-ratio` | the four parts and `shared`: a client that joins starts with the acceptance measured over all clients |
+| `add-k0.3half-first-stallfix-ratio-shorten` | the four parts and `shorten`: some drafts lose their last token if all waiting requests then fit into the batch |
 | `stallfix` | only the third part: a client whose request does not arrive leaves the active set |
 | `cnn`, `gsm8kset` | prompts of CNN/DailyMail, the first 1,280 articles of the shuffled test split; the arm keeps a value chosen for GSM8K |
 | `dyn510`, `joinwarm3s` | clients join and leave during the run; windowed fairness with its rule for clients that join |
+| `dynsmoke` | clients join at 30 s and at 45 s, and most leave at 60 s |
 | `rtt200` | every client has a round trip of 200 ms |
 | `mixed` | the first half of the clients drafts twice as fast, the second half at half the speed |
 | `train`, `long300`, `long450` | the long question list of 116 per client from the train split; a run of 300 s; a run of 450 s |
 | `betatuned`, `betatuned1e6`, `betatuned3.5e5` | windowed fairness at a scale of 6e5, 1e6 and 3.5e5 |
 | `stall20never` | in its first round after 60 s, the request of client 20 never arrives |
+
+**Drafted and verified tokens.** With `shorten`, `gamma` stays the number of drafted tokens. The number that was verified is
+`gamma - lag_shorten_own_dropped`. A round with `accepted_length < gamma` can have lost its last token without a rejection: whoever counts
+rejections, acceptance or verified positions from these runs must use `gamma - lag_shorten_own_dropped` in place of `gamma`. The columns
+`lag_shorten_acted` and `lag_shorten_dropped` are of the whole batch.
+
+`s13_shorten_smoke` only shows that this part works, and no rate of it is read. `check_shortened_run.py` reads its package and prints PASS,
+FAIL or NO EVIDENCE for each of five checks. It is run away from the cluster, on the package that was sent.
 
 On CNN/DailyMail every seed gives a client the same articles, as in the earlier stages: the spread over the seeds does not contain the
 spread over articles.

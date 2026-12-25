@@ -184,10 +184,11 @@ def test_the_shared_acceptance_acts_for_clients_that_join_and_for_no_other():
     assert _shared([(0, 0.0, "0.5")], on=False) == []
 
 
-def _shorten(rows, on=True):
-    """(batch, drafted tokens, lost tokens of the round, positions of the batch, lost tokens of the batch); each batch has two requests."""
+def _shorten(rows, on=True, accepted=0):
+    """(batch, drafted tokens, lost tokens of the round, positions of the batch, lost tokens of the batch); each batch has two requests.
+    accepted: the accepted tokens of every round, or of each."""
     df = pd.DataFrame(rows, columns=["verification_batch_id", "gamma", "lag_shorten_own_dropped", "verification_batch_token_cost", "lag_shorten_dropped"])
-    df["verification_batch_size"], df["lag_shorten_acted"] = 2, df["lag_shorten_dropped"] > 0
+    df["verification_batch_size"], df["lag_shorten_acted"], df["accepted_length"] = 2, df["lag_shorten_dropped"] > 0, accepted
     return pr.shorten_problems({"controller": {"lag_rule_shorten_to_fit": on}}, df)
 
 
@@ -202,6 +203,19 @@ def test_the_lost_tokens_must_fit_the_positions_of_the_batch():
     assert _shorten([*rows[:4], (9, 4, None, 99, 3)]) == ["shortened drafts: empty cells in 1 of 5 rounds"]
     df = pd.DataFrame({"gamma": [1]})
     assert pr.shorten_problems({"controller": {"lag_rule_shorten_to_fit": True}}, df) == []   # the missing columns are named elsewhere
+
+
+def test_no_round_accepts_more_tokens_than_were_verified():
+    """The server verified the whole draft of the first round and logged the shorter one: every sum still fits. Four tokens accepted of a
+    draft of 4 with one lost token are one too many. A client can accept all that was verified, and the last round of batch 9 counts
+    although its batch is not whole."""
+    rows = [(7, 4, 1, 6, 1), (7, 1, 0, 6, 1), (8, 4, 0, 6, 0), (8, 0, 0, 6, 0), (9, 4, 1, 99, 3)]
+    over = "shortened drafts: {} rounds accepted more tokens than were verified"
+    assert _shorten(rows, accepted=[3, 1, 4, 0, 3]) == []
+    assert _shorten(rows, accepted=[4, 1, 4, 0, 3]) == [over.format(1)] and _shorten(rows, accepted=[4, 1, 4, 0, 4]) == [over.format(2)]
+    assert _shorten(rows, accepted=[4, 1, 4, 0, 4], on=False) == []
+    assert _shorten([(7, 4, 1, 7, 1), *rows[1:]], accepted=[4, 1, 4, 0, 3]) == [
+        "shortened drafts: the lost tokens do not fit the positions of 1 batches", over.format(1)]
 
 
 @pytest.mark.parametrize("commits, wrong", [

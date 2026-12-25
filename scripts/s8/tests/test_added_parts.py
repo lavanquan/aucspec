@@ -34,7 +34,8 @@ from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F4
 ADD, WITHOUT_FIRST = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-stallfix-ratio"
 JOINED = "add-k0.3half-first-shared-stallfix-ratio"     # for clients that join
 SHARED = {"controller.lag_rule_shared_acceptance"}
-SHORTEN = {"controller.lag_rule_shorten_to_fit"}   # in no stage
+SHORTENED = "add-k0.3half-first-stallfix-ratio-shorten"   # in one short stage
+SHORTEN = {"controller.lag_rule_shorten_to_fit"}
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
 Arm = kc.S12Arm
 
@@ -43,7 +44,7 @@ Arm = kc.S12Arm
 
 @pytest.mark.parametrize("arm, words, message", [
     ("lag", "sync cap20", None), ("lift", "sync", None), ("lift", "", None),
-    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", "shorten", ADD, WITHOUT_FIRST, JOINED)),
+    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", "shorten", ADD, WITHOUT_FIRST, JOINED, SHORTENED)),
     ("lag", f"sync cap20 {WITHOUT_FIRST} dyn510", None), ("lift", "sync mixed", None), ("goodspeed", "sync gs600", None),
     ("lag", f"sync cap20 {ADD} train long450", None),
     ("lag", "sync cap20 first ratio", "unknown combination first + ratio"),
@@ -60,7 +61,8 @@ def test_the_known_combinations(arm, words, message):
 
 
 def test_a_word_names_the_parts_that_are_on():
-    assert kc.ADDED_WORD == ADD and kc.JOIN_WORD == JOINED and list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST, JOINED]
+    assert kc.ADDED_WORD == ADD and kc.JOIN_WORD == JOINED and kc.SHORTEN_WORD == SHORTENED
+    assert list(kc.ADDED_WORDS) == [ADD, WITHOUT_FIRST, JOINED, SHORTENED]
     for word, parts in kc.ADDED_WORDS.items():
         assert word.removeprefix("add-").split("-") == list(parts)
         assert kc.VARIANTS[word](None) == {key: value for part in parts for key, value in kc.SWITCHES[part].items()}
@@ -88,7 +90,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (899 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (900 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -99,7 +101,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
                 changed += 1
             else:
                 assert a == b
-    assert changed == 11 + 3 + 10 + 5 + 5 + 15
+    assert changed == 11 + 3 + 10 + 5 + 5 + 15 + 1
 
 
 def test_one_more_part_needs_two_entries(kit):  # noqa: F811
@@ -167,7 +169,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 40 list files (142 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 41 list files (143 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 
@@ -287,11 +289,11 @@ def test_the_runs_of_the_main_stages(stage):
             assert order == sorted(order)
 
 
-def test_the_main_stages_and_the_articles_are_166_runs_in_19_jobs(kit):  # noqa: F811
-    stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall"]
-    assert set(stages) == {*MAIN, "s13_cnn_fanout"} and sum(j.stage in stages for j in kc.read_stages()) == 19
+def test_the_main_stages_the_articles_and_the_short_run_are_167_runs_in_20_jobs(kit):  # noqa: F811
+    stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall", "s13_shorten_smoke"]
+    assert set(stages) == {*MAIN, "s13_cnn_fanout", "s13_shorten_smoke"} and sum(j.stage in stages for j in kc.read_stages()) == 20
     r = kit()("preflight.py", "--split-rows", ROWS, *(word for stage in stages for word in ("--stage", stage)))
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (166 runs)"], r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (167 runs)"], r.stdout
 
 
 def test_the_long_runs_of_a_seed_are_in_both_slots():
@@ -392,6 +394,21 @@ def test_the_settings_of_the_short_stage():
         assert a["experiment.stop_at_measurement_end"] is True     # a late request needs it
 
 
+def test_the_run_with_shortened_drafts(kit):  # noqa: F811
+    """One run in one slot. Its settings are those of the first short run with clients that join, and only the batch rule and the seed are
+    new."""
+    tag = f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s3961"
+    assert [(j.job, j.mode, j.time, j.gate, j.list_a, j.list_b) for j in kc.read_stages() if j.stage == "s13_shorten_smoke"] == [
+        ("1", "fanout", "01:00:00", "go", "s13_shorten_smoke_1A.txt", None)]
+    assert [kc.tag_of(kc.split_words(line)) for line in kc.read_list(kc.LISTS_DIR / "s13_shorten_smoke_1A.txt")] == [tag]
+    assert [path.name for path in kc.LISTS_DIR.glob("s13_shorten_smoke_*")] == ["s13_shorten_smoke_1A.txt"]   # no empty list
+    new, old = (pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(name)[2])) for name in (tag, SMOKES["s13_fanout_smoke", "A"][0]))
+    assert {key for key in new | old if new.get(key) != old.get(key)} == {"simulation.seed", "simulation.output_csv"} | SHORTEN
+    assert new["controller.lag_rule_shorten_to_fit"] is True
+    r = kit()("preflight.py", "--split-rows", ROWS, "--stage", "s13_shorten_smoke")
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1 runs)"], r.stdout
+
+
 def test_the_late_request_lies_inside_the_short_window():
     """It is sent after 30 s and arrives about 20 s later, so that the client is taken out and comes back before the run ends at 75 s."""
     event = {key.split(".")[-1]: value for key, value in kc.CLIENT_WORDS["late20"].items()}
@@ -401,7 +418,7 @@ def test_the_late_request_lies_inside_the_short_window():
 
 @pytest.mark.usefixtures("legacy_path")
 @pytest.mark.parametrize("tag", [tag for tags in SMOKES.values() for tag in tags] + [
-    f"{P.format(40)}_stall20never_s3951", f"{P.format(40)}_stallfix_stall20never_s3951", "fanout_fcfs_depth4_n32_sync_rtt200_s3921",
+    f"fanout_lag_n64_sync_cap20_{SHORTENED}_dynsmoke_s3961", f"{P.format(40)}_stall20never_s3951", f"{P.format(40)}_stallfix_stall20never_s3951", "fanout_fcfs_depth4_n32_sync_rtt200_s3921",
     "fanout_beta1_n32_sync_betatuned3.5e5_rtt200_s3921", "fanout_lift_n24_sync_x22.5_s3941",
     f"fanout_lag_n64_sync_cap20_{JOINED}_dyn510_s3911", f"fanout_lag_n64_sync_cap20_{WITHOUT_FIRST}_dyn510_s3911"])
 def test_a_short_run_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, capsys, tag):  # noqa: F811

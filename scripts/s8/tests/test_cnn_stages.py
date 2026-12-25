@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (899 runs)"], r.stdout   # 720 + 13 + 166
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (900 runs)"], r.stdout   # 720 + 13 + 167
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -260,7 +260,8 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     r = _check(script, None)   # a check of all stages names every new stage and leaves it out
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)", r.stdout
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
-        f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall")]
+        f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
+                               kc.SHORTEN_SMOKE)]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -868,9 +869,9 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## Six stages, each on its own"
-NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady")   # in the order of the README
-STARTED = ("s13_trace",)   # the ones that may be started from this commit
+README = "## Seven stages, each on its own"
+NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady", kc.SHORTEN_SMOKE)   # in the order of the README
+STARTED = (kc.SHORTEN_SMOKE,)   # the ones that may be started from this commit
 
 
 def _readme_commands():
@@ -882,9 +883,9 @@ def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
     assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
-    assert "166 runs in 19 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 166
-    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 19
-    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 20 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 5
+    assert "167 runs in 20 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 167
+    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 20
+    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 1 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 1
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -900,8 +901,8 @@ def test_the_readme_gives_the_steps_in_order():
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["899", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
-    assert "Only `s13_trace` is started from this commit. The other five stages are in the tree, but please do not submit them from here" in text
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["900", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
+    assert "Only `s13_shorten_smoke` is started from this commit. The other six stages are in the tree, but please do not submit them from here" in text
     for stage in STARTED:
         assert re.search(rf"submit_s8.sh {stage} go .*then {len(kc.JOB_SEEDS[stage])} jobs?,", text)
 
@@ -912,8 +913,8 @@ def test_the_readme_names_every_run_and_explains_its_words():
     table = [line for line in text[runs:text.index("### 7.")].splitlines() if line.startswith("|")]
     rows, named = [line for line in table if line.startswith("| `s13_")], []
     for line in rows:
-        first, last = map(int, line.split("|")[3].split(" to "))
-        named += [f"{tag}_s{seed}" for tag in re.findall(r"`((?:fanout|native)_\S+)`", line) for seed in range(first, last + 1)]
+        seeds = [int(seed) for seed in line.split("|")[3].split(" to ")]
+        named += [f"{tag}_s{seed}" for tag in re.findall(r"`((?:fanout|native)_\S+)`", line) for seed in range(seeds[0], seeds[-1] + 1)]
         jobs = line.split("|")[2].strip()
         assert jobs in ("the same", str(len(kc.JOB_SEEDS[re.match(r"\| `(\w+)`", line)[1]])))
     assert sorted(named) == sorted(tag for stage in NOW for tag in kc.PLANNED_RUNS[stage])

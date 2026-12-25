@@ -127,7 +127,8 @@ CNN_DATASET = {
 # ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
 # per request and per position, measured on GSM8K under the fan-out verifier.
 # shorten: some drafts lose their last token if all waiting requests then fit into the batch and it gives at least as many expected
-# tokens per ms of the same profile; the program takes it only with ratio. No stage has it.
+# tokens per ms of the same profile; the program takes it only with ratio. One short
+# stage has it, with all parts of the added controller.
 # For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
 # package_runs.py its option to REPORTED_OPTIONS, and to OPTION_COLUMNS if it writes columns. Then run cnn_lists.py and
 # balanced_lists.py.
@@ -158,8 +159,11 @@ def added_word(left_out: str = "") -> str:
 
 ADDED_WORD = added_word()
 JOIN_WORD = "add-" + "-".join(JOIN_SWITCHES)
+SHORTEN_SWITCHES = (*ADDED_SWITCHES, "shorten")
+SHORTEN_WORD = "add-" + "-".join(SHORTEN_SWITCHES)
 # word -> the parts that are on
-ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)} | {JOIN_WORD: JOIN_SWITCHES}
+ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)} | {
+    JOIN_WORD: JOIN_SWITCHES, SHORTEN_WORD: SHORTEN_SWITCHES}
 # mixed: the first half of the clients by number drafts twice as fast, the second half at half the speed. rtt200: every client has a
 # round trip of 200 ms. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
 # of 75 s. stall20never: in its first round after 60 s, the request of client 20 never comes.
@@ -397,6 +401,7 @@ def _lag(words: str, minutes: float) -> S12Arm:
     return _arm("lag", f"sync cap20 {words}", minutes)
 
 
+SHORTEN_SMOKE = "s13_shorten_smoke"
 PLANS: dict[str, Plan] = {
     "s13_fanout_smoke": Plan("fanout", {
         64: (S12Arm("lag", (*_LAG, ADDED_WORD, "dynsmoke"), minutes=15.0), S12Arm("lag", (*_LAG, ADDED_WORD, "mixed"), minutes=15.0)),
@@ -423,6 +428,9 @@ PLANS: dict[str, Plan] = {
     }, {str(k): (3940 + k,) for k in range(1, 6)}),
     # a client that never comes back
     "s13_stall": Plan("fanout", {40: (_lag("stall20never", 24.0), _lag("stallfix stall20never", 24.0))}, {"1": (3951, 3952, 3953)}),
+    # the added controller with the batch rule that shortens drafts, in the condition of the first stage with clients that join: one run,
+    # which check_shortened_run.py reads
+    SHORTEN_SMOKE: Plan("fanout", {64: (_lag(f"{SHORTEN_WORD} dynsmoke", 15.0),)}, {"1": (3961,)}, short=True, order=(((64, 0),), ())),
 }
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3

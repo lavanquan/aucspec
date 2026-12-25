@@ -1,0 +1,246 @@
+"""scripts/s8/check_shortened_run.py and the check of the packager, on whole runs of the program with controller.lag_rule_shorten_to_fit.
+
+The run has the settings of the short GPU run of this option, 64 clients of which some join and leave, but a budget of 90 positions, so
+that the rule acts more often. Fixed formulas and random numbers of a fixed seed stand in for the two models.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import gzip
+import io
+import json
+import random
+import sys
+import tarfile
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import test_stall_event as program  # the whole program; it also puts stand-ins for missing packages
+import yaml
+
+KIT = Path(__file__).resolve().parents[2] / "scripts" / "s8"
+if not (KIT / "check_shortened_run.py").is_file():
+    pytest.skip("the launch kit is not in this copy", allow_module_level=True)
+sys.path.insert(0, str(KIT))
+
+import check_shortened_run as check  # noqa: E402
+import package_runs as pr  # noqa: E402
+
+from edge_specsim import lag_rule as rules  # noqa: E402
+from edge_specsim.models import VerificationResult  # noqa: E402
+from edge_specsim.verification_queue import VerificationRequest  # noqa: E402
+
+PASS, FAIL, NONE = check.PASS, check.FAIL, check.NONE
+TAG = next(iter(check.kc.STAGE_TAGS[check.STAGE]))
+PROFILE = {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}
+SANITY = {"exit": "0", "problems": "none", "missing_columns": "none", "tree_clean": "yes", "shorten_to_fit": "True", "packager_sha256": "a1"}
+
+
+def _target(seed):
+    draw = random.Random(seed)
+
+    class Target(program._Target):
+        """Accepts each drafted token with probability 0.93. A batch takes the time of the profile, 0 to 8 ms more, and 50 ms more if a
+        question starts in it."""
+
+        @staticmethod
+        def verify_batch_sync(payload):
+            batch_ms = 45.72 + 1.701 * sum(len(draft.token_ids) + 1 for _, draft, _ in payload) + draw.uniform(0.0, 8.0)
+            batch_ms += 50.0 * any(len(context) == 3 for context, _, _ in payload)
+            results = []
+            for _, draft, remaining in payload:
+                judged = []
+                while len(judged) < len(draft.token_ids) and (not judged or judged[-1]):
+                    judged.append(float(draw.random() < 0.93))
+                accepted = min(int(sum(judged)), remaining)
+                results.append(VerificationResult(
+                    accepted_length=accepted, committed_token_ids=[9] * min(accepted + 1, remaining), committed_text="",
+                    target_latency_ms=batch_ms / len(payload), acceptance_probabilities=judged))
+            return results
+    return Target
+
+
+def _run(folder, seed=1, budget=90, **parts):
+    """A run of the program, as the packager would hand it to the check."""
+    def settings(cfg):
+        cfg["simulation"].update(membership_event="fanout_dyn_smoke", num_clients=64, population_n_max=64)
+        cfg["dataset"]["num_questions"] = 64 * 40
+        cfg["experiment"].update(warmup_seconds=15.0, measurement_seconds=60.0)
+        cfg["verification_batching"].update(max_batch_size=32, verify_token_budget=budget)
+        cfg["controller"].update({
+            "lag_rule_first_requests": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "stall_repair": True,
+            "lag_rule_price_profile": dict(PROFILE), "lag_rule_shorten_to_fit": True, **parts})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(program, "_Target", _target(seed))
+        sim = program._run(program._simulator(patch, folder, "lag_rule", change=settings))
+    text = pd.DataFrame(sim.records).to_csv(index=False)
+    return check.Run(TAG, dict(SANITY), {"exit": "0"}, sim.cfg, json.loads((folder / "run_artifacts" / "summary.json").read_text()),
+                     pr.read_raw_rounds(io.StringIO(text)))
+
+
+@pytest.fixture(scope="module")
+def good(tmp_path_factory):
+    return _run(tmp_path_factory.mktemp("good"))
+
+
+def _words(run):
+    return [word for word, _ in check.check(run, "a1")]
+
+
+def _changed(run, **columns):
+    """The run with other columns: name -> function of the rounds."""
+    rounds = run.rounds.copy()
+    for name, change in columns.items():
+        rounds[name] = change(rounds)
+    return dataclasses.replace(run, rounds=rounds)
+
+
+def test_a_correct_run_passes(good):
+    results = check.check(good, "a1")
+    assert [word for word, _ in results] == [PASS] * 5, results
+    assert pr.shorten_problems(good.cfg, good.rounds) == []
+    acted = good.rounds.groupby("verification_batch_id")["lag_shorten_acted"].first().sum()
+    assert acted == good.summary["lag_rule"]["shortened_batches"] >= 10 and results[1][1].startswith(f"{acted} of ")
+
+
+@pytest.mark.parametrize("seed, parts", [(2, {"lag_rule_shared_acceptance": True}), (3, {"lag_rule_first_requests": "order_only"})])
+def test_the_replay_finds_every_batch_of_other_runs(tmp_path, seed, parts):
+    run = _run(tmp_path, seed, **parts)
+    assert check.check_replay(run)[0] == PASS, check.check_replay(run)
+
+
+# --- runs that must not pass ---------------------------------------------------------------------------------------------
+
+def test_a_server_that_verifies_whole_drafts_and_charges_the_shorter_ones(tmp_path, monkeypatch):
+    """The cost of the batch counts the shorter drafts, so all sums fit. Only the accepted tokens show that whole drafts were verified."""
+    shorter = VerificationRequest.verify_only
+
+    def charge_only(self, tokens):
+        whole = self.draft
+        shorter(self, tokens)
+        self.draft = whole
+    monkeypatch.setattr(VerificationRequest, "verify_only", charge_only)
+    run = _run(tmp_path)
+    over = int((run.rounds["accepted_length"] > run.rounds["gamma"] - run.rounds["lag_shorten_own_dropped"]).sum())
+    assert over > 5
+    assert pr.shorten_problems(run.cfg, run.rounds) == [f"shortened drafts: {over} rounds accepted more tokens than were verified"]
+    word, reason = check.check_positions(run, check.batches_of(run.rounds))
+    assert (word, reason) == (FAIL, f"{over} rounds accepted more tokens than were verified")
+
+
+def test_too_few_shortened_batches_are_no_evidence(tmp_path):
+    """A budget that is never full: no check fails, and the run does not pass."""
+    run = _run(tmp_path, budget=200)
+    assert _words(run) == [PASS, NONE, PASS, NONE, PASS]
+    batches = check.batches_of(run.rounds)
+    assert check.check_number(batches)[1].startswith(f"0 of {len(batches)} batches were shortened and lost 0 tokens")
+    for count, word in ((9, NONE), (10, PASS)):
+        some = batches.assign(acted=[k < count for k in range(len(batches))])
+        assert check.check_number(some)[0] == word
+
+
+@pytest.mark.parametrize("fields, meta, reason", [
+    ({"problems": "stall_repair: 1 clients removed"}, {}, "problems is stall_repair: 1 clients removed, expected none"),
+    ({"tree_clean": "no"}, {}, "tree_clean is no, expected yes"), ({}, {"exit": "1"}, "exit is 1, expected 0"),
+    ({"packager_sha256": "b2"}, {}, "packager_sha256 is b2, expected a1"), ({"shorten_to_fit": "False"}, {}, "shorten_to_fit is False, expected True")])
+def test_a_run_with_an_error_or_a_problem(good, fields, meta, reason):
+    assert check.check_run(dataclasses.replace(good, sanity={**SANITY, **fields}, meta={"exit": "0", **meta}), "a1") == (FAIL, reason)
+
+
+def test_other_positions_than_the_logged_ones(good):
+    """One round of a shortened batch without its lost token: the batch has 91 positions, one more than the budget and than its cost."""
+    first = good.rounds.index[good.rounds["lag_shorten_own_dropped"] == 1][0]
+    run = _changed(good, lag_shorten_own_dropped=lambda d: d["lag_shorten_own_dropped"].where(d.index != first, 0))
+    word, reason = check.check_positions(run, check.batches_of(run.rounds))
+    assert word == FAIL and "1 batches have more than 90 positions" in reason and "1 batches have another cost" in reason
+
+
+def test_shortened_batches_that_take_longer_than_the_others(good):
+    """12 ms more for each shortened batch leaves the 0 to 8 ms of the others."""
+    slow = _changed(good, verification_batch_service_ms=lambda d: d["verification_batch_service_ms"] + 12.0 * d["lag_shorten_acted"])
+    assert [check.check_times(run, check.batches_of(run.rounds))[0] for run in (good, slow)] == [PASS, FAIL]
+
+
+def test_another_batch_and_another_lost_token_are_found(good):
+    """The lost token of one round goes to another round of the same batch; then two requests of two batches change places."""
+    rounds = good.rounds
+    batch = rounds[rounds["lag_shorten_acted"].astype(bool)].groupby("verification_batch_id").get_group(
+        rounds.loc[rounds["lag_shorten_acted"].astype(bool), "verification_batch_id"].iloc[0])
+    loser = batch.index[batch["lag_shorten_own_dropped"] == 1][0]
+    other = batch.index[(batch["lag_shorten_own_dropped"] == 0) & (batch["gamma"] > batch["accepted_length"])][0]
+    run = _changed(good, lag_shorten_own_dropped=lambda d: d["lag_shorten_own_dropped"].where(d.index != loser, 0).where(d.index != other, 1))
+    word, reason = check.check_replay(run)
+    assert word == FAIL and "1 batches lost other tokens" in reason
+
+
+@pytest.mark.parametrize("change", ["never", "wrong value"])
+def test_a_run_of_another_rule_is_found(tmp_path, monkeypatch, change):
+    """The run used the batch as it was before the rule, or shortened the drafts with the largest values; the replay has the right rule."""
+    right = rules.shorten_to_fit
+    wrong = {"never": lambda *a, **k: None,
+             "wrong value": lambda requests, weights, *a, **k: right(requests, [5000.0 - w for w in weights], *a, **k)}[change]
+    with monkeypatch.context() as patch:
+        patch.setattr(rules, "shorten_to_fit", wrong)
+        run = _run(tmp_path)
+    word, reason = check.check_replay(run)
+    assert word == FAIL and "batches have other requests" in reason and "the run reports" in reason
+
+
+def test_a_choice_that_is_not_found_again_is_named(good):
+    row = good.rounds.index[good.rounds["round_id"] == 5][20]
+    run = _changed(good, lag_L_i=lambda d: d["lag_L_i"].where(d.index != row, d["lag_L_i"] + 1.0))
+    assert check.check_replay(run) == (FAIL, "1 depth choices were not found again with their logged lag")
+
+
+def test_a_log_without_one_round_cannot_be_replayed(good):
+    row = good.rounds.index[good.rounds["round_id"] == 5][20]
+    word, reason = check.check_replay(dataclasses.replace(good, rounds=good.rounds.drop(index=row)))
+    assert word == FAIL and ("so the log does not hold every round" in reason or "were not found again" in reason)
+
+
+# --- the package ---------------------------------------------------------------------------------------------------------
+
+def _package(path, run, tags=(TAG,), leave_out=""):
+    files = {"sanity.txt": "".join(f"{k}={v}\n" for k, v in run.sanity.items()).encode(), "run.meta": b"exit=0\n",
+             "run.yaml": yaml.safe_dump(run.cfg).encode(), "summary.json": json.dumps(run.summary).encode(),
+             "rounds_reduced.csv.gz": gzip.compress(run.rounds.to_csv(index=False).encode())}
+    with tarfile.open(path, "w:gz") as tar:
+        for tag in tags:
+            for name, content in files.items():
+                if name != leave_out:
+                    member = tarfile.TarInfo(f"s8_{check.STAGE}_all/{tag}/{name}")
+                    member.size = len(content)
+                    tar.addfile(member, io.BytesIO(content))
+    return str(path)
+
+
+def test_the_lines_and_the_exit_codes(good, tmp_path, capsys):
+    ours = dataclasses.replace(good, sanity={**SANITY, "packager_sha256": pr._sha256(KIT / "package_runs.py")})
+    assert check.main([_package(tmp_path / "a.tar.gz", ours)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(":")[0] for line in lines] == [*(f"{k}. PASS" for k in range(1, 6)), "RUN OK"]
+    assert check.main([_package(tmp_path / "b.tar.gz", good)]) == 1    # made by another packager
+    assert capsys.readouterr().out.splitlines()[-1] == "RUN NOT OK: at least one check fails"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(check, "MIN_SHORTENED", 1000)
+        assert check.main([_package(tmp_path / "c.tar.gz", ours)]) == 2
+    out = capsys.readouterr().out.splitlines()
+    assert out[1].startswith("2. NO EVIDENCE: ") and out[-1].startswith("NO EVIDENCE: ")
+
+
+def test_a_package_that_cannot_be_checked(good, tmp_path, capsys):
+    other = TAG.replace("s3961", "s3962")
+    for name, tags, leave_out, reason in (("a", (), "", "0 runs in the package"), ("b", (TAG, other), "", "2 runs in the package"),
+                                          ("c", (other,), "", f"{other} is not the run of"), ("d", (TAG,), "summary.json", "summary.json is not in")):
+        assert check.main([_package(tmp_path / name, good, tags, leave_out)]) == 3
+        assert reason in capsys.readouterr().err
+    (tmp_path / "e").write_bytes(b"no archive")
+    assert check.main([str(tmp_path / "e")]) == 3 and check.main([str(tmp_path / "f")]) == 3
+
+
+def test_the_run_is_that_of_the_first_stage_with_clients_that_join():
+    """The same controller parts, load, events and length; the batch rule and the seed are what is new."""
+    old = next(tag for tag in check.kc.STAGE_TAGS["s13_fanout_smoke"] if "dynsmoke" in tag)
+    assert TAG == old.replace(check.kc.ADDED_WORD, check.kc.SHORTEN_WORD).replace("_s3900", "_s3961")

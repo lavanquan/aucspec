@@ -38,7 +38,8 @@ results/s8/<stage>/runs/:
   run with lag_rule_price_profile, the columns of the shared acceptance are empty
   in the first round of a client that joined, or are not empty for a client that
   was there from the start, the columns of lag_rule_shorten_to_fit are empty or
-  do not fit the positions of a batch, or the repair for a client whose
+  do not fit the positions of a batch, a round of a run with that option accepted
+  more tokens than were verified, or the repair for a client whose
   request does not arrive removed another client than that of
   simulation.stall_event, or did not remove that one exactly once.
 * a run whose rounds file has no rounds, or ends inside a line, is a problem. It
@@ -320,21 +321,28 @@ def shared_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
 
 def shorten_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
     """With the option that shortens drafts, every round says what its batch lost, and the positions of a batch are the drafted tokens
-    less the lost ones, plus one for each request. A batch of which some rounds are not in the file is not summed."""
-    needed = {*LAG_SHORTEN_COLUMNS, "verification_batch_id", "verification_batch_size", "verification_batch_token_cost", "gamma"}
+    less the lost ones, plus one for each request. A batch of which some rounds are not in the file is not summed. No round accepts
+    more tokens than were verified: a server that verifies whole drafts and logs the shorter ones would show tokens that no batch
+    paid for, and every sum would still fit."""
+    needed = {*LAG_SHORTEN_COLUMNS, "verification_batch_id", "verification_batch_size", "verification_batch_token_cost", "gamma",
+              "accepted_length"}
     if cfg.get("controller", {}).get("lag_rule_shorten_to_fit") is not True or not needed <= set(df.columns):
         return []   # the list of missing columns names a run without them
     empty = int(df[LAG_SHORTEN_COLUMNS].isna().any(axis=1).sum())
     if empty:
         return [f"shortened drafts: empty cells in {empty} of {len(df)} rounds"]
-    positions = df["gamma"] - df["lag_shorten_own_dropped"] + 1
+    verified = df["gamma"] - df["lag_shorten_own_dropped"]
     acted = df["lag_shorten_acted"].astype(str) == "True"
-    batches = df.assign(positions=positions, acted=acted).groupby("verification_batch_id")
+    batches = df[sorted(needed)].assign(positions=verified + 1, acted=acted).groupby("verification_batch_id")
     whole = batches.size() == batches["verification_batch_size"].first()
     sums, said = batches[["positions", "lag_shorten_own_dropped"]].sum(), batches[["verification_batch_token_cost", "lag_shorten_dropped", "acted"]].first()
     wrong = whole & ((sums["positions"] != said["verification_batch_token_cost"]) | (sums["lag_shorten_own_dropped"] != said["lag_shorten_dropped"])
                      | (said["acted"] != (said["lag_shorten_dropped"] > 0)))
-    return [f"shortened drafts: the lost tokens do not fit the positions of {int(wrong.sum())} batches"] if wrong.any() else []
+    problems = [f"shortened drafts: the lost tokens do not fit the positions of {int(wrong.sum())} batches"] if wrong.any() else []
+    over = int((df["accepted_length"] > verified).sum())
+    if over:
+        problems.append(f"shortened drafts: {over} rounds accepted more tokens than were verified")
+    return problems
 
 
 def record_problems(artifacts: Path) -> list[str]:
