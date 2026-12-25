@@ -2,7 +2,8 @@
 
 Order in a batch: overdue requests, then the requests of clients that joined and have no receipt since, in order of
 arrival, then the knapsack. A client outside the active set drafts nothing, and that round does not enter y, the running
-mean of its tokens per round. All expected values are typed by hand.
+mean of its tokens per round. With the value order_only the order is the same, and the joiner keeps its usual draft, so its
+first round enters y. All expected values are typed by hand.
 """
 
 from __future__ import annotations
@@ -115,6 +116,41 @@ def test_off_a_joiner_waits_for_the_knapsack_and_drafts():
     assert _state(on=False).choose_depth(LATER, 50.0, [0.9] * 4, 0.0, 0.0)[0] == 4
 
 
+def check_order_only(cls):
+    """The order of the worked queue, and the depth of the joiner without the option, 4. Its first round has a draft and gives
+    3 tokens, so y starts at 3. The next one, of 5 tokens, gives 0.95 x 3 + 0.05 x 5 = 3.1."""
+    batches = []
+    for places in (1, 2, 3, 4):
+        state, requests = _worked_queue(cls, on="order_only")
+        batches.append({r.client_id for r in _plan(state, requests, 110.0, places).selected})
+    assert batches == [{OVERDUE}, {OVERDUE, EARLIER}, {OVERDUE, EARLIER, LATER}, {OVERDUE, EARLIER, LATER, 3}]
+    state = _state(cls, on="order_only", clients=5, join=(LATER,), depth_form=D3)
+    depth, terms = state.choose_depth(LATER, 50.0, [0.9] * 4, 0.0, 0.0)
+    assert depth == 4 and terms["lag_pre_trunc_depth"] == 4 and terms["lag_y"] is None
+    assert _start(state, [_request(LATER, 60, gamma=4)], 70.0).first_ids == (LATER,)
+    state.on_receipt(LATER, 3, 80.0, 60.0, 5.0)
+    assert state.S[LATER] == 3.0 and state.y == {LATER: 3.0}
+    assert state.choose_depth(LATER, 80.0, [0.9] * 4, 0.0, 0.0)[1]["lag_y"] == 3.0
+    assert _start(state, [_request(LATER, 200, gamma=4)], 210.0).first_ids == ()          # it has a receipt now
+    state.on_receipt(LATER, 5, 220.0, 200.0, 5.0)
+    assert state.y[LATER] == pytest.approx(3.1, abs=1e-12)
+    assert state.startup_info()["first_requests"] == "order_only"
+    assert state.summary()["first_request_events"] == [[LATER, 70.0]]
+
+
+def test_order_only():
+    check_order_only(LagRuleState)
+
+
+def test_order_only_a_first_request_uses_up_the_token_budget_with_its_draft():
+    """8 positions in all. The first requests need 5 (90 ms) and 3 (100 ms), so both fit, and none is left for client 1."""
+    state = _state(on="order_only")
+    requests = [_request(EARLIER, 90, gamma=4), _request(LATER, 100, gamma=2), _request(1, 95)]
+    for budget, placed in ((4, ()), (5, (EARLIER,)), (7, (EARLIER,)), (8, (EARLIER, LATER))):
+        assert _plan(state, requests, 110.0, budget=budget).first_ids == placed
+    assert [r.client_id for r in _plan(state, requests, 110.0, budget=8).selected] == [EARLIER, LATER]
+
+
 def test_a_first_request_that_is_not_served_stays_one_until_its_receipt():
     """Two places: the overdue request and the arrival at 90 ms. The other first request goes before the knapsack in the next
     batch too, although its client is active by then."""
@@ -184,18 +220,21 @@ def test_setting():
     for cfg in ({}, {"lag_rule_first_requests": False}):
         assert lag_rule_first_requests_setting(cfg, True) is False and lag_rule_first_requests_setting(cfg, False) is False
     assert lag_rule_first_requests_setting({"lag_rule_first_requests": True}, True) is True
-    with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
-        lag_rule_first_requests_setting({"lag_rule_first_requests": True}, False)
-    for value in ("true", 1, 0, None, []):
+    assert lag_rule_first_requests_setting({"lag_rule_first_requests": "order_only"}, True) == "order_only"
+    for value in (True, "order_only"):
+        with pytest.raises(ValueError, match="requires controller.lag_rule: true"):
+            lag_rule_first_requests_setting({"lag_rule_first_requests": value}, False)
+    for value in ("true", 1, 0, None, [], "order", "Order_only", ["order_only"]):
         with pytest.raises(ValueError, match="must be true or false"):
             lag_rule_first_requests_setting({"lag_rule_first_requests": value}, True)
 
 
+@pytest.mark.parametrize("value", [True, "order_only"])
 @pytest.mark.parametrize("method", ["windowed_fairness", "deficit", "wisp"])
-def test_another_method_stops_the_run_before_the_models_load(monkeypatch, tmp_path, method):
+def test_another_method_stops_the_run_before_the_models_load(monkeypatch, tmp_path, method, value):
     program._Target.made = 0
     with pytest.raises(ValueError, match="lag_rule_first_requests"):
-        program._simulator(monkeypatch, tmp_path, method, change=lambda cfg: cfg["controller"].update(lag_rule_first_requests=True))
+        program._simulator(monkeypatch, tmp_path, method, change=lambda cfg: cfg["controller"].update(lag_rule_first_requests=value))
     assert program._Target.made == 0
 
 
@@ -205,7 +244,7 @@ def _run(monkeypatch, folder, on, form=None, join=False, event=None):
     def change(cfg):
         cfg["verification_batching"]["theta_f_fixed_ms"] = 4.0   # a price at which the depth is not at its limit
         if on:
-            cfg["controller"]["lag_rule_first_requests"] = True
+            cfg["controller"]["lag_rule_first_requests"] = on
         if form is not None:
             cfg["controller"]["lag_rule_depth_form"] = {"reaction": form.reaction, "half_round": form.half_round}
         if join:   # client 0 is absent until 60 s
@@ -237,6 +276,21 @@ def test_a_joiner_of_a_run(monkeypatch, tmp_path):
     assert first["batch_start_ms"] == next(t for t in starts if t >= first["server_arrival_ms"])
     summary = json.loads((tmp_path / "True" / "run_artifacts" / "summary.json").read_text())["lag_rule"]
     assert summary["first_requests"] is True and summary["first_request_events"] == [[0, first["batch_start_ms"]]]
+    before = [[r for r in program._content(sim)[0] if r["client_receive_ms"] < 60000.0] for sim in (off, on)]
+    assert len(before[0]) > 500 and before[0] == before[1]
+
+
+def test_a_joiner_of_a_run_with_order_only(monkeypatch, tmp_path):
+    """It decides at 60 s in the same state as without the option, so it drafts as many tokens; then it is served first."""
+    off, on = (_run(monkeypatch, tmp_path / str(x), x, form=D3, join=True) for x in (False, "order_only"))
+    first, second = _of(on, 0)[:2]
+    assert first["draft_start_ms"] == 60000.0 and first["gamma"] == _of(off, 0)[0]["gamma"] > 0
+    assert first["lag_y"] is None and second["lag_y"] == first["useful_tokens"]
+    starts = sorted({r["batch_start_ms"] for r in on.records})
+    assert first["batch_start_ms"] == next(t for t in starts if t >= first["server_arrival_ms"])
+    files = [json.loads((tmp_path / "order_only" / "run_artifacts" / name).read_text()) for name in ("run_config.json", "summary.json")]
+    assert files[0]["lag_rule_startup"]["first_requests"] == files[1]["lag_rule"]["first_requests"] == "order_only"
+    assert files[1]["lag_rule"]["first_request_events"] == [[0, first["batch_start_ms"]]]
     before = [[r for r in program._content(sim)[0] if r["client_receive_ms"] < 60000.0] for sim in (off, on)]
     assert len(before[0]) > 500 and before[0] == before[1]
 
@@ -280,6 +334,24 @@ class _FirstRoundInY(LagRuleState):
         return super().on_receipt(*args, **kwargs)
 
 
+class _NeverADraft(LagRuleState):
+    """order_only read as true."""
+    def __init__(self, *args, first_requests=False, **kwargs):
+        super().__init__(*args, first_requests=bool(first_requests), **kwargs)
+
+
+class _FirstRoundNeverInY(LagRuleState):
+    def choose_depth(self, client_id, *args, **kwargs):
+        if client_id not in self.active:
+            self._round_without_draft.add(client_id)
+        return super().choose_depth(client_id, *args, **kwargs)
+
+
+class _NoOrder(LagRuleState):
+    def __init__(self, *args, first_requests=False, **kwargs):
+        super().__init__(*args, first_requests=first_requests is True, **kwargs)
+
+
 class _PlanningServesTheJoiner(LagRuleState):
     """Planning takes the placed clients out of the set of new clients and admits them."""
     def plan_batch(self, *args):
@@ -296,6 +368,9 @@ class _PlanningServesTheJoiner(LagRuleState):
     (_JoinerDrafts, check_a_joiner_has_no_draft_and_the_round_does_not_enter_y),
     (_FirstRoundInY, check_a_joiner_has_no_draft_and_the_round_does_not_enter_y),
     (_PlanningServesTheJoiner, check_planning_changes_nothing),
+    (_NeverADraft, check_order_only),
+    (_FirstRoundNeverInY, check_order_only),
+    (_NoOrder, check_order_only),
 ])
 def test_a_wrong_rule_fails(wrong, check):
     with pytest.raises(AssertionError):

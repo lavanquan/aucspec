@@ -1,7 +1,6 @@
 """Target-free lag rule controller (verbatim R4 specification).
 
-Reference: docs/notes/ideas/2026-12-18_lag-rule-test-rules.md (Section R4) in the
-auc-spec repository.
+Reference: Section R4 of the rules that were fixed before the first test of the rule.
 
 Timing note (n_i update):
     EdgeSpecSimulator drives all clients and the verifier on a single virtual
@@ -272,22 +271,72 @@ def lag_rule_depth_form_setting(
     return form
 
 
+FIRST_REQUESTS_ORDER_ONLY = "order_only"
+
+
 def lag_rule_first_requests_setting(
     controller_cfg: dict[str, Any],
     lag_rule_enabled: bool,
-) -> bool:
+) -> bool | str:
     """Parse optional controller.lag_rule_first_requests (default false).
 
     When true, a client outside the active set drafts nothing, and the waiting
     requests of clients that joined and have no receipt since go into a batch
     after the overdue requests and before the knapsack, in order of arrival.
+    With order_only the order is the same, and a client outside the active set
+    keeps its usual draft.
     """
     raw = (controller_cfg or {}).get("lag_rule_first_requests", False)
-    if not isinstance(raw, bool):
-        raise ValueError(f"controller.lag_rule_first_requests must be true or false, got {raw!r}")
+    if not isinstance(raw, bool) and raw != FIRST_REQUESTS_ORDER_ONLY:
+        raise ValueError(
+            f"controller.lag_rule_first_requests must be true or false, or {FIRST_REQUESTS_ORDER_ONLY}, got {raw!r}"
+        )
     if raw and not lag_rule_enabled:
-        raise ValueError("controller.lag_rule_first_requests: true requires controller.lag_rule: true")
+        raise ValueError(
+            f"controller.lag_rule_first_requests: {str(raw).lower()} requires controller.lag_rule: true"
+        )
     return raw
+
+
+def lag_rule_shared_acceptance_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+    verify_mode: str,
+) -> bool:
+    """Parse optional controller.lag_rule_shared_acceptance (default false).
+
+    When true, the depth of a client that joins is chosen with the acceptance of
+    all clients together until its own first drafted token has been judged, in
+    place of the starting value. Clients of the start keep the starting value.
+    The counts are kept by position, so learning.profile_mode must be position.
+
+    Only native verification (v1_native) checks a draft in one pass. Elsewhere
+    every drafted position costs verifier time, and a deeper first request would
+    delay the first token of the clients that join. There the setting needs
+    lag_rule_first_requests: true, which sends the first request without a draft.
+    """
+    cfg = controller_cfg or {}
+    raw = cfg.get("lag_rule_shared_acceptance", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"controller.lag_rule_shared_acceptance must be true or false, got {raw!r}")
+    if not raw:
+        return False
+    if not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_shared_acceptance: true requires controller.lag_rule: true")
+    mode = (cfg.get("learning") or {}).get("profile_mode", "position")
+    if str(mode).lower() != "position":
+        raise ValueError(
+            "controller.lag_rule_shared_acceptance: true requires "
+            f"controller.learning.profile_mode: position, got {mode!r}"
+        )
+    first = cfg.get("lag_rule_first_requests", False)
+    if verify_mode != "v1_native" and first is not True:
+        raise ValueError(
+            f"controller.lag_rule_shared_acceptance: true with models.target_verify_mode: {verify_mode} requires "
+            f"controller.lag_rule_first_requests: true, got {first!r}. Otherwise clients that join would draft deeper in "
+            "their first request, and their first token would come later"
+        )
+    return True
 
 
 def lag_rule_price_profile_setting(
@@ -896,8 +945,9 @@ class LagRuleState:
         surplus_cap: float | None = None,
         stall_repair: bool = False,
         depth_form: DepthForm | None = None,
-        first_requests: bool = False,
+        first_requests: bool | str = False,
         price_profile: PriceProfile | None = None,
+        shared_acceptance: bool = False,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -935,8 +985,12 @@ class LagRuleState:
         self.surplus_cap: float | None = None if surplus_cap is None else float(surplus_cap)
         self.stall_repair = bool(stall_repair)
         self.depth_form = depth_form
-        self.first_requests = bool(first_requests)
+        if not isinstance(first_requests, bool) and first_requests != FIRST_REQUESTS_ORDER_ONLY:
+            raise ValueError(f"first_requests must be True, False or {FIRST_REQUESTS_ORDER_ONLY!r}, got {first_requests!r}")
+        self.first_requests = first_requests
         self.price_profile = price_profile
+        self.shared_acceptance = bool(shared_acceptance)
+        self.shared_acceptance_decisions = 0
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -1019,7 +1073,9 @@ class LagRuleState:
                 "half_round": self.depth_form.half_round,
             }
         if self.first_requests:
-            info["first_requests"] = True
+            info["first_requests"] = self.first_requests
+        if self.shared_acceptance:
+            info["shared_acceptance"] = True
         if self.price_profile is not None:
             info["price_profile"] = {
                 "fixed_ms": self.price_profile.fixed_ms,
@@ -1188,7 +1244,7 @@ class LagRuleState:
                     self.hold_no += 1
                 else:
                     g = g1
-        if self.first_requests and c not in self.active:
+        if self.first_requests is True and c not in self.active:
             g = 0
             self._round_without_draft.add(c)
 
@@ -1494,6 +1550,8 @@ class LagRuleState:
             info["stall_removed_events"] = list(self.stall_removed_events)
         if self.first_requests:
             info["first_request_events"] = list(self.first_request_events)
+        if self.shared_acceptance:
+            info["shared_acceptance_decisions"] = self.shared_acceptance_decisions
         return info
 
 

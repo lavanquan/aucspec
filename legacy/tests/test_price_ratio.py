@@ -98,14 +98,18 @@ def check_the_price_of_the_verifier_time_test(cls):
     without a profile and 3 with it. The test takes the depth up to g0 with the least time per token of
     u(0) = (e + p) / 50 and u(g) = (e + p (g+1)) / (60 + 25 g), with e = max(0, 100 - 40 p) / 10:
       told p = 2.15, e = 1.4:   0.0710, 0.0671, 0.0714, 0.0741, 0.0759    gives depth 1
-      now  p = 4.30, e = 0:     0.0860, 0.1012, 0.1173, 0.1274    gives depth 0"""
-    for profile, ratio, g0, want in ((None, None, 4, 1), (PriceProfile(0.0, 0.0, 1.25), 2.0, 3, 0)):
+      now  p = 4.30, e = 0:     0.0860, 0.1012, 0.1173, 0.1274    gives depth 0
+    With 2.5 / 0.9 = 2.778 ms per position the ratio is 0.9 and g0 is 4. This case tells the ratio from its square:
+      0.9 x 2.15 = 1.935, e = 2.26:         0.0839, 0.0721, 0.0733, 0.0741, 0.0746    gives depth 1
+      0.9 x 0.9 x 2.15 = 1.7415, e = 3.034: 0.0955, 0.0767, 0.0751, 0.0741, 0.0734    would give depth 4"""
+    for profile, ratio, g0, want in ((None, None, 4, 1), (PriceProfile(0.0, 0.0, 1.25), 2.0, 3, 0),
+                                     (PriceProfile(0.0, 0.0, 2.5 / 0.9), 0.9, 4, 1)):
         state = _state(2, profile=profile, cls=cls)
         _batch(state, 1, 10, 40, 100.0)
         state.S, state.n_i[0] = {0: 104.0, 1: 96.0}, 50.0
         depth, terms = state.choose_depth(0, 1100.0, HALF, 0.25, 0.0)
         assert (terms["lag_g1"], terms["lag_g0"], terms["lag_hold_evaluated"]) == (0, g0, True)
-        assert depth == want and terms.get("lag_price_ratio") == ratio
+        assert depth == want and terms.get("lag_price_ratio") == (ratio and pytest.approx(ratio, abs=1e-12))
 
 
 def check_with_the_depth_form(cls):
@@ -363,6 +367,7 @@ def test_a_right_profile_leaves_the_run_as_it_is(monkeypatch, tmp_path, slow_sta
     ({"lag_rule_price_profile": _raw()}, " price_profile=45.72,0.0,1.701 price_ratio=1.0 quiet_batches=0"),
     ({"lag_rule_depth_form": {"reaction": 0.3, "half_round": True}}, " depth_form_reaction=0.3 depth_form_half_round=True"),
     ({"lag_rule_first_requests": True}, " first_requests=True"),
+    ({"lag_rule_first_requests": "order_only"}, " first_requests=order_only"),
     ({"lag_rule_first_requests": False}, ""),
     ({"lag_rule_depth_form": {"reaction": "round", "half_round": False}, "lag_rule_first_requests": True, "lag_rule_price_profile": _raw()},
      " depth_form_reaction=round depth_form_half_round=False first_requests=True price_profile=45.72,0.0,1.701 price_ratio=1.0 quiet_batches=0"),
