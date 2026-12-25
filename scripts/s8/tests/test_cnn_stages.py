@@ -568,7 +568,7 @@ LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_de
     (ADDED, [("fixed_ms=45.72", "fixed_ms=42")], "controller.lag_rule_price_profile.fixed_ms = 42, expected 45.72"),
     (ADDED, [("per_position_ms=1.701", "per_position_ms=2.15")], "controller.lag_rule_price_profile.per_position_ms = 2.15, expected 1.701"),
     (ADDED, [(f"_{ADD}_", "_ratio_")], f"is not a run of stage {SMOKE}"),
-    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, order, shared, stallfix, ratio, add-"),
+    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, order, shared, stallfix, ratio, shorten, add-"),
     (ADDED, [(f"_{ADD}_", f"_{ADD}_ratio_")], f"unknown combination {ADD} + ratio"),
     (ADDED, [(f"_{ADD}_", "_add-first-ratio_")], "does not follow <mode>_<arm>"),
 ])

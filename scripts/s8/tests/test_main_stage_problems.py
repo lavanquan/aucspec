@@ -184,6 +184,26 @@ def test_the_shared_acceptance_acts_for_clients_that_join_and_for_no_other():
     assert _shared([(0, 0.0, "0.5")], on=False) == []
 
 
+def _shorten(rows, on=True):
+    """(batch, drafted tokens, lost tokens of the round, positions of the batch, lost tokens of the batch); each batch has two requests."""
+    df = pd.DataFrame(rows, columns=["verification_batch_id", "gamma", "lag_shorten_own_dropped", "verification_batch_token_cost", "lag_shorten_dropped"])
+    df["verification_batch_size"], df["lag_shorten_acted"] = 2, df["lag_shorten_dropped"] > 0
+    return pr.shorten_problems({"controller": {"lag_rule_shorten_to_fit": on}}, df)
+
+
+def test_the_lost_tokens_must_fit_the_positions_of_the_batch():
+    """Batch 7 has 5 + 2 positions drafted and verifies 4 + 2, batch 8 verifies all. Of batch 9 only one round is in the file."""
+    rows = [(7, 4, 1, 6, 1), (7, 1, 0, 6, 1), (8, 4, 0, 6, 0), (8, 0, 0, 6, 0), (9, 4, 0, 99, 3)]
+    assert _shorten(rows) == []
+    one = ["shortened drafts: the lost tokens do not fit the positions of 1 batches"]
+    assert _shorten([(7, 4, 0, 7, 1), *rows[1:]]) == one          # the batch says one lost token, no round has it
+    assert _shorten([(7, 4, 1, 7, 1), (7, 1, 0, 7, 1), *rows[2:]]) == one    # the positions count the lost token
+    assert _shorten([(7, 4, 1, 7, 1), (7, 1, 0, 7, 1), *rows[2:]], on=False) == []
+    assert _shorten([*rows[:4], (9, 4, None, 99, 3)]) == ["shortened drafts: empty cells in 1 of 5 rounds"]
+    df = pd.DataFrame({"gamma": [1]})
+    assert pr.shorten_problems({"controller": {"lag_rule_shorten_to_fit": True}}, df) == []   # the missing columns are named elsewhere
+
+
 @pytest.mark.parametrize("commits, wrong", [
     ({"a": "x", "b": "x", "c": "x"}, {}), ({"a": "x"}, {}), ({}, {}),
     ({"a": "x", "b": "y", "c": "x"}, {"b": "commit=y, other runs of the stage have x"}),

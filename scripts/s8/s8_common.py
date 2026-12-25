@@ -126,6 +126,8 @@ CNN_DATASET = {
 # together; under the fan-out verifier the program takes it only with first. stallfix: a client whose request does not arrive leaves the active set.
 # ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
 # per request and per position, measured on GSM8K under the fan-out verifier.
+# shorten: some drafts lose their last token if all waiting requests then fit into the batch and it gives at least as many expected
+# tokens per ms of the same profile; the program takes it only with ratio. No stage has it.
 # For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
 # package_runs.py its option to REPORTED_OPTIONS, and to OPTION_COLUMNS if it writes columns. Then run cnn_lists.py and
 # balanced_lists.py.
@@ -137,6 +139,7 @@ SWITCHES = {
     "stallfix": {"controller.stall_repair": True},
     "ratio": {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
               "controller.lag_rule_price_profile.per_position_ms": 1.701},
+    "shorten": {"controller.lag_rule_shorten_to_fit": True},
 }
 # The added controller is the lag rule with all of these parts. This line is the only place where its contents stand. After a change,
 # run cnn_lists.py and balanced_lists.py. Its word names the parts, so runs with other contents have other tags.

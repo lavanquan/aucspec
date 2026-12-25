@@ -1,5 +1,6 @@
 """With the depth form, first requests, speed factors and price profile off, a run is that of commit bbbbd8c, which has none of them.
 With them on, and without the shared acceptance and the order alone, it is that of commit c1ed985, which has neither of the two.
+With all of these on and the shortened drafts off, it is that of commit e5a4b8d, which cannot shorten a draft.
 
 The program of each commit is taken from the history of this repository (`git archive`) and runs in a process of its own, with
 the same fixed models, settings and seed. Nothing is rounded: every round (all columns but the real times), the report of
@@ -22,7 +23,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-BASE, BEFORE_SHARED = "bbbbd8c", "c1ed985"
+BASE, BEFORE_SHARED, BEFORE_SHORTEN = "bbbbd8c", "c1ed985", "e5a4b8d"
 METHODS = ("lag_rule", "windowed_fairness", "deficit", "wisp", "fcfs")
 # steady: all clients from the start. join: client 0 joins at 60 s. trace: 16 clients, 32 join at 30 s and 16 at 45 s, 40
 # leave at 60 s. late: the request of client 3 comes 20 s late, with the stall repair. off: the option that can be written
@@ -32,19 +33,23 @@ SCENES = [(m, s) for m in METHODS for s in ("steady", "join", "trace")] + [
 # First requests first without a draft (true), alone and with the depth form and the price ratio; the shared acceptance written as off.
 PARTS = [("lag_rule", scene, parts) for scene in ("steady", "join", "trace") for parts in ("first", "all")] + [
     ("lag_rule", "late", "all"), ("lag_rule", "trace", "off"), ("lag_rule", "trace", "")]
+# The same with the shared acceptance too (most), with that and the shortened drafts written as off, and the other rule of the class.
+MORE_PARTS = [("lag_rule", "steady", "most"), ("lag_rule", "trace", "most"), ("lag_rule", "trace", "most-off"), ("windowed_fairness", "trace", "")]
 # Names and times of one run. They differ between two runs of the same program.
 OF_ONE_RUN = {"run_id", "timestamp", "config_path", "output_csv", "artifacts_dir", "git_commit"}
 
 
 def _change(method, scene, parts=""):
     def change(cfg):
-        if parts in ("first", "all"):
+        if parts in ("first", "all", "most", "most-off"):
             cfg["controller"]["lag_rule_first_requests"] = True
-        if parts == "all":
+        if parts in ("all", "most", "most-off"):
             cfg["controller"]["lag_rule_depth_form"] = {"reaction": 0.3, "half_round": True}
             cfg["controller"]["lag_rule_price_profile"] = {"fixed_ms": 40.0, "per_request_ms": 0.0, "per_position_ms": 1.5}
-        if parts == "off":
-            cfg["controller"]["lag_rule_shared_acceptance"] = False
+        if parts in ("off", "most", "most-off"):
+            cfg["controller"]["lag_rule_shared_acceptance"] = parts != "off"
+        if parts == "most-off":
+            cfg["controller"]["lag_rule_shorten_to_fit"] = False
         cfg["verification_batching"]["theta_f_fixed_ms"] = 4.0   # a price at which the depth is not at its limit
         if method == "fcfs":
             cfg["controller"]["policy"] = "fixed_gamma"
@@ -102,6 +107,14 @@ def before_shared(tmp_path_factory):
     return folder
 
 
+@pytest.fixture(scope="module")
+def before_shorten(tmp_path_factory):
+    folder = _program_of(BEFORE_SHORTEN, tmp_path_factory.mktemp("before_shorten"))
+    text = (folder / "edge_specsim" / "lag_rule.py").read_text()
+    assert "shared_acceptance" in text and "shorten" not in text
+    return folder
+
+
 def _case(source, folder, method, scene, parts=""):
     folder.mkdir()
     done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(folder), method, scene, parts],
@@ -132,6 +145,18 @@ def test_the_earlier_options_give_the_run_of_the_commit_before(before_shared, tm
     assert len(rows) > 500 and len({r["gamma"] for r in rows}) > 1
     joiners = {"steady": 0, "join": 1, "trace": 48, "late": 1}[scene]
     assert len(report.get("first_request_events", [])) == (joiners if parts in ("first", "all") else 0)
+    assert now == before
+
+
+@pytest.mark.parametrize("method, scene, parts", MORE_PARTS)
+def test_without_shortened_drafts_the_run_is_that_of_the_commit_before(before_shorten, tmp_path, method, scene, parts):
+    now = _case(HERE.parent / "src", tmp_path / "now", method, scene, parts)
+    before = _case(before_shorten, tmp_path / "before", method, scene, parts.removesuffix("-off"))
+    if parts == "most-off":   # the written option stands in the saved settings, and nowhere else
+        now = now.replace('"lag_rule_shorten_to_fit": false, ', "", 1).replace(', "lag_rule_shorten_to_fit": false', "", 1)
+    rows, report = json.loads(now)[0]
+    assert len(rows) > 500 and len({r["gamma"] for r in rows}) > 1 and "shorten" not in now
+    assert (report.get("shared_acceptance_decisions", 0) > 0) is (scene == "trace" and method == "lag_rule")
     assert now == before
 
 

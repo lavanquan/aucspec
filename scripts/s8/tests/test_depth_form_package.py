@@ -26,7 +26,7 @@ FORM = {"lag_y": ["", "2.4000000000000004"], "lag_term": ["0.0", "-1.20000000000
         "lag_form_half_round": ["True", "True"]}
 
 
-def _packed(tmp_path, columns, form=None, profile=None, shared=None):
+def _packed(tmp_path, columns, form=None, profile=None, shared=None, shorten=None):
     """A run of the lag rule with these columns more, through the packager. Returns (problems, header, rows)."""
     raw = tmp_path / "out" / "runs" / "x" / "raw"
     raw.mkdir(parents=True)
@@ -35,9 +35,11 @@ def _packed(tmp_path, columns, form=None, profile=None, shared=None):
     cfg = base._config()
     cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, **({"lag_rule_depth_form": form} if form else {}),
                          **({"lag_rule_price_profile": profile} if profile else {}),
-                         **({"lag_rule_shared_acceptance": shared} if shared else {})}
+                         **({"lag_rule_shared_acceptance": shared} if shared else {}),
+                         **({"lag_rule_shorten_to_fit": shorten} if shorten is not None else {})}
     (raw / "run_artifacts").mkdir()
-    (raw / "run_artifacts/run_config.json").write_text(json.dumps({"lag_rule_startup": {"depth_form": form, "price_profile": profile, "shared_acceptance": shared}}))
+    (raw / "run_artifacts/run_config.json").write_text(json.dumps({"lag_rule_startup": {"depth_form": form, "price_profile": profile, "shared_acceptance": shared,
+                                                                                      "shorten_to_fit": shorten}}))
     (raw / "run.yaml").write_text(yaml.safe_dump(cfg))
     lag = {name: [1.0, 2.0] for name in pr.LAG_COLUMNS}
     pd.concat([base._rounds(**lag), pd.DataFrame(columns)], axis=1).to_csv(raw / "run.csv", index=False)
@@ -100,3 +102,20 @@ def test_the_columns_of_the_shared_acceptance_keep_their_text_and_their_empty_ce
 
 def test_the_shared_acceptance_without_its_columns_is_a_problem(tmp_path):
     assert _packed(tmp_path, {}, shared=True)[0] == ["columns missing: lag_shared_up,lag_shared_accepted,lag_shared_rejected"]
+
+
+LOST = {"lag_shorten_acted": ["True", "False"], "lag_shorten_dropped": ["2", "0"], "lag_shorten_own_dropped": ["1", "0"]}
+
+
+def test_the_lost_tokens_of_a_batch_are_kept(tmp_path):
+    problems, header, rows = _packed(tmp_path, LOST, shorten=True)
+    assert problems == [] and header == [*pr.REDUCED_COLUMNS, *pr.LAG_COLUMNS, *LOST]
+    assert {name: [row[name] for row in rows] for name in LOST} == LOST
+
+
+def test_the_shortened_drafts_without_their_columns_are_a_problem(tmp_path):
+    """Also outside the main stages. A run in which the option is written as false has no columns and no problem."""
+    assert _packed(tmp_path / "on", {}, shorten=True)[0] == ["columns missing: lag_shorten_acted,lag_shorten_dropped,lag_shorten_own_dropped"]
+    part = {name: values for name, values in LOST.items() if name != "lag_shorten_dropped"}
+    assert _packed(tmp_path / "part", part, shorten=True)[0] == ["columns missing: lag_shorten_dropped"]
+    assert _packed(tmp_path / "off", {}, shorten=False)[0] == []

@@ -404,6 +404,29 @@ class VerificationBatcher:
         batch: list[VerificationRequest],
         effective_budget: int,
     ) -> None:
+        lag_guard_fired = None
+        lag_active_set_size = None
+        lag_overdue_placed = None
+        lag_skipped_by_client: tuple[tuple[int, int], ...] = ()
+        lag_dropped_by_client: tuple[tuple[int, int], ...] | None = None
+        if (
+            self.server_queue.lag_rule is not None
+            and self.server_queue._lag_rule_last_plan is not None
+        ):
+            plan, planned_eligible = self.server_queue._lag_rule_last_plan
+            self.server_queue._lag_rule_last_plan = None
+            lag_diag = self.server_queue.lag_rule.commit_batch(plan, planned_eligible, batch)
+            lag_guard_fired = lag_diag["guard_fired"]
+            lag_active_set_size = lag_diag["active_set_size"]
+            lag_overdue_placed = lag_diag["overdue_placed"]
+            lag_skipped_by_client = tuple(sorted(lag_diag["selected_skipped"].items()))
+            if lag_diag.get("dropped") is not None:
+                lag_dropped_by_client = tuple(sorted(lag_diag["dropped"].items()))
+            if plan.verified_tokens is not None:
+                # Here and not in pop_batch: _loop may put a batch back and form it again.
+                # Everything below, the cost of the batch first, counts the verified tokens.
+                for request, tokens in zip(plan.selected, plan.verified_tokens):
+                    request.verify_only(tokens)
         batch_ready_ms = batch[0].arrival_time + self.batch_wait_ms
         if self.dispatch_mode == "continuous":
             # every member has arrived; start = max(ready, verifier free)
@@ -438,21 +461,6 @@ class VerificationBatcher:
             for request in (*batch, *self.server_queue.waiting)
         )
         clients_drafting = self._clients_drafting()
-        lag_guard_fired = None
-        lag_active_set_size = None
-        lag_overdue_placed = None
-        lag_skipped_by_client: tuple[tuple[int, int], ...] = ()
-        if (
-            self.server_queue.lag_rule is not None
-            and self.server_queue._lag_rule_last_plan is not None
-        ):
-            plan, planned_eligible = self.server_queue._lag_rule_last_plan
-            self.server_queue._lag_rule_last_plan = None
-            lag_diag = self.server_queue.lag_rule.commit_batch(plan, planned_eligible, batch)
-            lag_guard_fired = lag_diag["guard_fired"]
-            lag_active_set_size = lag_diag["active_set_size"]
-            lag_overdue_placed = lag_diag["overdue_placed"]
-            lag_skipped_by_client = tuple(sorted(lag_diag["selected_skipped"].items()))
         batch_metadata = VerificationBatchMetadata(
             batch_id=self.batch_counter,
             batch_size=len(batch),
@@ -475,6 +483,7 @@ class VerificationBatcher:
             lag_rule_active_set_size=lag_active_set_size,
             lag_rule_overdue_placed=lag_overdue_placed,
             lag_rule_skipped_by_client=lag_skipped_by_client,
+            lag_rule_dropped_by_client=lag_dropped_by_client,
         )
         self.batch_counter += 1
         payload = [
@@ -564,6 +573,7 @@ class VerificationBatcher:
             lag_rule_tbar=lag_tbar,
             lag_rule_pbar=lag_pbar,
             lag_rule_kbar=lag_kbar,
+            lag_rule_dropped_by_client=batch_metadata.lag_rule_dropped_by_client,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
         if self.scheduler_name == "wisp":

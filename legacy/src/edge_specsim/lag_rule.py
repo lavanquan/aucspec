@@ -130,6 +130,9 @@ class PriceProfile:
         if self.per_position_ms == 0.0:
             raise ValueError("controller.lag_rule_price_profile.per_position_ms must be > 0")
 
+    def batch_ms(self, requests: int, positions: int) -> float:
+        return self.fixed_ms + self.per_request_ms * requests + self.per_position_ms * positions
+
 
 def membership_event_setting(
     sim_cfg: dict[str, Any],
@@ -379,6 +382,34 @@ def lag_rule_price_profile_setting(
             f"verification_batching.service_time_model: batch_wall, got {model!r}"
         )
     return profile
+
+
+def lag_rule_shorten_to_fit_setting(
+    controller_cfg: dict[str, Any],
+    lag_rule_enabled: bool,
+    price_profile: PriceProfile | None,
+    value_acceptance: str,
+) -> bool:
+    """Parse optional controller.lag_rule_shorten_to_fit (default false). See shorten_to_fit.
+
+    The rule compares two batches by their time in lag_rule_price_profile, and reads the acceptance of a request
+    from the batch value. That must be the mean and not the upper bound, so value_acceptance must be point.
+    """
+    raw = (controller_cfg or {}).get("lag_rule_shorten_to_fit", False)
+    if not isinstance(raw, bool):
+        raise ValueError(f"controller.lag_rule_shorten_to_fit must be true or false, got {raw!r}")
+    if not raw:
+        return False
+    if not lag_rule_enabled:
+        raise ValueError("controller.lag_rule_shorten_to_fit: true requires controller.lag_rule: true")
+    if price_profile is None:
+        raise ValueError("controller.lag_rule_shorten_to_fit: true requires controller.lag_rule_price_profile")
+    if value_acceptance != "point":
+        raise ValueError(
+            "controller.lag_rule_shorten_to_fit: true requires verification_batching.value_acceptance: point, "
+            f"got {value_acceptance!r}"
+        )
+    return True
 
 
 def stall_repair_setting(
@@ -817,6 +848,26 @@ class LagBatchPlan:
     stalled_ids: tuple[int, ...] = ()
     # The clients whose requests were placed as first requests, in that order.
     first_ids: tuple[int, ...] = ()
+    # Draft tokens to verify, one number for each request of `selected`. None: every draft is verified whole.
+    verified_tokens: tuple[int, ...] | None = None
+
+
+def batch_weights(
+    requests: Sequence[Any],
+    now: float,
+    active_set: set[int] | frozenset[int],
+    sig_map: dict[int, float],
+    rate: float,
+) -> list[float]:
+    """Weight of each request in the batch value: V_s + w_z * (A_r - A_min), where A_r = -S_j + rate * (its wait in s)
+    and A_min is the smallest A_r of these requests. A client outside the active set counts as S_j = 0."""
+    aged = [
+        -(float(sig_map[int(req.client_id)]) if int(req.client_id) in active_set else 0.0)
+        + float(rate) * (max(0.0, float(now) - float(req.arrival_time)) / 1000.0)
+        for req in requests
+    ]
+    a_min = min(aged)
+    return [V_S_CONST + W_Z_CONST * (a - a_min) for a in aged]
 
 
 def select_batch_core(
@@ -890,28 +941,20 @@ def select_batch_core(
     # Step 5: knapsack on rest (all waiting requests not in selected).
     rest = [i for i in range(len(requests)) if i not in selected_set]
     if rest and rem_b >= 1 and rem_g >= 1:
-        rest_aged: dict[int, float] = {}
-        for i in rest:
-            req = requests[i]
-            cid = int(req.client_id)
-            if cid not in active_set:
-                if warn_list is not None:
-                    warn_list.append(f"client {cid} in rest not in A at now={now}")
-                s_j = 0.0
-            else:
-                s_j = float(sig_map[cid])
-            w_r = max(0.0, float(now) - float(req.arrival_time)) / 1000.0
-            rest_aged[i] = -s_j + float(mhat) * w_r
-
+        if warn_list is not None:
+            warn_list.extend(
+                f"client {int(requests[i].client_id)} in rest not in A at now={now}"
+                for i in rest
+                if int(requests[i].client_id) not in active_set
+            )
         # A_min is computed over rest ONLY, after removing placed overdue and first requests.
-        a_min = min(rest_aged.values())
+        weight = dict(zip(rest, batch_weights([requests[i] for i in rest], now, active_set, sig_map, mhat)))
 
         # Sort rest by ascending client_id so lexicographic index ties prefer smaller client ID.
         rest_sorted = sorted(rest, key=lambda i: int(requests[i].client_id))
         rest_reqs = [requests[i] for i in rest_sorted]
         val_by_req_id = {
-            id(requests[i]): (V_S_CONST + W_Z_CONST * (rest_aged[i] - a_min))
-            * float(requests[i].expected_useful_tokens)
+            id(requests[i]): weight[i] * float(requests[i].expected_useful_tokens)
             for i in rest_sorted
         }
         chosen_rest = knapsack_fn(rest_reqs, rem_b, rem_g, lambda req: val_by_req_id[id(req)])
@@ -922,6 +965,57 @@ def select_batch_core(
 
     selected_idx.sort()
     return [requests[i] for i in selected_idx], overdue_placed, had_overdue
+
+
+def shorten_to_fit(
+    requests: Sequence[Any],
+    weights: Sequence[float],
+    present: Sequence[Any],
+    budget: int,
+    bmax: int,
+    profile: PriceProfile,
+    *,
+    overdue: bool,
+    first: bool,
+) -> list[tuple[Any, int]] | None:
+    """controller.lag_rule_shorten_to_fit: let some drafts lose their last token, so that all waiting requests fit.
+
+    `requests` are all that wait, `weights` their weights in the batch value, `present` the batch formed from them.
+    Of the requests, the bmax with the largest weights are kept. As many drafts lose their last token as there are
+    positions over the budget, those with the smallest weight x (acceptance of the whole draft) first. That batch is
+    taken if it has at least as many expected tokens per ms of `profile` as `present`.
+
+    Returns (request, draft tokens to verify) in queue order, or None if `present` stays. It stays if all requests
+    fit, if one is overdue, or if one is a first request and not all can be kept: the rule has no order for these.
+    Pure: no request is changed. Ties go by the smaller client id.
+    """
+    if overdue or (first and len(requests) > bmax) or sum(req.gamma + 1 for req in requests) <= budget:
+        return None
+    for req in requests:
+        if len(req.expected_acceptance_profile) != req.gamma:
+            raise ValueError(
+                f"the request of client {req.client_id} has {req.gamma} drafted tokens and "
+                f"{len(req.expected_acceptance_profile)} acceptances"
+            )
+    kept = sorted(range(len(requests)), key=lambda i: (-weights[i], requests[i].client_id))[:bmax]
+    over = sum(requests[i].gamma + 1 for i in kept) - budget
+    last = sorted(
+        (weights[i] * math.prod(requests[i].expected_acceptance_profile), requests[i].client_id, i)
+        for i in kept
+        if requests[i].gamma > 0
+    )
+    if not 0 < over <= len(last):
+        return None
+    dropped = {i for _, _, i in last[:over]}
+    shorter = [(requests[i], requests[i].gamma - (i in dropped)) for i in sorted(kept)]
+
+    def tokens_per_ms(batch: Sequence[tuple[Any, int]]) -> float:
+        if not batch:
+            return 0.0
+        tokens = math.fsum(math.prod(req.expected_acceptance_profile[:d]) for req, g in batch for d in range(g + 1))
+        return tokens / profile.batch_ms(len(batch), sum(g + 1 for _, g in batch))
+
+    return shorter if tokens_per_ms(shorter) >= tokens_per_ms([(req, req.gamma) for req in present]) else None
 
 
 class LagRuleState:
@@ -948,6 +1042,7 @@ class LagRuleState:
         first_requests: bool | str = False,
         price_profile: PriceProfile | None = None,
         shared_acceptance: bool = False,
+        shorten_to_fit: bool = False,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -991,6 +1086,11 @@ class LagRuleState:
         self.price_profile = price_profile
         self.shared_acceptance = bool(shared_acceptance)
         self.shared_acceptance_decisions = 0
+        if shorten_to_fit and price_profile is None:
+            raise ValueError("shorten_to_fit needs a price_profile")
+        self.shorten_to_fit = bool(shorten_to_fit)
+        self.shortened_batches = 0
+        self.dropped_tokens = 0
         self.client_draft_profiles = {
             int(cid): (float(prof[0]), float(prof[1]))
             for cid, prof in client_draft_profiles.items()
@@ -1076,6 +1176,8 @@ class LagRuleState:
             info["first_requests"] = self.first_requests
         if self.shared_acceptance:
             info["shared_acceptance"] = True
+        if self.shorten_to_fit:
+            info["shorten_to_fit"] = True
         if self.price_profile is not None:
             info["price_profile"] = {
                 "fixed_ms": self.price_profile.fixed_ms,
@@ -1354,6 +1456,22 @@ class LagRuleState:
             new_clients=new_clients,
             first_list=first_ids,
         )
+        # The batch of the present rule is complete here. What follows only changes a finished batch.
+        verified_tokens: tuple[int, ...] | None = None
+        if self.shorten_to_fit:
+            shorter = shorten_to_fit(
+                eligible,
+                batch_weights(eligible, now, sim_active, sim_S, aging_rate),
+                selected,
+                budget,
+                bmax,
+                self.price_profile,
+                overdue=had_od,
+                first=any(int(req.client_id) in new_clients for req in eligible),
+            )
+            if shorter is not None:
+                selected = [req for req, _ in shorter]
+                verified_tokens = tuple(tokens for _, tokens in shorter)
         return LagBatchPlan(
             now=float(now),
             expired_ids=tuple(expired),
@@ -1367,6 +1485,7 @@ class LagRuleState:
             state_version=self._state_version,
             stalled_ids=tuple(stalled),
             first_ids=tuple(first_ids),
+            verified_tokens=verified_tokens,
         )
 
     def commit_batch(
@@ -1375,7 +1494,7 @@ class LagRuleState:
         eligible: Sequence[Any],
         actual_selected: Sequence[Any],
     ) -> dict[str, Any]:
-        """Commit a planned batch once (right before timed verification)."""
+        """Commit a planned batch once (right before timed verification), with the drafts still whole."""
         assert plan.state_version == self._state_version, (
             f"stale LagBatchPlan: plan.state_version={plan.state_version} "
             f"!= state._state_version={self._state_version}"
@@ -1427,12 +1546,24 @@ class LagRuleState:
                 if new_cnt > self.max_skipped:
                     self.max_skipped = new_cnt
 
+        # Of each client in the batch: drafted tokens that are not verified. None without controller.lag_rule_shorten_to_fit.
+        dropped: dict[int, int] | None = None
+        if self.shorten_to_fit:
+            dropped = {int(req.client_id): 0 for req in actual_selected}
+            if plan.verified_tokens is not None:
+                dropped = {
+                    int(req.client_id): req.gamma - tokens for req, tokens in zip(plan.selected, plan.verified_tokens)
+                }
+                self.shortened_batches += 1
+                self.dropped_tokens += sum(dropped.values())
+
         self._state_version += 1
         return {
             "guard_fired": bool(plan.had_overdue),
             "overdue_placed": int(plan.overdue_placed),
             "active_set_size": int(len(self.active)),
             "selected_skipped": selected_skipped,
+            "dropped": dropped,
         }
 
     def select_batch(
@@ -1552,6 +1683,9 @@ class LagRuleState:
             info["first_request_events"] = list(self.first_request_events)
         if self.shared_acceptance:
             info["shared_acceptance_decisions"] = self.shared_acceptance_decisions
+        if self.shorten_to_fit:
+            info["shortened_batches"] = self.shortened_batches
+            info["dropped_tokens"] = self.dropped_tokens
         return info
 
 

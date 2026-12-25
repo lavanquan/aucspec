@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import inf, isfinite
 
 from .expectations import expected_useful_tokens, expected_useful_tokens_from_profile
@@ -86,6 +86,20 @@ class VerificationRequest:
     # for LagRuleState.on_batch_end; no scheduler reads it.
     starts_question: bool = False
 
+    def verify_only(self, tokens: int) -> None:
+        """Keep the first `tokens` drafted tokens (controller.lag_rule_shorten_to_fit). The request is then an ordinary
+        shorter one, so its cost, its value and its result follow. The client's own draft object stays whole."""
+        if not 0 <= tokens <= self.gamma:
+            raise ValueError(f"cannot verify {tokens} of {self.gamma} drafted tokens")
+        if tokens == self.gamma:
+            return
+        self.gamma = tokens
+        self.candidate_token_ids = self.candidate_token_ids[:tokens]
+        self.expected_acceptance_profile = self.expected_acceptance_profile[:tokens]
+        self.draft = replace(
+            self.draft, token_ids=self.draft.token_ids[:tokens], draft_logprobs=self.draft.draft_logprobs[:tokens]
+        )
+
     @property
     def verifier_token_cost(self) -> int:
         return max(1, self.gamma + 1)
@@ -162,6 +176,9 @@ class VerificationBatchMetadata:
     lag_rule_tbar: float | None = None
     lag_rule_pbar: float | None = None
     lag_rule_kbar: float | None = None
+    # (client, drafted tokens that were not verified) for each request of the batch, zeros included.
+    # None without controller.lag_rule_shorten_to_fit. The client reads its verified length from here.
+    lag_rule_dropped_by_client: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass

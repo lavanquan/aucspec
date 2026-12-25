@@ -47,6 +47,7 @@ from .lag_rule import (
     lag_rule_price_profile_setting,
     lag_rule_setting,
     lag_rule_shared_acceptance_setting,
+    lag_rule_shorten_to_fit_setting,
     lag_rule_surplus_cap_setting,
     lift_join_active_mean_setting,
     membership_event_setting,
@@ -280,6 +281,10 @@ class EdgeSpecSimulator:
             controller_cfg, lag_rule_enabled, self.cfg.get("verification_batching", {})
         )
         lag_shared_acceptance = lag_rule_shared_acceptance_setting(controller_cfg, lag_rule_enabled, verify_mode)
+        lag_shorten_to_fit = lag_rule_shorten_to_fit_setting(
+            controller_cfg, lag_rule_enabled, lag_price_profile,
+            self._parse_value_acceptance(self.cfg.get("verification_batching", {})),
+        )
         beta_fair_cfg = beta_fair_ra_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         stall_repair = stall_repair_setting(controller_cfg, self.cfg.get("verification_batching", {}))
         self._lift_join_active_mean = lift_join_active_mean_setting(controller_cfg)
@@ -602,6 +607,7 @@ class EdgeSpecSimulator:
                     first_requests=lag_first_requests,
                     price_profile=lag_price_profile,
                     shared_acceptance=lag_shared_acceptance,
+                    shorten_to_fit=lag_shorten_to_fit,
                 )
                 if lag_shared_acceptance:
                     self.controller.shared_acceptance_bounds = lambda client, gamma: client.shared_acceptance_bounds(
@@ -642,6 +648,8 @@ class EdgeSpecSimulator:
                     options += f" first_requests={lag_first_requests}"
                 if lag_shared_acceptance:
                     options += " shared_acceptance=True"
+                if lag_shorten_to_fit:
+                    options += " shorten_to_fit=True"
                 if lag_price_profile is not None:
                     options += (
                         f" price_profile={lag_price_profile.fixed_ms},{lag_price_profile.per_request_ms},"
@@ -1443,6 +1451,12 @@ class EdgeSpecSimulator:
         batch_id = batch_metadata.batch_id
         verification_batch_size = batch_metadata.batch_size
 
+        # The answer of the verifier tells the client how many of its drafted tokens were verified: all of them, unless
+        # controller.lag_rule_shorten_to_fit dropped some. The acceptance counts see the verified ones only.
+        dropped_by_client = batch_metadata.lag_rule_dropped_by_client
+        own_dropped = 0 if dropped_by_client is None else dict(dropped_by_client)[int(client.client_id)]
+        verified_gamma = gamma - own_dropped
+
         committed = verification.committed_token_ids
         await worker.commit(client.client_id, committed)
         client.history_token_ids.extend(committed)
@@ -1478,7 +1492,7 @@ class EdgeSpecSimulator:
         client.generated_tokens += useful
         if gamma > 0:
             client.observe_acceptance_feedback(
-                proposed_tokens=gamma,
+                proposed_tokens=verified_gamma,
                 accepted_length=verification.accepted_length,
                 inspected_tokens=len(verification.acceptance_probabilities),
             )
@@ -1600,9 +1614,9 @@ class EdgeSpecSimulator:
             "committed_bonus_token": verification.bonus_token_id is not None,
             "acceptance_observed_tokens": len(verification.acceptance_probabilities),
             "acceptance_right_censored": (
-                gamma > 0
-                and len(verification.acceptance_probabilities) == gamma
-                and verification.accepted_length == gamma
+                verified_gamma > 0
+                and len(verification.acceptance_probabilities) == verified_gamma
+                and verification.accepted_length == verified_gamma
             ),
             "useful_tokens": useful,
             "generated_for_sample": client.generated_for_sample,
@@ -1682,6 +1696,11 @@ class EdgeSpecSimulator:
             record["lag_kbar"] = batch_metadata.lag_rule_kbar
             record["lag_obs_n"] = lag_obs_n
             record["lag_batch_complete_time_ms"] = float(batch_metadata.verify_finish_ms)
+            if dropped_by_client is not None:   # the first two are of the batch, the last one of this request
+                dropped = sum(tokens for _, tokens in dropped_by_client)
+                record["lag_shorten_acted"] = dropped > 0
+                record["lag_shorten_dropped"] = dropped
+                record["lag_shorten_own_dropped"] = own_dropped
         client_receive_ms = float(record["client_receive_ms"])
         in_measurement_window = client_receive_ms >= self.measurement_start_ms
         if self.measurement_end_ms is not None:

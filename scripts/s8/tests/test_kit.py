@@ -1055,6 +1055,7 @@ def test_values_of_the_words():
                     "dataset.max_new_tokens": 96, "dataset.streaming": False},
             "gsm8kset": {},
             "k0.3half": form, "first": first, "order": {"controller.lag_rule_first_requests": "order_only"}, "shared": shared, "stallfix": repair, "ratio": profile,
+            "shorten": {"controller.lag_rule_shorten_to_fit": True},
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
             "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,

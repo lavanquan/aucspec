@@ -34,6 +34,7 @@ from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F4
 ADD, WITHOUT_FIRST = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-stallfix-ratio"
 JOINED = "add-k0.3half-first-shared-stallfix-ratio"     # for clients that join
 SHARED = {"controller.lag_rule_shared_acceptance"}
+SHORTEN = {"controller.lag_rule_shorten_to_fit"}   # in no stage
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
 Arm = kc.S12Arm
 
@@ -42,7 +43,7 @@ Arm = kc.S12Arm
 
 @pytest.mark.parametrize("arm, words, message", [
     ("lag", "sync cap20", None), ("lift", "sync", None), ("lift", "", None),
-    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", ADD, WITHOUT_FIRST, JOINED)),
+    *(("lag", f"sync cap20 {word}", None) for word in ("k0.3half", "first", "order", "shared", "stallfix", "ratio", "shorten", ADD, WITHOUT_FIRST, JOINED)),
     ("lag", f"sync cap20 {WITHOUT_FIRST} dyn510", None), ("lift", "sync mixed", None), ("goodspeed", "sync gs600", None),
     ("lag", f"sync cap20 {ADD} train long450", None),
     ("lag", "sync cap20 first ratio", "unknown combination first + ratio"),
@@ -302,7 +303,7 @@ def test_the_long_runs_of_a_seed_are_in_both_slots():
 
 def test_the_settings_of_the_main_stages():
     """Against an older run of the same controller: only the settings that the words name, the load and the seed differ."""
-    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED
+    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED - SHORTEN
     first, load = {"controller.lag_rule_first_requests"}, {"simulation.num_clients", "simulation.min_interactivity_tps", "controller.min_interactivity_tps"}
     long = {"dataset.split", "simulation.questions_per_client", "dataset.num_questions", "experiment.measurement_seconds"}   # both lists are for 64
     rtt, scale = {"clients.rtt_ms_range"}, {"controller.beta_fair_scale"}
@@ -375,7 +376,7 @@ def test_the_runs_of_the_short_stage(kit):  # noqa: F811
 
 def test_the_settings_of_the_short_stage():
     """The usual settings are those of older runs with the same clients and trace; only the words, the seed and the window differ."""
-    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED
+    added = {key for settings in kc.SWITCHES.values() for key in settings} - SHARED - SHORTEN
     window = {"capacity_search.warmup_seconds", "experiment.warmup_seconds", "experiment.measurement_seconds"}
     always = {"simulation.seed", "simulation.output_csv"}
     trace, late, far, mixed = (tag for key in SMOKES for tag in SMOKES[key])
@@ -670,9 +671,9 @@ def test_the_package_of_a_planned_native_run_says_if_a_depth_is_wrong(tmp_path, 
 
 # --- the options that the program reported -------------------------------------------------------------------------------------------
 
-OPTIONS = {"lag_rule_shared_acceptance": True, "stall_repair": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "lag_rule_first_requests": True,
+OPTIONS = {"lag_rule_shared_acceptance": True, "lag_rule_shorten_to_fit": True, "stall_repair": True, "lag_rule_depth_form": {"reaction": 0.3, "half_round": True}, "lag_rule_first_requests": True,
            "lag_rule_price_profile": {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}}
-REPORT = {"shared_acceptance": True, "stall_repair": True, "depth_form": {"reaction": 0.3, "half_round": True}, "first_requests": True,
+REPORT = {"shared_acceptance": True, "shorten_to_fit": True, "stall_repair": True, "depth_form": {"reaction": 0.3, "half_round": True}, "first_requests": True,
           "price_profile": {"fixed_ms": 45.72, "per_request_ms": 0.0, "per_position_ms": 1.701}, "price_ratio": 1.04, "quiet_batches": 77}
 
 
@@ -722,8 +723,8 @@ def test_the_sanity_file_names_the_parts():
     cfg = base._config()
     cfg["controller"] = {"policy": "capacity_dpp", "lag_rule": True, **OPTIONS}
     fields = base._sanity(cfg)
-    assert {key: fields[key] for key in ("depth_form", "first_requests", "price_profile", "shared_acceptance", "stall_repair")} == {
-        "shared_acceptance": True,
+    assert {key: fields[key] for key in ("depth_form", "first_requests", "price_profile", "shared_acceptance", "shorten_to_fit", "stall_repair")} == {
+        "shared_acceptance": True, "shorten_to_fit": True,
         "depth_form": "reaction 0.3, half_round True", "first_requests": True, "stall_repair": True,
         "price_profile": "fixed_ms 45.72, per_request_ms 0.0, per_position_ms 1.701"}
     assert yaml.safe_dump(cfg)   # a run YAML can hold them

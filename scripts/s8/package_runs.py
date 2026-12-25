@@ -37,7 +37,8 @@ results/s8/<stage>/runs/:
   commit is not that of the other runs of the stage, lag_price_ratio is empty in a
   run with lag_rule_price_profile, the columns of the shared acceptance are empty
   in the first round of a client that joined, or are not empty for a client that
-  was there from the start, or the repair for a client whose
+  was there from the start, the columns of lag_rule_shorten_to_fit are empty or
+  do not fit the positions of a batch, or the repair for a client whose
   request does not arrive removed another client than that of
   simulation.stall_event, or did not remove that one exactly once.
 * a run whose rounds file has no rounds, or ends inside a line, is a problem. It
@@ -153,11 +154,15 @@ LAG_PRICE_COLUMNS = ["lag_price_ratio"]
 # With controller.lag_rule_shared_acceptance: text, one number per position joined by commas, and empty in a round whose depth was
 # chosen with the client's own estimate.
 LAG_SHARED_COLUMNS = ["lag_shared_up", "lag_shared_accepted", "lag_shared_rejected"]
+# With controller.lag_rule_shorten_to_fit: whether the batch of the round was shortened, how many drafted tokens it lost, and how many of
+# them are of this round. gamma stays the drafted number; verification_batch_token_cost counts the verified positions.
+LAG_SHORTEN_COLUMNS = ["lag_shorten_acted", "lag_shorten_dropped", "lag_shorten_own_dropped"]
 OPTION_COLUMNS = {"lag_rule_depth_form": LAG_FORM_COLUMNS, "lag_rule_price_profile": LAG_PRICE_COLUMNS,
-                  "lag_rule_shared_acceptance": LAG_SHARED_COLUMNS}
+                  "lag_rule_shared_acceptance": LAG_SHARED_COLUMNS, "lag_rule_shorten_to_fit": LAG_SHORTEN_COLUMNS}
 # Option of the controller -> its name in the record that the program writes at its start
 REPORTED_OPTIONS = {"stall_repair": "stall_repair", "lag_rule_depth_form": "depth_form", "lag_rule_first_requests": "first_requests",
-                    "lag_rule_price_profile": "price_profile", "lag_rule_shared_acceptance": "shared_acceptance"}
+                    "lag_rule_price_profile": "price_profile", "lag_rule_shared_acceptance": "shared_acceptance",
+                    "lag_rule_shorten_to_fit": "shorten_to_fit"}
 # Every run with simulation.stall_event also keeps the delay of the request of every round.
 STALL_COLUMNS = ["stall_delay_ms"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
@@ -313,6 +318,25 @@ def shared_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
         ([f"shared acceptance: used in {others} rounds of clients that were there from the start"] if others else [])
 
 
+def shorten_problems(cfg: dict, df: pd.DataFrame) -> list[str]:
+    """With the option that shortens drafts, every round says what its batch lost, and the positions of a batch are the drafted tokens
+    less the lost ones, plus one for each request. A batch of which some rounds are not in the file is not summed."""
+    needed = {*LAG_SHORTEN_COLUMNS, "verification_batch_id", "verification_batch_size", "verification_batch_token_cost", "gamma"}
+    if cfg.get("controller", {}).get("lag_rule_shorten_to_fit") is not True or not needed <= set(df.columns):
+        return []   # the list of missing columns names a run without them
+    empty = int(df[LAG_SHORTEN_COLUMNS].isna().any(axis=1).sum())
+    if empty:
+        return [f"shortened drafts: empty cells in {empty} of {len(df)} rounds"]
+    positions = df["gamma"] - df["lag_shorten_own_dropped"] + 1
+    acted = df["lag_shorten_acted"].astype(str) == "True"
+    batches = df.assign(positions=positions, acted=acted).groupby("verification_batch_id")
+    whole = batches.size() == batches["verification_batch_size"].first()
+    sums, said = batches[["positions", "lag_shorten_own_dropped"]].sum(), batches[["verification_batch_token_cost", "lag_shorten_dropped", "acted"]].first()
+    wrong = whole & ((sums["positions"] != said["verification_batch_token_cost"]) | (sums["lag_shorten_own_dropped"] != said["lag_shorten_dropped"])
+                     | (said["acted"] != (said["lag_shorten_dropped"] > 0)))
+    return [f"shortened drafts: the lost tokens do not fit the positions of {int(wrong.sum())} batches"] if wrong.any() else []
+
+
 def record_problems(artifacts: Path) -> list[str]:
     """summary.json and run_config.json, which the program writes in every run: missing, or cut off or damaged."""
     problems = []
@@ -381,7 +405,8 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
     wanted += (WAIT_COLUMNS if wait_stage else []) + (LAG_COLUMNS if lag_run else [])
     for option, columns in OPTION_COLUMNS.items():
-        if lag_run and (set(columns) & set(df.columns) or option in (run_cfg or {}).get("controller", {})):
+        # an option that is written as false is off, and the program then writes no column of it
+        if lag_run and (set(columns) & set(df.columns) or (run_cfg or {}).get("controller", {}).get(option) not in (None, False)):
             wanted += columns
     wanted += STALL_COLUMNS if stall_event_of(run_cfg) is not None else []
     wanted += TOKEN_COLUMNS if with_tokens else []
@@ -664,6 +689,8 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["first_requests"] = ctl["lag_rule_first_requests"]   # true, false or order_only
     if "lag_rule_shared_acceptance" in ctl:
         out["shared_acceptance"] = ctl["lag_rule_shared_acceptance"]
+    if "lag_rule_shorten_to_fit" in ctl:
+        out["shorten_to_fit"] = ctl["lag_rule_shorten_to_fit"]
     if profile is not None:
         out["price_profile"] = ", ".join(f"{key} {profile[key]}" for key in ("fixed_ms", "per_request_ms", "per_position_ms"))
     if "beta_fair_scale" in ctl:
@@ -842,6 +869,7 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems += settings_problems(stage, tag, cfg, df)
                     problems += ratio_problems(cfg, df)
                     problems += shared_problems(cfg, df)
+                    problems += shorten_problems(cfg, df)
                     problems += record_problems(artifacts)
                     problems += log_problems(len(df), outdir / "runs" / f"{tag}.log")
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:

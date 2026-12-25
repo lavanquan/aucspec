@@ -24,7 +24,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 AGREEMENT, OFF = "test_agreement_with_the_note.py", "test_new_options_off.py"
-EXPECTED = {AGREEMENT: 22, OFF: 28}   # file -> number of its tests
+EXPECTED = {AGREEMENT: 22, OFF: 32}   # file -> number of its tests
 
 
 def run_file(path: Path) -> tuple[int, int, int, str]:
