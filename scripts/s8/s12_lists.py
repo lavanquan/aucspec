@@ -43,8 +43,15 @@ ORDER = {
 }
 
 
+def set_value(value: object) -> str:
+    """A value as --set reads it, without spaces."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    return f"[{','.join(map(set_value, value))}]" if isinstance(value, list) else str(value)
+
+
 def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12Arm, seed: int) -> str:
-    mode = "native" if stage == kc.S12_LIMITS else "fanout"
+    mode = kc.stage_mode(stage)
     kind, _, depth = arm.arm.partition("_depth")   # static or fcfs, and the depth, for an arm with a fixed depth
     ref_line, = reference[kc.paper_reference_key(mode, f"{kind}_depth{kc.PAPER_DEPTH}" if depth else arm.arm)]
     parts = [ref_line]
@@ -57,21 +64,22 @@ def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12
         parts.append("--set verification_batching.wisp_stop=true")
     elif depth:
         parts.append(f"--set controller.fixed_gamma={depth}")
-    if mode == "native":
+    long_list = kc.long_list(mode, arm.words)
+    if long_list:
         parts.append(f"--set dataset.split={kc.SPLIT}")
-    layout = kc.layout_for_n(n) if mode == "native" else kc.paper_layout_for_n(n)
+    layout = kc.layout_for_n(n) if long_list else kc.paper_layout_for_n(n)
     parts += [f"--set simulation.{key}={value}" for key, value in layout.items()]
     parts.append("--set simulation.require_full_catalog=true")
     if mode == "native":
         parts.append(f"--set models.target_native_tail={arm.tail}")
     for word in arm.words:
-        if word != "gmax8":   # the option --gamma-choices below sets the two keys of this word
-            parts += [f"--set {key}={str(value).lower() if isinstance(value, bool) else value}"
-                      for key, value in kc.VARIANTS[word](None).items()]
+        if word not in ("gmax8", *kc.RUN_WORDS):   # the options below and the layout above set the keys of these words
+            parts += [f"--set {key}={set_value(value)}" for key, value in kc.VARIANTS[word](None).items()]
     if arm.largest != kc.PAPER_DEPTH:
         parts.append(f"--gamma-choices {','.join(map(str, range(arm.largest + 1)))}")
-    if stage == kc.CNN_SMOKE:
-        parts.append(f"--measurement-seconds {kc.SMOKE_WINDOW['measurement_seconds']:g} --warmup-seconds {kc.SMOKE_WINDOW['warmup_seconds']:g}")
+    window = kc.run_window(stage, arm.words)
+    if window != kc.WINDOW:
+        parts.append(f"--measurement-seconds {window['measurement_seconds']:g} --warmup-seconds {window['warmup_seconds']:g}")
     x = kc.paper_x(mode, n, arm.arm) if arm.x is None else arm.x
     parts.append(f"--tag {kc.s12_tag(stage, n, arm, seed)} --cells {x}:{n} --seeds {seed}")
     return " ".join(parts)

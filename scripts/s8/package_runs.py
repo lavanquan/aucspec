@@ -6,8 +6,9 @@ results/s8/<stage>/runs/:
 * v2_smoke runs: the raw rounds CSV is reduced to REDUCED_COLUMNS (plus
   TOKEN_COLUMNS for the native stages in TOKEN_STAGES, PAPER_COLUMNS for
   the stages in PAPER_STAGES, WAIT_COLUMNS for those in WAIT_STAGES,
-  LAG_FORM_COLUMNS for a run whose rounds file has them and
-  STALL_COLUMNS for a run with simulation.stall_event) and
+  LAG_FORM_COLUMNS and LAG_PRICE_COLUMNS for a run with their option or
+  whose rounds file has them, and STALL_COLUMNS for a run with
+  simulation.stall_event) and
   gzipped, one line per round. The written file is then read back with the csv module and compared with the raw file,
   cell by cell: the same text, or the same double bit for bit. If one cell
   differs, the stage gets no tarball at all (exit 4), and the run and the
@@ -18,12 +19,16 @@ results/s8/<stage>/runs/:
   models, limits, target x and device speeds of the run YAML), and at the
   end the pandas version and the sha256 of this file. It holds
   no rate, goodput, batch size, wait, accepted length or question count.
-* runs with controller.stall_repair or simulation.stall_event: sanity.txt has a
-  problem if the program did not report the repair at its start (lag_rule_startup
-  in run_config.json), or if the run does not have exactly one late round, of the
-  client that was set. A program without these options ignores them silently.
+* runs with an option in REPORTED_OPTIONS or with simulation.stall_event:
+  sanity.txt has a problem if the program did not report the option with its
+  value at the start (lag_rule_startup in run_config.json), or if the run does
+  not have exactly one late round, of the client that was set. A program without
+  these options ignores them silently.
   In summary.json, stall_removed_events is a part of expired_events: a reader
   that adds the two lists counts every removal by the repair twice.
+* native runs of the lag rule in the stages of s8_common.PLANS: a problem if a
+  round is not at full depth. With controller.lag_rule_first_requests the first
+  round of each client that joins later has depth 0 instead.
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
@@ -118,9 +123,14 @@ LAG_COLUMNS = [
     "lag_kbar",
     "lag_obs_n",
 ]
-# The program writes these four only in a run with controller.lag_rule_depth_form. They are kept if the rounds file has at least one of
-# them, and then all four must be there.
+# The program writes these only in a run with controller.lag_rule_depth_form, and in one with controller.lag_rule_price_profile. They
+# are kept if the option is set or the rounds file has at least one of its columns, and then all of them must be there.
 LAG_FORM_COLUMNS = ["lag_y", "lag_term", "lag_form_reaction", "lag_form_half_round"]
+LAG_PRICE_COLUMNS = ["lag_price_ratio"]
+OPTION_COLUMNS = {"lag_rule_depth_form": LAG_FORM_COLUMNS, "lag_rule_price_profile": LAG_PRICE_COLUMNS}
+# Option of the controller -> its name in the record that the program writes at its start
+REPORTED_OPTIONS = {"stall_repair": "stall_repair", "lag_rule_depth_form": "depth_form", "lag_rule_first_requests": "first_requests",
+                    "lag_rule_price_profile": "price_profile"}
 # Every run with simulation.stall_event also keeps the delay of the request of every round.
 STALL_COLUMNS = ["stall_delay_ms"]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
@@ -151,17 +161,21 @@ def stall_event_of(run_cfg: dict | None) -> dict | None:
     return None if event in (None, "none") else event
 
 
-def stall_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
-    """What was set against what the program did: the repair that it reported at its start, and its late rounds."""
+def option_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
+    """What was set against what the program did: the options that it reported at its start, and its late rounds."""
     problems = []
-    if cfg.get("controller", {}).get("stall_repair") is True:
+    ctl = cfg.get("controller", {})
+    wanted = {option: ctl[option] for option in REPORTED_OPTIONS if ctl.get(option) not in (None, False)}
+    if wanted:
         try:
             report = json.loads(run_config.read_text(encoding="utf-8"))
         except (OSError, ValueError):   # missing, or cut off: no report
             report = None
         startup = report.get("lag_rule_startup") if isinstance(report, dict) else None
-        if not isinstance(startup, dict) or startup.get("stall_repair") is not True:
-            problems.append("controller.stall_repair is true, but the program did not report it at its start")
+        for option, value in wanted.items():
+            if not isinstance(startup, dict) or startup.get(REPORTED_OPTIONS[option]) != value:
+                shown = str(value).lower() if isinstance(value, bool) else value
+                problems.append(f"controller.{option} is {shown}, but the program did not report it at its start")
     event = stall_event_of(cfg)
     if event is not None:
         late = df[df["stall_delay_ms"] > 0]["client_id"].tolist() if "stall_delay_ms" in df.columns else []
@@ -169,6 +183,17 @@ def stall_problems(cfg: dict, df: pd.DataFrame, run_config: Path) -> list[str]:
             problems.append(f"stall event: expected one late round, of client {event['client']}, "
                             f"found late rounds of clients: {', '.join(map(str, late)) or 'none'}")
     return problems
+
+
+def native_depth_violations(df: pd.DataFrame, cfg: dict) -> int:
+    """Rounds of a native run of the lag rule at another depth than the largest of its set. With controller.lag_rule_first_requests, the
+    first round of a client that was not there from the start has depth 0, and any other depth of it counts too."""
+    full = max(cfg["controller"]["gamma_choices"])
+    expected = pd.Series(full, index=df.index)
+    if cfg["controller"].get("lag_rule_first_requests") is True:
+        first = df.sort_values("draft_start_ms", kind="stable").groupby("client_id").head(1)
+        expected[first.index[first["draft_start_ms"] > 0.0]] = 0
+    return int((df["selected_gamma"].astype(int) != expected).sum())
 
 
 # --- reduction ---------------------------------------------------------------
@@ -187,7 +212,9 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
             df["seed"] = int(sim["seed"])
     wanted = REDUCED_COLUMNS + (PAPER_COLUMNS if paper_stage else [])
     wanted += (WAIT_COLUMNS if wait_stage else []) + (LAG_COLUMNS if lag_run else [])
-    wanted += LAG_FORM_COLUMNS if lag_run and set(LAG_FORM_COLUMNS) & set(df.columns) else []
+    for option, columns in OPTION_COLUMNS.items():
+        if lag_run and (set(columns) & set(df.columns) or option in (run_cfg or {}).get("controller", {})):
+            wanted += columns
     wanted += STALL_COLUMNS if stall_event_of(run_cfg) is not None else []
     wanted += TOKEN_COLUMNS if with_tokens else []
     missing = [c for c in wanted if c not in df.columns]
@@ -303,17 +330,33 @@ def device_settings(cfg: dict) -> tuple[tuple[float, float], float | None]:
     return (low, high), round(factor, 9) if same else None
 
 
-def population_check(df: pd.DataFrame, population: pd.DataFrame, device_factor: float | None = 1.0) -> dict[str, int]:
+def client_settings(cfg: dict) -> tuple[float | None, list[float]]:
+    """(round trip of every client in ms, None if it is drawn as for the standard clients; factor of the drafting speed of each client
+    by number, empty without clients.draft_speed_factors). The clients of a factor are a block by number, and all blocks are equal."""
+    clients, n = cfg.get("clients", {}), int(cfg["simulation"]["num_clients"])
+    low, high = map(float, clients.get("rtt_ms_range", (0.0, 1.0)))
+    factors = clients.get("draft_speed_factors") or []
+    return low if low == high else None, [float(factors[i * len(factors) // n]) for i in range(n)] if factors else []
+
+
+def population_check(df: pd.DataFrame, population: pd.DataFrame, device_factor: float | None = 1.0, rtt_ms: float | None = None,
+                     speed_factors: list[float] | None = None) -> dict[str, int]:
     """Client parameters of the run against a population file with columns
     client_id, rtt, dfix, tau_d (ms): rtt_ms, draft_fixed_latency_ms and
     1000 / draft_tokens_per_second, per client. The file holds the standard
     devices, so the measured time per token is divided by device_factor first.
     (The file times the factor would also multiply its rounding error.) With no
-    single factor (None) every client counts as different."""
+    single factor (None) every client counts as different. rtt_ms: the round trip
+    that every client must have in place of the one in the file. speed_factors:
+    by client, how much faster it drafts than in the file."""
     pop = population.set_index("client_id")
     per = df.groupby("client_id").agg(rtt=("rtt_ms", "first"), dfix=("draft_fixed_latency_ms", "first"),
                                       tps=("draft_tokens_per_second", "first"))
     per["tau_d"] = 1000.0 / per["tps"] / (1.0 if device_factor is None else device_factor)
+    if speed_factors:
+        per["tau_d"] *= [speed_factors[cid] for cid in per.index]
+    if rtt_ms is not None:
+        pop = pop.assign(rtt=rtt_ms)
     common = per.index.intersection(pop.index)
     mismatch = 0
     for cid in common:
@@ -423,6 +466,11 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["dataset"] = ds["name"]
         out["max_article_chars"] = ds.get("max_article_chars", "not set")
         out["told_price_ms"] = batching.get("theta_f_fixed_ms", "not set")
+    rtt_ms, speed_factors = client_settings(cfg)
+    if rtt_ms is not None:
+        out["rtt_of_every_client_ms"] = f"{rtt_ms:g}"
+    if speed_factors:
+        out["draft_speed_factors"] = ",".join(f"{factor:g}" for factor in cfg["clients"]["draft_speed_factors"])
     if "wait_for_all_drafts" in batching:   # only a run that sets the key has this line
         out["all_drafts_first"] = batching["wait_for_all_drafts"]
     if "lag_rule" in ctl:
@@ -437,6 +485,13 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         out["surplus_cap"] = ctl["lag_rule_surplus_cap"]
     if "stall_repair" in ctl:
         out["stall_repair"] = bool(ctl["stall_repair"])
+    form, profile = ctl.get("lag_rule_depth_form"), ctl.get("lag_rule_price_profile")
+    if form is not None:
+        out["depth_form"] = ", ".join(f"{key} {form[key]}" for key in ("reaction", "half_round"))
+    if "lag_rule_first_requests" in ctl:
+        out["first_requests"] = bool(ctl["lag_rule_first_requests"])
+    if profile is not None:
+        out["price_profile"] = ", ".join(f"{key} {profile[key]}" for key in ("fixed_ms", "per_request_ms", "per_position_ms"))
     if "beta_fair_scale" in ctl:
         out["beta_fair_scale"] = ctl["beta_fair_scale"]
     if "beta_fair_rate_window_ms" in ctl:
@@ -468,7 +523,7 @@ def v2_sanity(df: pd.DataFrame, cfg: dict, tag: str, catalog_fn, population: pd.
         if "population_fingerprint" in df.columns else []
     out["population_fingerprint"] = ",".join(prints) if prints else "missing"
     if population is not None:
-        out.update(population_check(df, population, device_factor))
+        out.update(population_check(df, population, device_factor, rtt_ms, speed_factors))
     ran_out, early = run_out_counts(df, n, qpc)
     out["clients_catalog_ran_out"] = ran_out
     out["clients_last_receive_over_5s_before_window_end"] = early
@@ -597,7 +652,11 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 if (artifacts / name).is_file():
                     shutil.copy2(artifacts / name, dest / name)
             if cfg is not None:
-                problems += stall_problems(cfg, df, artifacts / "run_config.json")
+                problems += option_problems(cfg, df, artifacts / "run_config.json")
+                if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
+                    count = native_depth_violations(df, cfg)
+                    fields["native_rounds_not_at_full_depth"] = count
+                    problems += [f"{count} native rounds are not at full depth"] if count else []
             if cfg is not None and cfg.get("verification_batching", {}).get("scheduler") == "wisp":
                 counts, found = package_decisions(artifacts / DECISION_LOG, dest, len(df))
                 fields.update(counts)

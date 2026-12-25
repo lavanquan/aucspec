@@ -81,8 +81,11 @@ s12_depths_fanout      2  fanout  07:00:00  go      s12_depths_fanout_2A.txt    
 s12_limits_native64    1  native  07:00:00  go      s12_limits_native64_1A.txt  s12_limits_native64_1B.txt
 s12_limits_native64    2  native  07:00:00  go      s12_limits_native64_2A.txt  s12_limits_native64_2B.txt
 s12_limits_native64    3  native  07:00:00  go      s12_limits_native64_3A.txt  s12_limits_native64_3B.txt
-# CNN/DailyMail under the fan-out verifier (cnn_lists.py). The second stage needs the price that fit_price.py finds in the first one.
-s13_cnn_smoke          1  fanout  02:00:00  go      s13_cnn_smoke_1A.txt    s13_cnn_smoke_1B.txt
+# Short runs of the parts that were added to the lag rule, and of other clients (balanced_lists.py).
+s13_fanout_smoke       1  fanout  02:00:00  go      s13_fanout_smoke_1A.txt  s13_fanout_smoke_1B.txt
+s13_native_smoke       1  native  02:00:00  go      s13_native_smoke_1A.txt  s13_native_smoke_1B.txt
+# CNN/DailyMail under the fan-out verifier (cnn_lists.py). The first stage also has four runs with GSM8K, to compare the batch times.
+s13_cnn_smoke          1  fanout  03:00:00  go      s13_cnn_smoke_1A.txt    s13_cnn_smoke_1B.txt
 s13_cnn_fanout         1  fanout  05:00:00  go      s13_cnn_fanout_1A.txt   s13_cnn_fanout_1B.txt
 s13_cnn_fanout         2  fanout  05:00:00  go      s13_cnn_fanout_2A.txt   s13_cnn_fanout_2B.txt
 s13_cnn_fanout         3  fanout  05:00:00  go      s13_cnn_fanout_3A.txt   s13_cnn_fanout_3B.txt

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import subprocess
 from dataclasses import dataclass, replace
@@ -120,22 +119,72 @@ CNN_DATASET = {
     "dataset.max_new_tokens": MAX_NEW_TOKENS,
     "dataset.streaming": False,
 }
-# The time of one position of a batch in ms, as fit_price.py finds it in the runs of the stage s13_cnn_smoke. This is the only
-# place where the value enters. After a change, run cnn_lists.py again. Preflight refuses the stage s13_cnn_fanout while it is None.
-CNN_FITTED_PRICE_MS: float | None = None
-# True leaves the arm with the fitted price out of s13_cnn_fanout, which then needs no price. After a change, run cnn_lists.py.
-CNN_SKIP_FITTED_PRICE = False
+# The parts that can be added to the lag rule, one word for each. All are off by default in the program.
+# k0.3half: the depth reacts to 0.3 x (lag + half of the client's mean tokens per round). first: the first request of a client that
+# joins is served before the others that are not overdue. stallfix: a client whose request does not arrive leaves the active set.
+# ratio: the cost of depth is multiplied by the measured slowdown of the verifier against this profile of whole batches: ms per batch,
+# per request and per position, measured on GSM8K under the fan-out verifier.
+# For one more part, add its word with its settings here, its name to ADDED_SWITCHES if the added controller has it, and in
+# package_runs.py its option to REPORTED_OPTIONS, and to OPTION_COLUMNS if it writes columns. Then run cnn_lists.py and
+# balanced_lists.py.
+SWITCHES = {
+    "k0.3half": {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True},
+    "first": {"controller.lag_rule_first_requests": True},
+    "stallfix": {"controller.stall_repair": True},
+    "ratio": {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
+              "controller.lag_rule_price_profile.per_position_ms": 1.701},
+}
+# The added controller is the lag rule with all of these parts. This line is the only place where its contents stand. After a change,
+# run cnn_lists.py and balanced_lists.py. Its word names the parts, so runs with other contents have other tags.
+ADDED_SWITCHES = ("k0.3half", "first", "stallfix", "ratio")
+# Each of these parts can also be left out of the added controller, to see what it does.
+LEFT_OUT = ("first",)
 
 
-def fitted_price_problem() -> str | None:
-    """None if the fitted price can be used or no arm uses it, else what is wrong with it."""
-    if CNN_SKIP_FITTED_PRICE:
-        return None
-    price = CNN_FITTED_PRICE_MS
-    if price is None:
-        return "CNN_FITTED_PRICE_MS in s8_common.py is not set: run s13_cnn_smoke, then fit_price.py"
-    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
-        return f"CNN_FITTED_PRICE_MS in s8_common.py is {price!r}, expected a number of ms above 0"
+def added_word(left_out: str = "") -> str:
+    """The word of the added controller, or of the same without one part."""
+    return "add-" + "-".join(part for part in ADDED_SWITCHES if part != left_out)
+
+
+ADDED_WORD = added_word()
+# word -> the parts that are on
+ADDED_WORDS = {added_word(part): tuple(p for p in ADDED_SWITCHES if p != part) for part in ("", *LEFT_OUT)}
+# mixed: the first half of the clients by number drafts twice as fast, the second half at half the speed. rtt200: every client has a
+# round trip of 200 ms. stagger: the first answer of each client is shorter, by another length for each, so that the clients do not all
+# start their questions together. late20: in its first round after 30 s, the request of client 20 comes 20 s late, inside the short window
+# of 75 s. stall20never: in its first round after 60 s, the request of client 20 never comes.
+STAGGER_OPTION = "simulation.stagger_first_answer"   # the name of the option in the program; preflight refuses the word until it is there
+CLIENT_WORDS = {
+    "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
+    "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
+    "stagger": {STAGGER_OPTION: True},
+    "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},
+    "stall20never": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 60000, "simulation.stall_event.delay_ms": "never"},
+}
+# train: the long list of 116 questions per client from the train split, for a run at N <= 64 under the fan-out verifier. long300 and
+# long450: 300 s and 450 s, a longer window after the usual warmup of 30 s, so that the usual window lies inside it. On the GPU a client at fan-out N = 40
+# started at most 16 questions in 150 s, so at most about 48 in 450 s. The usual list has 20, and a client stops when its list ends.
+RUN_WORDS = {
+    "train": {"dataset.split": SPLIT, **{f"simulation.{key}": value for key, value in LAYOUT_SMALL.items()}},
+    "long300": {"experiment.measurement_seconds": 270.0},
+    "long450": {"experiment.measurement_seconds": 420.0},
+}
+LONG_WORDS = ("long300", "long450")
+
+
+def words_problem(arm: str, words: list[str]) -> str | None:
+    """What is wrong with the combination of words in a tag, None if it is known. Of the parts of the controller a run has none, one
+    alone, or a word of ADDED_WORDS."""
+    long = [word for word in words if word in LONG_WORDS]
+    if len(long) > 1:
+        return f"unknown combination {' + '.join(long)}: a run has one length"
+    if long and "train" not in words:
+        return f"the word {long[0]} needs the word train: the usual 20 questions of a client can end before the run"
+    found = [word for word in words if word in SWITCHES or word in ADDED_WORDS]
+    if len(found) > 1:
+        return f"unknown combination {' + '.join(found)}: a run has one of {', '.join((*SWITCHES, *ADDED_WORDS))}"
+    if found and (arm != "lag" or "sync" not in words):
+        return f"the word {found[0]} needs the arm lag and the word sync"
     return None
 
 
@@ -175,6 +224,12 @@ VARIANTS = {
         "controller.beta_fair_rate_window_ms": 60000.0,
         "controller.beta_fair_alpha_age": 0.1,
     },
+    # betatuned at another scale
+    **{word: lambda depth, scale=scale: {
+        "controller.beta_fair_scale": scale,
+        "controller.beta_fair_rate_window_ms": 60000.0,
+        "controller.beta_fair_alpha_age": 0.1,
+    } for word, scale in (("betatuned1e6", 1000000.0), ("betatuned3.5e5", 350000.0))},
     "natdyn510": lambda depth: {"simulation.membership_event": "native_dyn_510s"},
     "liftjoin": lambda depth: {"controller.lift_join_active_mean": True},
     "joinwarm3s": lambda depth: {"controller.beta_fair_join_warmup_ms": 3000.0},
@@ -190,20 +245,23 @@ VARIANTS = {
     "max10": lambda depth: {"verification_batching.max_batch_size": 10},
     "max6": lambda depth: {"verification_batching.max_batch_size": 6},
     "gmax8": lambda depth: {"controller.gamma_choices": list(range(9)), "simulation.gamma_max": 8},
-    # words of CNN_STAGES. fitprice: the controller is told the fitted price; "unset" is no number, so that such a run stops at its
-    # start. gsm8kset: the target rate or the constants of the arm are those of GSM8K at this load; the word only names it.
+    # words of CNN_STAGES. gsm8kset: the target rate or the constants of the arm are those of GSM8K at this load; the word only names it.
     "cnn": lambda depth: dict(CNN_DATASET),
-    "fitprice": lambda depth: {
-        "verification_batching.theta_f_fixed_ms": "unset" if CNN_FITTED_PRICE_MS is None else CNN_FITTED_PRICE_MS},
     "gsm8kset": lambda depth: {},
+    **{word: lambda depth, settings=settings: dict(settings) for word, settings in (SWITCHES | CLIENT_WORDS | RUN_WORDS).items()},
+    **{word: lambda depth, parts=parts: {key: value for part in parts for key, value in SWITCHES[part].items()}
+       for word, parts in ADDED_WORDS.items()},
 }
 # The words of VARIANTS that stand for the same setting with every arm. The others need an arm with a fixed depth.
 WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama", "cyc")
+SCALE_WORDS = ("betatuned1e6", "betatuned3.5e5")
 S12_WORDS = ("max12", "max10", "max6", "gmax8")
-CNN_WORDS = ("cnn", "fitprice", "gsm8kset")
+CNN_WORDS = ("cnn", "gsm8kset")
+# Words whose options a program without these parts ignores silently: preflight looks for the options in the source.
+PROGRAM_WORDS = (*SWITCHES, *ADDED_WORDS, *CLIENT_WORDS)
 
 # Target-free lag rule evaluation stages (Option A compact + co-scheduled Stage 3 at fanout/48).
 LAG_SMOKE_STAGES = ("lag_fanout_smoke", "lag_native_smoke")
@@ -248,7 +306,7 @@ S11_EVAL_STAGES = (
 # checks treat them as the stages with the same arms.
 S12_LIMITS, S12_DEPTHS = "s12_limits_native64", "s12_depths_fanout"
 S12_STAGES = (S12_LIMITS, S12_DEPTHS)
-# CNN/DailyMail under the fan-out verifier: a short stage for the run time and the price per position, then the comparison.
+# CNN/DailyMail under the fan-out verifier: a short stage for the run time and the batch times, then the comparison.
 CNN_SMOKE, CNN_EVAL = "s13_cnn_smoke", "s13_cnn_fanout"
 CNN_STAGES = (CNN_SMOKE, CNN_EVAL)
 S11_STAGES = S11_SMOKE_STAGES + S11_EVAL_STAGES + S12_STAGES + CNN_STAGES
@@ -281,6 +339,7 @@ class S12Arm:
     words: tuple[str, ...]
     x: float | None = None       # target rate, also in the tag; None: the rules of the arm use none, and its runs have the x of PAPER_X
     largest: int = PAPER_DEPTH   # the depth set is 0 to this depth
+    minutes: float = 25.0        # planned wall time, for the order of the runs and the time limit of the job; about 59 for 450 s at N = 40
 
     @property
     def tail(self) -> int:
@@ -306,8 +365,56 @@ S12_ARMS = {
 }
 
 
+@dataclass(frozen=True)
+class Plan:
+    """A stage whose lists balanced_lists.py writes. arms: by load, with the same arms at the same places for every load. order: the runs
+    (load, place) of slots A and B, written by hand for a stage whose runs are not compared with each other."""
+    mode: str
+    arms: dict[int, tuple[S12Arm, ...]]
+    job_seeds: dict[str, tuple[int, ...]]   # all runs of a seed are in one job
+    short: bool = False                     # the short window of the first stages: 15 s warmup and 60 s
+    order: tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]] | None = None
+
+
+# The stages that are planned with balanced_lists.py. A stage here also needs its jobs in stages.txt. After a change, run it.
+# The first two show that the new parts run: no rate of theirs is read.
+_LAG = ("sync", "cap20")
+PLANS: dict[str, Plan] = {
+    "s13_fanout_smoke": Plan("fanout", {
+        64: (S12Arm("lag", (*_LAG, ADDED_WORD, "dynsmoke"), minutes=15.0), S12Arm("lag", (*_LAG, ADDED_WORD, "mixed"), minutes=15.0)),
+        32: (S12Arm("lag", (*_LAG, ADDED_WORD, "rtt200"), minutes=15.0),),
+        40: (S12Arm("lag", (*_LAG, "stallfix", "late20"), minutes=15.0),),
+    }, {"1": (3900,)}, short=True, order=(((64, 0), (40, 0)), ((32, 0), (64, 1)))),
+    "s13_native_smoke": Plan("native", {
+        128: (S12Arm("lag", (*_LAG, "stagger"), minutes=20.0), S12Arm("goodspeed", ("sync", "gs600", "stagger"), minutes=20.0)),
+    }, {"1": (3900,)}, short=True, order=(((128, 0),), ((128, 1),))),
+}
+# The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
+LIMIT_SHARE = 2 / 3
+
+
+def stage_mode(stage: str) -> str:
+    """The verifier of a stage in PLANNED_STAGES."""
+    return PLANS[stage].mode if stage in PLANS else "native" if stage == S12_LIMITS else "fanout"
+
+
+def long_list(mode: str, words: tuple[str, ...] | list[str]) -> bool:
+    """True if a run of a stage in PLANNED_STAGES has the long question list from the train split and not that of the paper's rows."""
+    return mode == "native" or bool({"train", "dyn510", "dynsmoke"} & set(words))
+
+
+def run_window(stage: str, words: tuple[str, ...] | list[str]) -> dict[str, float]:
+    """Warmup and window of a run of a stage in PLANNED_STAGES."""
+    if stage == CNN_SMOKE or (stage in PLANS and PLANS[stage].short):
+        return SMOKE_WINDOW
+    if {"dyn510", "natdyn510"} & set(words):
+        return DYN_WINDOW
+    long = [RUN_WORDS[word]["experiment.measurement_seconds"] for word in words if word in LONG_WORDS]
+    return {**WINDOW, "measurement_seconds": long[0]} if long else WINDOW
+
+
 def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
-    head = f"native_{arm.arm}_n{n}_tail{arm.tail}" if stage == S12_LIMITS else f"fanout_{arm.arm}_n{n}"
+    head = f"native_{arm.arm}_n{n}_tail{arm.tail}" if stage_mode(stage) == "native" else f"fanout_{arm.arm}_n{n}"
     x = "" if arm.x is None else f"_x{arm.x:g}"
     return f"{head}_{'_'.join(arm.words)}{x}_s{seed}"
 
@@ -315,6 +422,8 @@ def s12_tag(stage: str, n: int, arm: S12Arm, seed: int) -> str:
 # The main controller in the stages with CNN/DailyMail: LIFT-RA. For another rule change this line, then run cnn_lists.py. A setting
 # that no word stands for yet first needs a word in VARIANTS and in CNN_WORDS.
 CNN_MAIN_ARM = S12Arm("lag", ("sync", "cap20"))
+# A second target rate of the target-rate controller, by load. In simulations of these articles it is stronger than the one for GSM8K.
+CNN_LOWER_X = {48: 4.0, 64: 3.0}
 # Windowed fairness with its constants of GSM8K as one more arm of the comparison. After a change, run cnn_lists.py.
 CNN_WINDOWED_FAIRNESS = False
 CNN_JOB_SEEDS = {
@@ -324,29 +433,40 @@ CNN_JOB_SEEDS = {
 
 
 def cnn_arms(n: int) -> tuple[S12Arm, ...]:
-    """All arms, also those that are switched off: the main controller with the price that the runs on GSM8K were told and with the
-    fitted price, target-only decoding, the target-rate controller, and windowed fairness. Target-only decoding is depth 0 in arrival
-    order."""
-    main = replace(CNN_MAIN_ARM, words=(*CNN_MAIN_ARM.words, "cnn"))
-    return (
-        main,
-        replace(main, words=(*main.words, "fitprice")),
+    """All arms, also the one that is switched off: the main controller, the same with the added parts, target-only decoding, the
+    target-rate controller at its target for GSM8K and at a lower one, and windowed fairness. Target-only decoding is depth 0 in
+    arrival order."""
+    arms = (
+        replace(CNN_MAIN_ARM, words=(*CNN_MAIN_ARM.words, "cnn")),
+        replace(CNN_MAIN_ARM, words=(*CNN_MAIN_ARM.words, ADDED_WORD, "cnn")),
         S12Arm("fcfs_depth0", ("sync", "cnn")),
         S12Arm("lift", ("sync", "cnn", "gsm8kset"), x=PAPER_X["fanout"][n]),
+        S12Arm("lift", ("sync", "cnn"), x=CNN_LOWER_X[n]),
         S12Arm("beta1", ("sync", "betatuned", "cnn", "gsm8kset")),
     )
+    # planned: a run without drafts is much shorter; the articles make every other run longer than on GSM8K
+    return tuple(replace(arm, minutes=8.0 if arm.arm == "fcfs_depth0" else 35.0) for arm in arms)
 
 
+def on_gsm8k(arm: S12Arm) -> S12Arm:
+    """The same arm with the prompts of GSM8K, the dataset of a run without a word for it."""
+    return replace(arm, words=tuple(word for word in arm.words if word not in ("cnn", "gsm8kset")))
+
+
+# The runs of the first stage whose batch times are compared between the two datasets: load and place in cnn_arms. Each is made with
+# both datasets. The added controller is in the first stage too, to show that it runs, and not in this comparison.
+CNN_TIMED_RUNS = ((64, 0), (64, 2), (64, 3), (48, 0))
 CNN_ARMS = {
-    CNN_SMOKE: {64: (cnn_arms(64)[0], cnn_arms(64)[2], cnn_arms(64)[3]), 48: (cnn_arms(48)[0],)},
-    CNN_EVAL: {n: tuple(arm for arm in cnn_arms(n) if not (CNN_SKIP_FITTED_PRICE and "fitprice" in arm.words)
-                        and (CNN_WINDOWED_FAIRNESS or arm.arm != "beta1")) for n in (48, 64)},
+    CNN_SMOKE: {n: (*(arm for load, k in CNN_TIMED_RUNS if load == n for arm in (cnn_arms(n)[k], on_gsm8k(cnn_arms(n)[k]))),
+                    *((cnn_arms(n)[1],) if n == 64 else ())) for n in (48, 64)},
+    CNN_EVAL: {n: tuple(arm for arm in cnn_arms(n) if CNN_WINDOWED_FAIRNESS or arm.arm != "beta1") for n in (48, 64)},
 }
 
 # The stages whose arms and jobs stand above. In each of them, every run is in the job of its seed.
-PLANNED_STAGES = S12_STAGES + CNN_STAGES
-JOB_SEEDS = S12_JOB_SEEDS | CNN_JOB_SEEDS
-ARMS = S12_ARMS | CNN_ARMS
+PLANNED_STAGES = S12_STAGES + CNN_STAGES + tuple(PLANS)
+S11_STAGES += tuple(PLANS)
+JOB_SEEDS = S12_JOB_SEEDS | CNN_JOB_SEEDS | {stage: plan.job_seeds for stage, plan in PLANS.items()}
+ARMS = S12_ARMS | CNN_ARMS | {stage: plan.arms for stage, plan in PLANS.items()}
 # stage -> tag -> (number of its job, arm)
 PLANNED_RUNS = {stage: {s12_tag(stage, n, arm, seed): (job, arm) for job, seeds in JOB_SEEDS[stage].items() for seed in seeds
                         for n, arms in ARMS[stage].items() for arm in arms} for stage in PLANNED_STAGES}

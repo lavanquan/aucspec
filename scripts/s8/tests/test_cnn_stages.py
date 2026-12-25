@@ -1,12 +1,10 @@
 """CNN/DailyMail under the fan-out verifier: the stages s13_cnn_smoke and s13_cnn_fanout, the row counts per dataset, prompts
-whose ids do not end in a number, and the fit of the price per position. No GPU, no dataset."""
+whose ids do not end in a number, and the comparison of the batch times. No GPU, no dataset."""
 
 from __future__ import annotations
 
 import csv
-import dataclasses
 import gzip
-import importlib
 import io
 import json
 import re
@@ -38,23 +36,40 @@ from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F4
 
 SMOKE, EVAL = "s13_cnn_smoke", "s13_cnn_fanout"
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
-SMOKE_TAGS = {
-    "fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_depth0_n64_sync_cnn_s4000",
-    "fanout_lift_n64_sync_cnn_gsm8kset_x5.1_s4000", "fanout_lag_n48_sync_cap20_cnn_s4000"}
-EVAL_ARMS = ("fanout_lag_n{n}_sync_cap20_cnn_s{s}", "fanout_lag_n{n}_sync_cap20_cnn_fitprice_s{s}",
-             "fanout_fcfs_depth0_n{n}_sync_cnn_s{s}", "fanout_lift_n{n}_sync_cnn_gsm8kset_x{x}_s{s}")
-EVAL_TAGS = {arm.format(n=n, x=x, s=s) for arm in EVAL_ARMS for n, x in ((48, "5.8"), (64, "5.1")) for s in range(4001, 4006)}
+ADD = "add-k0.3half-first-stallfix-ratio"
+CNN_TIMED = {"fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_depth0_n64_sync_cnn_s4000",
+             "fanout_lift_n64_sync_cnn_gsm8kset_x5.1_s4000", "fanout_lag_n48_sync_cap20_cnn_s4000"}
+GSM8K_TIMED = {"fanout_lag_n64_sync_cap20_s4000", "fanout_fcfs_depth0_n64_sync_s4000", "fanout_lift_n64_sync_x5.1_s4000",
+               "fanout_lag_n48_sync_cap20_s4000"}
+ADDED_SMOKE = f"fanout_lag_n64_sync_cap20_{ADD}_cnn_s4000"
+SMOKE_TAGS = CNN_TIMED | GSM8K_TIMED | {ADDED_SMOKE}
+EVAL_ARMS = ("fanout_lag_n{n}_sync_cap20_cnn_s{s}", "fanout_lag_n{n}_sync_cap20_" + ADD + "_cnn_s{s}",
+             "fanout_fcfs_depth0_n{n}_sync_cnn_s{s}", "fanout_lift_n{n}_sync_cnn_gsm8kset_x{x}_s{s}", "fanout_lift_n{n}_sync_cnn_x{low}_s{s}")
+EVAL_TAGS = {arm.format(n=n, x=x, low=low, s=s) for arm in EVAL_ARMS for n, x, low in ((48, "5.8", "4"), (64, "5.1", "3"))
+             for s in range(4001, 4006)}
 WINDOWED = {f"fanout_beta1_n{n}_sync_betatuned_cnn_gsm8kset_s{s}" for n in (48, 64) for s in range(4001, 4006)}
+# The options of the added parts that the program of this repository does not read (yet): none once it has all of them
+MISSING = pf.missing_options(kc.PROGRAM_WORDS)
+
+
+def program_with_all_options(repo):
+    """Gives a copy of the repository a program that names every option, so that preflight checks the stages with the added parts."""
+    if (repo / "legacy").is_symlink():
+        (repo / "legacy").unlink()
+        shutil.copytree(REPO / "legacy/src", repo / "legacy/src", ignore=shutil.ignore_patterns("__pycache__"))
+    if MISSING:
+        (repo / "legacy/src/edge_specsim/stand_in_for_the_test.py").write_text(f"OPTIONS = {json.dumps(MISSING)}\n", encoding="utf-8")
 
 
 @pytest.fixture
 def kit(tmp_path):
     """A copy of the kit in which a test can set the constants of these stages, as an editor of s8_common.py would.
-    kit(CNN_FITTED_PRICE_MS="3.87") writes the constant, the lists, and returns a function that runs a script of the copy."""
+    kit(CNN_WINDOWED_FAIRNESS="True") writes the constant, the lists, and returns a function that runs a script of the copy."""
     repo = tmp_path / "repo"
     for name in ("scripts", "configs"):
         shutil.copytree(REPO / name, repo / name, ignore=shutil.ignore_patterns("tests", "*.pyc", "results"))
     (repo / "legacy").symlink_to(REPO / "legacy")
+    program_with_all_options(repo)
 
     def script(name, *args):
         return subprocess.run([sys.executable, "-B", str(repo / "scripts/s8" / name), *args], capture_output=True, text=True,
@@ -70,15 +85,15 @@ def kit(tmp_path):
         if write_lists:
             r = script("cnn_lists.py")
             assert r.returncode == 0, r.stderr
-        script.lists = repo / "scripts/s8/lists"
+        script.repo, script.lists = repo, repo / "scripts/s8/lists"
         return script
     return change
 
 
 @pytest.fixture
 def full(kit):
-    """The lists with all four arms and no price yet, whatever the constants of the repository say."""
-    return kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False").lists
+    """The lists that the generator writes with the constants of the repository."""
+    return kit().lists
 
 
 def _check(script, stage=EVAL, *args):
@@ -104,39 +119,47 @@ def _settings(line):
 def test_the_runs_of_both_stages(full):
     smoke, runs = _lines(full, SMOKE), _lines(full, EVAL)
     assert {key: [_tag(line) for line in lines] for key, lines in smoke.items()} == {
-        ("1", "A"): ["fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_depth0_n64_sync_cnn_s4000"],
-        ("1", "B"): ["fanout_lift_n64_sync_cnn_gsm8kset_x5.1_s4000", "fanout_lag_n48_sync_cap20_cnn_s4000"]}
+        ("1", "A"): ["fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_depth0_n64_sync_cnn_s4000", "fanout_lift_n64_sync_x5.1_s4000",
+                     "fanout_lag_n48_sync_cap20_s4000", ADDED_SMOKE],
+        ("1", "B"): ["fanout_lift_n64_sync_cnn_gsm8kset_x5.1_s4000", "fanout_lag_n48_sync_cap20_cnn_s4000",
+                     "fanout_lag_n64_sync_cap20_s4000", "fanout_fcfs_depth0_n64_sync_s4000"]}
     assert set(runs) == {(str(job), slot) for job in range(1, 6) for slot in "AB"}
     tags = [_tag(line) for lines in runs.values() for line in lines]
-    assert len(tags) == 40 and set(tags) == EVAL_TAGS and kc.STAGE_TAGS[SMOKE] == SMOKE_TAGS
+    assert len(tags) == 50 and set(tags) == EVAL_TAGS and kc.STAGE_TAGS[SMOKE] == SMOKE_TAGS
     for (job, _), lines in runs.items():   # all arms of a seed are in one job
-        assert len(lines) == 4 and all(_tag(line).endswith(f"_s400{job}") for line in lines)
+        assert len(lines) in (4, 5, 6) and all(_tag(line).endswith(f"_s400{job}") for line in lines)
+    assert all(len(runs[job, "A"] + runs[job, "B"]) == 10 for job in "12345")
     jobs = {(j.stage, j.job): (j.mode, j.time, j.gate) for j in kc.read_stages() if j.stage in (SMOKE, EVAL)}
-    assert jobs == {(SMOKE, "1"): ("fanout", "02:00:00", "go"),
+    assert jobs == {(SMOKE, "1"): ("fanout", "03:00:00", "go"),
                     **{(EVAL, str(job)): ("fanout", "05:00:00", "go") for job in range(1, 6)}}
 
 
-@pytest.mark.parametrize("skip, arms", [("False", 4), ("True", 3)])
-def test_the_order_within_a_job(kit, skip, arms):
-    """Each slot runs each arm once, and no arm starts in both slots together. Over the five seeds, each arm at each load is two or
-    three times in each slot and at least once at each place, and each two arms start together at least once, so that no arm has the
-    better slot, the better hour or the better companion. Without the arm with the fitted price the same holds for the other three,
-    except for the places: there each arm at each load has at least two of the three."""
-    lists = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE=skip).lists
-    runs = {key: [_tag(line).rsplit("_s", 1)[0] for line in lines] for key, lines in _lines(lists, EVAL).items()}
+def test_the_order_within_a_job(full):
+    """By the planned times, no arm runs in both slots at once and the slots end within one run
+    of each other. Over the five seeds, each arm at each load is two or three times in each slot and at four places or more, and each
+    two arms run side by side at some time, so that no arm has the better slot, the better hour or the better companion."""
+    runs = {key: [_tag(line).rsplit("_s", 1)[0] for line in lines] for key, lines in _lines(full, EVAL).items()}
+    minutes = {_tag(line).rsplit("_s", 1)[0]: 8 if "depth0" in line.split("--tag ")[1] else 35 for lines in _lines(full, EVAL).values() for line in lines}
 
-    def arm(tag):
+    def arm(tag):   # the two targets of the target-rate controller are two arms
         return re.sub(r"_n\d+|_x[\d.]+", "", tag)
-    slots, places = {}, {}
-    for (_, slot), tags in runs.items():
-        assert len(tags) == len({arm(tag) for tag in tags}) == arms and abs(sum(1 if "_n48_" in tag else -1 for tag in tags)) <= 1
-        for place, tag in enumerate(tags):
-            slots.setdefault(tag, []).append(slot)
-            places.setdefault(tag, set()).add(place)
-    together = {frozenset((arm(a), arm(b))) for job in "12345" for a, b in zip(runs[job, "A"], runs[job, "B"], strict=True)}
-    assert len(together) == arms * (arms - 1) / 2 and all(len(pair) == 2 for pair in together)   # all pairs of the arms
-    assert len(slots) == 2 * arms and all(found.count("A") in (2, 3) for found in slots.values())
-    assert all(len(found) >= (4 if arms == 4 else 2) for found in places.values()), places
+    slots, places, together = {}, {}, set()
+    for job in "12345":
+        times = {}
+        for slot in "AB":
+            now = 0
+            for place, tag in enumerate(runs[job, slot]):
+                slots.setdefault(tag, []).append(slot)
+                places.setdefault(tag, set()).add(place)
+                times.setdefault(slot, []).append((now, now + minutes[tag], arm(tag)))
+                now += minutes[tag]
+        assert abs(times["A"][-1][1] - times["B"][-1][1]) <= 35
+        both = {frozenset((x, y)) for s, e, x in times["A"] for u, v, y in times["B"] if min(e, v) > max(s, u)}
+        assert all(len(pair) == 2 for pair in both), (job, both)
+        together |= both
+    assert len(together) == 10 and len(slots) == 10
+    assert all(found.count("A") in (2, 3) and len(found) == 5 for found in slots.values())
+    assert all(len(found) >= 4 for found in places.values()), places
 
 
 DATASET = {"dataset.name": "cnn_dailymail", "dataset.split": "test", "dataset.max_article_chars": 12000, "dataset.max_new_tokens": 96,
@@ -155,23 +178,29 @@ def test_the_settings_of_every_arm(full, n, target, fixed_row, seed):
               "verification_batching.max_batch_size": 32, "experiment.warmup_seconds": 30.0, "experiment.measurement_seconds": 120.0}
     lag = {"controller.policy": "capacity_dpp", "controller.lag_rule": True, "controller.lag_rule_surplus_cap": 20.0,
            "verification_batching.scheduler": "capacity_knapsack", "simulation.min_interactivity_tps": target}
-    price = "verification_batching.theta_f_fixed_ms"
+    parts = {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True,
+             "controller.lag_rule_first_requests": True, "controller.stall_repair": True,
+             "controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
+             "controller.lag_rule_price_profile.per_position_ms": 1.701}
+    price, low = "verification_batching.theta_f_fixed_ms", {48: 4.0, 64: 3.0}[n]
     expected = {
-        f"fanout_lag_n{n}_sync_cap20_cnn_s{seed}": {**lag, price: 2.15},
-        f"fanout_lag_n{n}_sync_cap20_cnn_fitprice_s{seed}": {
-            **lag, price: "unset"},
+        f"fanout_lag_n{n}_sync_cap20_cnn_s{seed}": {**lag, **dict.fromkeys(parts), price: 2.15},
+        f"fanout_lag_n{n}_sync_cap20_{ADD}_cnn_s{seed}": {**lag, **parts, price: 2.15, "verification_batching.service_time_model": "batch_wall"},
         f"fanout_fcfs_depth0_n{n}_sync_cnn_s{seed}": {
             "controller.policy": "fixed_gamma", "controller.fixed_gamma": 0, "verification_batching.scheduler": "fcfs",
             "controller.lag_rule": None, price: 2.15, "simulation.min_interactivity_tps": fixed_row},
         f"fanout_lift_n{n}_sync_cnn_gsm8kset_x{target}_s{seed}": {
             "controller.policy": "capacity_dpp", "controller.lag_rule": None, "verification_batching.scheduler": "capacity_knapsack",
-            "simulation.min_interactivity_tps": target, "controller.min_interactivity_tps": target, price: 2.15}}
+            "simulation.min_interactivity_tps": target, "controller.min_interactivity_tps": target, price: 2.15},
+        f"fanout_lift_n{n}_sync_cnn_x{low:g}_s{seed}": {
+            "controller.policy": "capacity_dpp", "controller.lag_rule": None, "verification_batching.scheduler": "capacity_knapsack",
+            "simulation.min_interactivity_tps": low, "controller.min_interactivity_tps": low, price: 2.15}}
     for tag, own in expected.items():
         have = _settings(lines[tag])
         assert {key: have.get(key) for key in {**common, **own}} == {**common, **own}, tag
 
 
-def test_only_the_dataset_the_seed_and_the_price_differ_from_the_runs_on_gsm8k(full):
+def test_only_the_dataset_and_the_seed_differ_from_the_runs_on_gsm8k(full):
     """LIFT-RA and the target-rate controller are the arms that ran on GSM8K at fan-out N = 64."""
     lines = {_tag(line): line for lines in _lines(full, EVAL).values() for line in lines}
     new_keys = {"dataset.name", "dataset.max_article_chars", "dataset.streaming", "simulation.seed", "simulation.output_csv"}
@@ -179,34 +208,78 @@ def test_only_the_dataset_the_seed_and_the_price_differ_from_the_runs_on_gsm8k(f
                             ("fanout_lift_n48_sync_cnn_gsm8kset_x5.8_s4001", "lag_fanout_eval", "fanout_lift_n48_sync_s3101")):
         a, b = (crc.config_of_line("fanout", line) for line in (lines[new], crc.line_of_tag(old, stage)[2]))
         assert set(pf.diff_keys(a, b)) == new_keys, new
-    a, b = (crc.config_of_line("fanout", lines[f"fanout_lag_n64_sync_cap20_cnn{word}_s4001"]) for word in ("", "_fitprice"))
-    assert set(pf.diff_keys(a, b)) == {"verification_batching.theta_f_fixed_ms", "simulation.output_csv"}
+    a, b = (crc.config_of_line("fanout", lines[f"fanout_lag_n64_sync_cap20_{word}cnn_s4001"]) for word in ("", f"{ADD}_"))
+    assert {key.split(".")[1] for key in pf.diff_keys(a, b)} == {
+        "lag_rule_depth_form", "lag_rule_first_requests", "lag_rule_price_profile", "stall_repair", "output_csv"}
+
+
+def test_the_timed_runs_are_the_same_with_both_datasets(full):
+    """The four settings that fit_price.py compares differ in the dataset only, window and seed included. The runs with GSM8K are those
+    of an earlier stage with the short window and another seed."""
+    lines = {_tag(line): line for lines in _lines(full, SMOKE).values() for line in lines}
+    assert fit_price.FITS == {"cnn_dailymail": CNN_TIMED, "gsm8k": GSM8K_TIMED}
+    pairs = [(tag, tag.replace("_cnn", "").replace("_gsm8kset", "")) for tag in sorted(CNN_TIMED)]
+    assert {b for _, b in pairs} == GSM8K_TIMED
+    for cnn, gsm8k in pairs:
+        a, b = (crc.config_of_line("fanout", lines[tag]) for tag in (cnn, gsm8k))
+        assert set(pf.diff_keys(a, b)) == {"dataset.name", "dataset.max_article_chars", "dataset.streaming", "simulation.output_csv"}, cnn
+        assert (b["experiment"]["warmup_seconds"], b["experiment"]["measurement_seconds"]) == (15.0, 60.0)
+    a, b = (crc.config_of_line("fanout", line) for line in (
+        lines["fanout_lag_n64_sync_cap20_s4000"], crc.line_of_tag("fanout_lag_n64_sync_cap20_s3401", "s11_g2_fanout64")[2]))
+    assert set(pf.diff_keys(a, b)) == {"capacity_search.warmup_seconds", "experiment.warmup_seconds", "experiment.measurement_seconds",
+                                       "simulation.seed", "simulation.output_csv"}
 
 
 def test_the_lists_are_those_of_the_generator():
-    assert cnn_lists.all_lists() == {path.name: path.read_text(encoding="utf-8") for path in kc.LISTS_DIR.glob("s13_*.txt")}
+    assert cnn_lists.all_lists() == {path.name: path.read_text(encoding="utf-8") for path in kc.LISTS_DIR.glob("s13_cnn_*.txt")}
     assert s12_lists.all_lists() == {path.name: path.read_text(encoding="utf-8") for path in kc.LISTS_DIR.glob("s12_*.txt")}
 
 
-# --- the fitted price ----------------------------------------------------------------------------------------------------------
+# --- a program without the added parts -------------------------------------------------------------------------------------------
 
-def test_the_stage_is_refused_while_the_price_is_missing(kit):
-    script = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False")
-    r = _check(script)
-    assert r.returncode == 1 and "CNN_FITTED_PRICE_MS" in r.stdout and "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)" in r.stdout, r.stdout
-    r = _check(script, None)   # a check of all stages names the stage and leaves it out
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (724 runs)", r.stdout
-    assert [line for line in r.stdout.splitlines() if line.startswith("not checked: stage s13_cnn_fanout")]
+def _forget(script, *options):
+    """Takes the names of these options out of the program of a copy."""
+    for path in (script.repo / "legacy/src/edge_specsim").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for option in options:
+            text = text.replace(f'"{option}"', '"forgotten"')
+        path.write_text(text, encoding="utf-8")
+
+
+def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
+    """Such a program would run the added controller as the plain lag rule, without a word."""
+    script = kit()
+    r = _check(script, None)
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (785 runs)"], r.stdout   # 720 + 4 + 2 + 9 + 50
+    _forget(script, "lag_rule_price_profile", "stall_repair")
+    for stage in (SMOKE, EVAL):
+        r = _check(script, stage)
+        assert r.returncode == 1 and r.stdout.splitlines() == [
+            f"!! stages: stage {stage} cannot run: the program in legacy/src does not read lag_rule_price_profile, stall_repair",
+            "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)"], r.stdout
+    r = _check(script, None)   # a check of all stages names the three and leaves them out; the native one has none of these parts
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (722 runs)", r.stdout
+    assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
+        f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke")]
+    _forget(script, "stagger_first_answer")
+    r = _check(script, "s13_native_smoke")
+    assert r.returncode == 1 and "stage s13_native_smoke cannot run: the program in legacy/src does not read stagger_first_answer" in r.stdout
+    assert _check(script, None).stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)"
+
+
+def test_the_older_stages_do_not_need_the_added_parts(kit):
+    script = kit()
+    _forget(script, *pf.missing_options(kc.PROGRAM_WORDS), "lag_rule_price_profile", "stall_repair")
+    r = _check(script, "s12_depths_fanout")
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (30 runs)"], r.stdout
 
 
 @pytest.fixture
 def submit(tmp_path):
-    """submit(STAGE, ...) runs submit_s8.sh in a committed copy of the kit without a price, with a stand-in for sbatch. submit.sent()
+    """submit(STAGE, ...) runs submit_s8.sh in a committed copy of the kit, with a stand-in for sbatch. submit.sent()
     is the number of jobs that were sent."""
     repo, env = tk._submit_repo(tmp_path)
-    common = repo / "scripts/s8/s8_common.py"
-    text = re.sub(r"(?m)^(CNN_FITTED_PRICE_MS: float \| None =) .*$", r"\1 None", common.read_text(encoding="utf-8"))
-    common.write_text(re.sub(r"(?m)^(CNN_SKIP_FITTED_PRICE =) .*$", r"\1 False", text), encoding="utf-8")
+    program_with_all_options(repo)
     env["AUCSPEC_REPO"] = str(repo)
     (repo / "scripts/s8/python_env_s8.sh").write_text(
         f'#!/bin/bash\nif [[ $1 == */preflight.py ]]; then exec "{sys.executable}" -B "$@" --split-rows {ROWS}; fi\nexec "{sys.executable}" "$@"\n',
@@ -232,21 +305,28 @@ def test_submit_from_a_clean_worktree(submit):
     assert r.returncode == 2 and "only after a go message" in r.stderr and submit.sent() == 0
     for number in (1, 2):   # the output of the first submission under results/s8 does not count as a change
         r = submit(SMOKE, "go")
-        assert r.returncode == 0 and "PREFLIGHT OK (4 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
+        assert r.returncode == 0 and "PREFLIGHT OK (9 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
         assert submit.sent() == number
         (submit.repo / f"results/s8/{SMOKE}/jobs/s13_cnn_smoke_1_7.out").write_text("x", encoding="utf-8")
 
 
-def test_submit_sends_nothing_while_the_price_is_missing(submit):
-    r = submit(EVAL, "go")
-    assert r.returncode == 1 and "preflight failed; nothing submitted" in r.stderr and submit.sent() == 0
+def test_submit_sends_nothing_with_a_program_without_the_added_parts(submit):
+    for path in (submit.repo / "legacy/src/edge_specsim").glob("*.py"):
+        path.write_text(path.read_text(encoding="utf-8").replace('"lag_rule_first_requests"', '"forgotten"'), encoding="utf-8")
+    submit.git("commit", "-q", "-a", "-m", "older program")
+    for stage in (SMOKE, EVAL):
+        r = submit(stage, "go")
+        assert r.returncode == 1 and "does not read lag_rule_first_requests" in r.stdout and "nothing submitted" in r.stderr
+    assert submit.sent() == 0
 
 
 @pytest.mark.parametrize("path, tracked", [
     ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s13_cnn_smoke_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
-    ("configs/capacity_frontier_v2_screen.yaml", True), ("scripts/s8/new_module.py", False), ("legacy/src/edge_specsim/new_module.py", False)])
+    ("configs/capacity_frontier_v2_screen.yaml", True), ("scripts/s8/new_module.py", False), ("legacy/src/edge_specsim/new_module.py", False),
+    ("notes.txt", False), ("scripts/new_script.sh", False), ("new_folder/results/x.csv", False)])
 def test_submit_refuses_a_changed_worktree(submit, path, tracked):
-    """A change of a tracked file anywhere, and a new file beside the code of the runs. After the commit the stage goes out."""
+    """A change of a tracked file anywhere, and a new file anywhere outside results/. After the commit the stage goes out."""
+    (submit.repo / path).parent.mkdir(parents=True, exist_ok=True)
     with (submit.repo / path).open("a", encoding="utf-8") as handle:
         handle.write("# a comment\n")
     r = submit(SMOKE, "go")
@@ -270,12 +350,22 @@ def test_submit_refuses_a_missing_file_and_a_folder_without_git(submit):
     assert r.returncode == 1 and "git status failed" in r.stderr and submit.sent() == 0
 
 
-def test_submit_warns_of_another_untracked_file(submit):
-    """It does not change the runs, but they are recorded as tree_clean=no, and fit_price.py then gives no price."""
-    (submit.repo / "notes.txt").write_text("x", encoding="utf-8")
+def test_submit_lets_new_files_in_results_pass(submit):
+    """The runs do not read them. Outside results/s8 they are named, because the packages then record tree_clean=no."""
+    (submit.repo / f"results/s8/{SMOKE}").mkdir(parents=True)
+    (submit.repo / f"results/s8/{SMOKE}/x.csv").write_text("x", encoding="utf-8")
     r = submit(SMOKE, "go")
-    assert r.returncode == 0 and submit.sent() == 1
-    assert "notes.txt" in r.stderr and "tree_clean=no" in r.stderr
+    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
+    (submit.repo / "results/other.csv").write_text("x", encoding="utf-8")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 0 and submit.sent() == 2 and "results/other.csv" in r.stderr and "tree_clean=no" in r.stderr
+
+
+def test_submit_does_not_count_ignored_files(submit):
+    (submit.repo / "scripts/__pycache__").mkdir(exist_ok=True)
+    (submit.repo / "scripts/__pycache__/x.pyc").write_bytes(b"x")
+    r = submit(SMOKE, "go")
+    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
 
 
 def test_the_older_stages_are_submitted_as_before(submit):
@@ -286,16 +376,8 @@ def test_the_older_stages_are_submitted_as_before(submit):
     assert r.returncode == 0 and submit.sent() == 2 and r.stderr == "", r.stdout + r.stderr
 
 
-@pytest.mark.parametrize("value", ["0.0", "-1.0", "float('nan')", "float('inf')", "'3.87'", "True"])
-def test_a_price_that_is_no_positive_number_is_refused(kit, value):
-    script = kit(write_lists=False, CNN_FITTED_PRICE_MS=value, CNN_SKIP_FITTED_PRICE="False")
-    for stage in (EVAL, None):   # a check of all stages stops at it too: it is a mistake and not a value that is still to come
-        r = _check(script, stage)
-        assert r.returncode == 1 and "!! stages: stage s13_cnn_fanout cannot run: CNN_FITTED_PRICE_MS" in r.stdout, r.stdout
-
-
 def test_a_run_in_the_job_of_another_seed_is_refused(kit):
-    script = kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE="False")
+    script = kit()
     one, two = (script.lists / f"{EVAL}_{job}A.txt" for job in "12")
     a, b = one.read_text(encoding="utf-8").splitlines(), two.read_text(encoding="utf-8").splitlines()
     a[0], b[0] = b[0], a[0]
@@ -303,89 +385,6 @@ def test_a_run_in_the_job_of_another_seed_is_refused(kit):
     two.write_text("\n".join(b) + "\n", encoding="utf-8")
     r = _check(script)
     assert r.returncode == 1 and r.stdout.count("all runs of its seed belong to job") == 2, r.stdout
-
-
-def test_the_price_enters_at_one_place(kit):
-    """One constant changes the ten runs with the fitted price and nothing else."""
-    before = _lines(kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False").lists, EVAL)
-    script = kit(CNN_FITTED_PRICE_MS="3.87")
-    r = _check(script)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (40 runs)", r.stdout
-    after = _lines(script.lists, EVAL)
-    changed = 0
-    for key, lines in before.items():
-        for old, new in zip(lines, after[key], strict=True):
-            if "_fitprice_" in old:
-                assert new == old.replace("theta_f_fixed_ms=unset", "theta_f_fixed_ms=3.87") != old
-                changed += 1
-            else:
-                assert new == old
-    assert changed == 10
-    r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (764 runs)", r.stdout   # 720 + 4 + 40
-
-
-def test_without_the_fitted_arm_the_stage_needs_no_price(kit):
-    """The switch on, no price: the 30 runs of the other three arms, checked and counted, alone and among all stages."""
-    script = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="True")
-    lines = _lines(script.lists, EVAL)
-    assert {_tag(line) for slot in lines.values() for line in slot} == {tag for tag in EVAL_TAGS if "fitprice" not in tag}
-    assert {len(slot) for slot in lines.values()} == {3}
-    r = _check(script)
-    assert r.returncode == 0 and r.stdout.splitlines() == [
-        "note: stage s13_cnn_fanout has 30 runs, without the arm with the fitted price: CNN_SKIP_FITTED_PRICE is on",
-        "PREFLIGHT OK (30 runs)"], r.stdout
-    r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (754 runs)", r.stdout   # 720 + 4 + 30
-    assert "note: stage s13_cnn_fanout has 30 runs" in r.stdout and "not checked" not in r.stdout
-    assert "CNN_SKIP_FITTED_PRICE" not in _check(script, SMOKE).stdout
-
-
-def test_with_the_fitted_arm_the_stage_needs_its_price(kit):
-    """The switch off, no price: refused, and a list without the arm does not help."""
-    script = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False")
-    r = _check(script)
-    assert r.returncode == 1 and "cannot run: CNN_FITTED_PRICE_MS in s8_common.py is not set" in r.stdout, r.stdout
-    kit(CNN_SKIP_FITTED_PRICE="True")
-    r = _check(kit(write_lists=False, CNN_SKIP_FITTED_PRICE="False"))
-    assert r.returncode == 1 and "is not set" in r.stdout, r.stdout
-
-
-def test_a_price_does_not_bring_the_left_out_arm_back(kit):
-    """The switch on, a price present: the arm stays out, no line holds the price, and preflight says that it is not used."""
-    script = kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE="True")
-    lines = [line for slot in _lines(script.lists, EVAL).values() for line in slot]
-    assert len(lines) == 30 and not any("fitprice" in line or "theta_f_fixed_ms" in line for line in lines)
-    r = _check(script)
-    assert r.returncode == 0 and r.stdout.splitlines() == [
-        "note: stage s13_cnn_fanout has 30 runs, without the arm with the fitted price: CNN_SKIP_FITTED_PRICE is on; "
-        "the price 3.87 in CNN_FITTED_PRICE_MS is not used",
-        "PREFLIGHT OK (30 runs)"], r.stdout
-
-
-@pytest.mark.parametrize("lists_with, then, message", [
-    ("False", "True", "is not a run of stage s13_cnn_fanout"), ("True", "False", "is in no job, all runs of its seed belong to job")])
-def test_lists_written_before_the_switch_changed_are_refused(kit, lists_with, then, message):
-    kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE=lists_with)
-    r = _check(kit(write_lists=False, CNN_SKIP_FITTED_PRICE=then))
-    assert r.returncode == 1 and r.stdout.count(message) == 10, r.stdout
-
-
-def test_lists_with_another_price_are_refused(kit):
-    kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE="False")
-    r = _check(kit(write_lists=False, CNN_FITTED_PRICE_MS="3.88"))
-    assert r.returncode == 1 and "theta_f_fixed_ms = 3.87, expected 3.88" in r.stdout, r.stdout
-    r = _check(kit(write_lists=False, CNN_FITTED_PRICE_MS="None"))
-    assert r.returncode == 1
-
-
-def test_a_run_without_its_price_would_not_start(full):
-    line, = (line for lines in _lines(full, EVAL).values() for line in lines if "_n48_sync_cap20_cnn_fitprice_s4001" in line)
-    sys.path.insert(0, str(REPO / "legacy/src"))
-    lag_rule = importlib.import_module("edge_specsim.lag_rule")
-    cfg = crc.config_of_line("fanout", line)
-    with pytest.raises(ValueError, match="theta_f_fixed_ms"):
-        lag_rule.lag_rule_setting(cfg["controller"], cfg["verification_batching"])
 
 
 # --- the fit -------------------------------------------------------------------------------------------------------------------
@@ -409,7 +408,7 @@ def test_the_reading_of_a_new_article_is_not_part_of_the_price():
     [(10, 0, 60.0)] * 9, [(10, 0, 60.0), (30, 1, 200.0)] * 9, [(10, 0, 100.0), (30, 0, 60.0), (10, 1, 200.0), (30, 1, 160.0)]])
 def test_a_fit_without_a_clear_positive_price_stops(batches):
     """All batches alike, positions and new questions that move together, and a price below 0."""
-    with pytest.raises(fit_price.NoPrice):
+    with pytest.raises(fit_price.NoFit):
         fit_price.fit(batches)
 
 
@@ -442,15 +441,19 @@ def test_batches_are_read_from_the_rounds():
     assert fit_price.batches_of(df.sample(frac=1.0, random_state=1)) == [(4, 0, 50.0)]   # the order of the rows does not count
 
 
-def _smoke_package(path, tags=SMOKE_TAGS, sanity="problems=none\nexit=0\ntree_clean=yes\n", count=60):
-    """T = 45 + 130 new + 3.874 positions, exactly."""
-    shapes = [(8, 8 + 8 * (k % 4), int(k % 5 == 0)) for k in range(count)]
+def _smoke_package(path, tags=SMOKE_TAGS, sanity="problems=none\nexit=0\ntree_clean=yes\n", count=60, only=None):
+    """CNN/DailyMail: T = 75 + 130 new + 3.874 positions, exactly. GSM8K: 45 + 15 new + 1.8 positions. The added controller has times
+    that fit neither. sanity and count are those of the run named by only, or of all runs."""
+    shapes = [(8, 8 + 8 * (k % 4), int(k % 5 == 0)) for k in range(200)]
     with tarfile.open(path, "w:gz") as tar:
         for run, tag in enumerate(sorted(tags)):
-            full = [(m, p, new, 45.0 + 130.0 * (m if k == 0 else new) + 3.874 * p) for k, (m, p, new) in enumerate(shapes)]
+            c0, new_ms, ms = (500.0, 0.0, 9.0) if ADD in tag else (75.0, 130.0, 3.874) if "_cnn" in tag else (45.0, 15.0, 1.8)
+            mine = only is None or tag == only
+            full = [(m, p, new, c0 + new_ms * (m if k == 0 else new) + ms * p)
+                    for k, (m, p, new) in enumerate(shapes[:count if mine else 60])]
             files = {"rounds_reduced.csv.gz": gzip.compress(_rounds_of_batches(full, run).to_csv(index=False).encode()),
-                     "sanity.txt": f"tag={tag}\n{sanity}".encode(), "run.meta": b"start_epoch=1000\nend_epoch=1306\n",
-                     "summary.json": b'{"goodput": 1}'}
+                     "sanity.txt": f"tag={tag}\n{sanity if mine else 'problems=none' + chr(10) + 'exit=0' + chr(10) + 'tree_clean=yes'}".encode(),
+                     "run.meta": b"start_epoch=1000\nend_epoch=1306\n", "summary.json": b'{"goodput": 1}'}
             for name, content in files.items():
                 member = tarfile.TarInfo(f"s8_{SMOKE}_all/{tag}/{name}")
                 member.size = len(content)
@@ -458,33 +461,64 @@ def _smoke_package(path, tags=SMOKE_TAGS, sanity="problems=none\nexit=0\ntree_cl
     return path
 
 
-def test_the_price_of_a_smoke_package(tmp_path, capsys):
-    """240 batches of four runs. The price is given to two decimals, as the 2.15 ms of GSM8K. Of the 306 s of a run, the last round
-    came 5.9 s after the start of the simulator, so a run of 150 s in place of 75 s takes about 306 + 5.9 = 311.9 s = 5.2 min."""
+def test_the_two_fits_of_a_smoke_package(tmp_path, capsys):
+    """240 batches of four runs for each dataset; the added controller is in neither. Of the 306 s of a run, the last round came 5.9 s
+    after the start of the simulator, so a run of 150 s in place of 75 s takes about 306 + 5.9 = 311.9 s = 5.2 min.
+    3.874 / 1.8 = 2.15."""
     assert fit_price.main([str(_smoke_package(tmp_path / "p.tar.gz"))]) == 0
     out = capsys.readouterr().out
-    assert "240 batches of 4 runs" in out and "batch time = 45.0 + 130.0 x new questions + 3.874 x positions" in out
-    assert "CNN_FITTED_PRICE_MS: float | None = 3.87\n" in out
-    assert len(re.findall(r"5\.1 min, about 5\.2 min with the full window", out)) == 4
+    assert "cnn_dailymail: 240 batches of 4 runs\n  batch time = 75.0 + 130.0 x new questions + 3.874 x positions" in out
+    assert "gsm8k: 240 batches of 4 runs\n  batch time = 45.0 + 15.0 x new questions + 1.800 x positions" in out
+    assert "fixed part of a batch: 75.0 against 45.0 ms, difference +30.0 ms" in out
+    assert "time per position: 3.874 against 1.800 ms, ratio 2.15" in out
+    assert len(re.findall(r"5\.1 min, about 5\.2 min with the full window", out)) == 9
     assert not re.search(r"goodput|tokens/s|rate|floor", out)
 
 
-@pytest.mark.parametrize("change, message", [
-    ({"tags": SMOKE_TAGS - {"fanout_fcfs_depth0_n64_sync_cnn_s4000"}}, "fanout_fcfs_depth0_n64_sync_cnn_s4000"),
-    ({"tags": SMOKE_TAGS | {"fanout_lag_n64_sync_cap20_cnn_s4001"}}, "fanout_lag_n64_sync_cap20_cnn_s4001"),
-    ({"sanity": "problems=run.log missing\nexit=0\ntree_clean=yes\n"}, "problems"),
-    ({"sanity": "problems=none\nexit=1\ntree_clean=yes\n"}, "exit"),
-    ({"sanity": "problems=none\nexit=0\ntree_clean=no\n"}, "tree_clean"),
-    ({"count": 20}, "80 batches"),
+def test_the_fit_changes_nothing_in_the_kit():
+    """It is a check: no constant of the kit takes its value, and it prints no line to copy into one."""
+    assert not [name for name in vars(kc) if "PRICE" in name] and "fitprice" not in kc.VARIANTS
+    assert "s8_common.py" not in (KIT / "fit_price.py").read_text(encoding="utf-8")
+
+
+ONE_CNN, ONE_GSM8K = "fanout_fcfs_depth0_n64_sync_cnn_s4000", "fanout_fcfs_depth0_n64_sync_s4000"
+
+
+@pytest.mark.parametrize("change, name, message", [
+    ({"tags": SMOKE_TAGS - {ONE_CNN}}, "cnn_dailymail", f"{ONE_CNN} is not in the package"),
+    ({"tags": SMOKE_TAGS - {ONE_GSM8K}}, "gsm8k", f"{ONE_GSM8K} is not in the package"),
+    ({"only": ONE_CNN, "sanity": "problems=run.log missing\nexit=0\ntree_clean=yes\n"}, "cnn_dailymail", "problems is run.log missing"),
+    ({"only": ONE_GSM8K, "sanity": "problems=none\nexit=1\ntree_clean=yes\n"}, "gsm8k", "exit is 1"),
+    ({"only": ONE_CNN, "sanity": "problems=none\nexit=0\ntree_clean=no\n"}, "cnn_dailymail", "tree_clean is no"),
 ])
-def test_a_package_that_is_not_the_whole_smoke_gives_no_price(tmp_path, capsys, change, message):
+def test_a_dataset_without_its_four_runs_has_no_fit(tmp_path, capsys, change, name, message):
+    """The other dataset is printed all the same, but there is no comparison, and the exit code says so."""
     assert fit_price.main([str(_smoke_package(tmp_path / "p.tar.gz", **change))]) == 1
     out = capsys.readouterr()
-    assert message in out.err and "CNN_FITTED_PRICE_MS" not in out.out
+    other, = {"cnn_dailymail", "gsm8k"} - {name}
+    assert out.err.startswith(f"!! {name}: no fit: ") and message in out.err and out.err.count("no fit") == 1
+    assert f"{other}: 240 batches of 4 runs" in out.out and f"{name}: " not in out.out and " against " not in out.out
+
+
+def test_the_added_controller_does_not_hold_up_the_fits(tmp_path, capsys):
+    for k, change in enumerate(({"tags": SMOKE_TAGS - {ADDED_SMOKE}}, {"only": ADDED_SMOKE, "sanity": "problems=none\nexit=1\n"})):
+        assert fit_price.main([str(_smoke_package(tmp_path / f"{k}.tar.gz", **change))]) == 0
+        out = capsys.readouterr().out
+        assert "ratio 2.15" in out and ADDED_SMOKE in out   # named under the wall times, with what is wrong
+
+
+def test_too_few_batches_and_a_wrong_package(tmp_path, capsys):
+    assert fit_price.main([str(_smoke_package(tmp_path / "a.tar.gz", count=20))]) == 1
+    assert capsys.readouterr().err.count("80 batches, at least 100 are needed") == 2
+    assert fit_price.main([str(_smoke_package(tmp_path / "b.tar.gz", tags=SMOKE_TAGS | {"fanout_lag_n64_sync_cap20_cnn_s4001"}))]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and "not runs of s13_cnn_smoke: fanout_lag_n64_sync_cap20_cnn_s4001" in out.err
+    assert fit_price.main([str(tmp_path / "missing.tar.gz")]) == 1
 
 
 # --- preflight -----------------------------------------------------------------------------------------------------------------
 
+ADDED, LAG_GSM8K = ADDED_SMOKE, "fanout_lag_n64_sync_cap20_s4000"
 LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_depth0_n64_sync_cnn_s4000",
                           "fanout_lift_n64_sync_cnn_gsm8kset_x5.1_s4000")
 
@@ -496,7 +530,7 @@ LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_de
     (LAG, [("max_new_tokens=96", "max_new_tokens=160")], "dataset.max_new_tokens = 160, expected 96"),
     (LAG, [("dataset.streaming=false", "dataset.streaming=true")], "dataset.streaming = True, expected False"),
     (LAG, [("--set dataset.streaming=false ", "")], "dataset.streaming = '<absent>', expected False"),
-    (LAG, [("_cnn_", "_")], f"is not a run of stage {SMOKE}"),
+    (LAG, [("_cnn_", "_")], "dataset.name = 'cnn_dailymail', expected 'gsm8k'"),   # the tag of the run with the other dataset
     (LAG, [("wait_for_all_drafts=true", "wait_for_all_drafts=false")], "wait_for_all_drafts = False, expected True"),
     (LAG, [("surplus_cap=20.0", "surplus_cap=40.0")], "controller.lag_rule_surplus_cap = 40.0, expected 20.0"),
     (LAG, [("--tag ", "--set verification_batching.theta_f_fixed_ms=3.0 --tag ")], "theta_f_fixed_ms = 3.0"),
@@ -505,10 +539,23 @@ LAG, TARGET_ONLY, LIFT = ("fanout_lag_n64_sync_cap20_cnn_s4000", "fanout_fcfs_de
     (TARGET_ONLY, [("fixed_gamma=0", "fixed_gamma=1")], "controller.fixed_gamma = 1, expected 0"),
     (TARGET_ONLY, [("scheduler=fcfs", "scheduler=capacity_knapsack")], "verification_batching.scheduler = 'capacity_knapsack', expected 'fcfs'"),
     (LIFT, [("--cells 5.1:", "--cells 6.885:")], "simulation.min_interactivity_tps = 6.885, expected 5.1"),
+    (LAG_GSM8K, [("--tag ", "--set dataset.name=cnn_dailymail --tag ")], "dataset.name = 'cnn_dailymail', expected 'gsm8k'"),
+    (LAG, [("--tag ", "--set controller.stall_repair=true --tag ")], "controller.stall_repair = True"),
+    (ADDED, [("reaction=0.3", "reaction=0.5")], "controller.lag_rule_depth_form.reaction = 0.5, expected 0.3"),
+    (ADDED, [("reaction=0.3", "reaction=round")], "controller.lag_rule_depth_form.reaction = 'round', expected 0.3"),
+    (ADDED, [("half_round=true", "half_round=false")], "controller.lag_rule_depth_form.half_round = False, expected True"),
+    (ADDED, [("--set controller.lag_rule_first_requests=true ", "")], "controller.lag_rule_first_requests = '<absent>', expected True"),
+    (ADDED, [("stall_repair=true", "stall_repair=1")], "controller.stall_repair = 1, expected True"),
+    (ADDED, [("fixed_ms=45.72", "fixed_ms=42")], "controller.lag_rule_price_profile.fixed_ms = 42, expected 45.72"),
+    (ADDED, [("per_position_ms=1.701", "per_position_ms=2.15")], "controller.lag_rule_price_profile.per_position_ms = 2.15, expected 1.701"),
+    (ADDED, [(f"_{ADD}_", "_ratio_")], f"is not a run of stage {SMOKE}"),
+    (ADDED, [(f"_{ADD}_", "_first_ratio_")], "unknown combination first + ratio: a run has one of k0.3half, first, stallfix, ratio, add-"),
+    (ADDED, [(f"_{ADD}_", f"_{ADD}_ratio_")], f"unknown combination {ADD} + ratio"),
+    (ADDED, [(f"_{ADD}_", "_add-first-ratio_")], "does not follow <mode>_<arm>"),
 ])
-def test_preflight_refuses_a_wrong_line(tmp_path, tag, edits, message):
-    lists = tmp_path / "lists"
-    shutil.copytree(kc.LISTS_DIR, lists)
+def test_preflight_refuses_a_wrong_line(kit, tag, edits, message):
+    script = kit()
+    lists = script.lists
     path, = (p for p in lists.glob(f"{SMOKE}_*.txt") if f"--tag {tag} " in p.read_text(encoding="utf-8"))
     lines = path.read_text(encoding="utf-8").splitlines()
     at, = (i for i, line in enumerate(lines) if f"--tag {tag} " in line)
@@ -516,7 +563,7 @@ def test_preflight_refuses_a_wrong_line(tmp_path, tag, edits, message):
         assert old in lines[at], old
         lines[at] = lines[at].replace(old, new)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    r = tk.run_preflight("--split-rows", ROWS, "--stage", SMOKE, "--lists-dir", str(lists))
+    r = _check(script, SMOKE)
     assert r.returncode == 1 and message in r.stdout, r.stdout
 
 
@@ -542,13 +589,14 @@ def test_the_dataset_stays_out_of_every_other_stage(tmp_path, name, edits, messa
 
 
 @pytest.mark.parametrize("rows, code, message", [
-    (ROWS, 0, "PREFLIGHT OK (4 runs)"),
+    (ROWS, 0, "PREFLIGHT OK (9 runs)"),
     ("train=7473,test=1319", 1, "no row count for split 'cnn_dailymail/test'"),
     ("train=7473,test=11490,cnn_dailymail/test=1279", 1, "catalog of 1280 prompts, split cnn_dailymail/test has 1279"),
-    ("cnn_dailymail/test=1280", 0, "PREFLIGHT OK (4 runs)"),
+    ("test=1279,cnn_dailymail/test=11490", 1, "catalog of 1280 prompts, split test has 1279"),
+    ("test=1280,cnn_dailymail/test=1280", 0, "PREFLIGHT OK (9 runs)"),
 ])
-def test_the_two_test_splits_have_counts_of_their_own(rows, code, message):
-    r = tk.run_preflight("--split-rows", rows, "--stage", SMOKE)
+def test_the_two_test_splits_have_counts_of_their_own(kit, rows, code, message):
+    r = kit()("preflight.py", "--split-rows", rows, "--stage", SMOKE)
     assert r.returncode == code and message in r.stdout, r.stdout
 
 
@@ -588,18 +636,19 @@ def cache(monkeypatch):
     import edge_specsim.dataset as dataset
     monkeypatch.setattr(dataset.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(pf, "weights_problem", lambda model, folder: None)
+    monkeypatch.setattr(pf, "missing_options", lambda words: [])   # the program is not what these tests are about
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     return held, calls
 
 
-@pytest.mark.parametrize("count, code, message", [(1280, 0, "PREFLIGHT OK (4 runs)"), (1279, 1, "split cnn_dailymail/test has 1279")])
+@pytest.mark.parametrize("count, code, message", [(1280, 0, "PREFLIGHT OK (9 runs)"), (1279, 1, "split cnn_dailymail/test has 1279")])
 def test_preflight_reads_the_split_from_the_cache(cache, capsys, count, code, message):
     held, calls = cache
     held["abisee/cnn_dailymail", "test"] = _articles(count)
     held["openai/gsm8k", "test"] = _Table({"question": "q", "answer": "a"} for _ in range(5000))
     assert pf.main(["--stage", SMOKE]) == code
     assert message in capsys.readouterr().out
-    assert calls == [("abisee/cnn_dailymail", "3.0.0", "test", False)]   # one table, read once, as the runs read it
+    assert calls == [("abisee/cnn_dailymail", "3.0.0", "test", False), ("openai/gsm8k", "main", "test", False)]   # each read once
 
 
 def test_preflight_stops_if_the_split_is_not_in_the_cache(cache, capsys):
@@ -607,13 +656,14 @@ def test_preflight_stops_if_the_split_is_not_in_the_cache(cache, capsys):
     held["openai/gsm8k", "test"] = _Table({"question": "q", "answer": "a"} for _ in range(5000))
     assert pf.main(["--stage", SMOKE]) == 1
     out = capsys.readouterr().out
-    assert out.count("Failed to load dataset path='abisee/cnn_dailymail'") == 4
-    assert len(calls) == 5   # the five attempts of the loader, once and not for every run
+    assert out.count("Failed to load dataset path='abisee/cnn_dailymail'") == 5   # its five runs
+    assert len([call for call in calls if call[0] == "abisee/cnn_dailymail"]) == 5   # the five attempts of the loader, once and not for every run
 
 
 def test_preflight_looks_for_the_weights_of_both_models(cache, capsys, monkeypatch):
     held, _ = cache
     held["abisee/cnn_dailymail", "test"] = _articles(1280)
+    held["openai/gsm8k", "test"] = _Table({"question": "q", "answer": "a"} for _ in range(1319))
     asked = []
     monkeypatch.setattr(pf, "weights_problem", lambda model, folder: asked.append(model) or (f"{model} not found" if "1.5B" in model else None))
     assert pf.main(["--stage", SMOKE]) == 1
@@ -659,15 +709,13 @@ def test_the_catalog_of_gsm8k_is_a_plain_list(cache):
         assert type(catalog) is list and len(catalog) == 20
 
 
-def _run_and_pack(sim, monkeypatch, tmp_path, stage, line, price=None):
+def _run_and_pack(sim, monkeypatch, tmp_path, stage, line):
     """One list line with made-up models and articles, through the simulator and the packager: (package, tag, raw rounds file)."""
     tag = _tag(line)
     stages, lists, outdir = tk._fake_stage(tmp_path, stage, [tag])
     stages.write_text(stages.read_text().replace(" native ", " fanout "), encoding="utf-8")
     raw = outdir / "runs" / tag / "raw"
     cfg = crc.config_of_line("fanout", line)
-    if price is not None:
-        cfg["verification_batching"]["theta_f_fixed_ms"] = price
     cfg["simulation"]["output_csv"] = str(raw / "label.csv")
     import edge_specsim.dataset as dataset
     monkeypatch.setattr(tk, "_FakeTarget", type("Fanout", (tk._FakeTarget,), {"verify_mode": "prefix_fanout"}))
@@ -704,15 +752,31 @@ def test_a_run_through_the_simulator_and_the_packager(_simulator, monkeypatch, t
 
 
 @pytest.mark.usefixtures("legacy_path")
-def test_the_package_names_the_fitted_price(_simulator, monkeypatch, tmp_path, cache, full):  # noqa: F811
-    """A run of the arm with the fitted price, with a value that is not the 2.15 ms of the other arms."""
+@pytest.mark.skipif(bool(MISSING), reason=f"the program of this repository does not read {', '.join(MISSING)}")
+def test_a_run_of_the_added_controller_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, cache):  # noqa: F811
+    """The settings of the shipped line are accepted by the program, all parts are reported as on, and their columns are packed."""
     held, _ = cache
     held["abisee/cnn_dailymail", "test"] = _articles(1400)
-    line, = (line for lines in _lines(full, EVAL).values() for line in lines if "_n64_sync_cap20_cnn_fitprice_s4001" in line)
-    members, tag, _ = _run_and_pack(_simulator, monkeypatch, tmp_path, EVAL, line, price=3.2)
-    sanity = tk._sanity(members, tag, EVAL)
-    assert sanity["problems"] == "none" and sanity["told_price_ms"] == "3.2"
-    assert yaml.safe_load(members[f"s8_{EVAL}_all/{tag}/run.yaml"])["verification_batching"]["theta_f_fixed_ms"] == 3.2
+    members, tag, _ = _run_and_pack(_simulator, monkeypatch, tmp_path, SMOKE, crc.line_of_tag(ADDED)[2])
+    sanity = tk._sanity(members, tag, SMOKE)
+    assert {key: sanity[key] for key in ("problems", "missing_columns", "depth_form", "first_requests", "stall_repair", "price_profile")} == {
+        "problems": "none", "missing_columns": "none", "depth_form": "reaction 0.3, half_round True", "first_requests": "True",
+        "stall_repair": "True", "price_profile": "fixed_ms 45.72, per_request_ms 0.0, per_position_ms 1.701"}
+    packed = tk._csv_rows(members[f"s8_{SMOKE}_all/{tag}/rounds_reduced.csv.gz"])
+    assert len(packed) > 300 and {row["lag_form_reaction"] for row in packed} == {"0.3"}
+    assert len({row["lag_price_ratio"] for row in packed}) > 5
+
+
+@pytest.mark.usefixtures("legacy_path")
+def test_a_run_on_gsm8k_through_the_simulator_and_the_packager(_simulator, monkeypatch, tmp_path, cache):  # noqa: F811
+    held, _ = cache
+    held["openai/gsm8k", "test"] = _Table({"question": f"q{k}", "answer": "a"} for k in range(1319))
+    members, tag, _ = _run_and_pack(_simulator, monkeypatch, tmp_path, SMOKE, crc.line_of_tag(LAG_GSM8K, SMOKE)[2])
+    sanity = tk._sanity(members, tag, SMOKE)
+    assert sanity["problems"] == "none" and sanity["rows_prompt_not_in_catalog"] == "0" and sanity["catalog_prompts"] == "1280"
+    assert not {"dataset", "depth_form", "price_profile"} & set(sanity) and sanity["split"] == "test"
+    packed = tk._csv_rows(members[f"s8_{SMOKE}_all/{tag}/rounds_reduced.csv.gz"])
+    assert set(fit_price.COLUMNS) <= set(packed[0]) and "lag_price_ratio" not in packed[0]
 
 
 def test_the_loader_cuts_no_article_of_the_split(cache):
@@ -743,15 +807,12 @@ def test_the_sanity_file_of_a_run_on_gsm8k_has_no_new_line(tmp_path):
 
 def test_windowed_fairness_is_off_and_can_be_turned_on(kit):
     assert kc.CNN_WINDOWED_FAIRNESS is False and not any("beta1" in tag for tag in kc.STAGE_TAGS[EVAL])
-    script = kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE="True", CNN_WINDOWED_FAIRNESS="True")
-    r = _check(script)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (40 runs)", r.stdout   # 30 + 10
-    script = kit(CNN_SKIP_FITTED_PRICE="False")
+    script = kit(CNN_WINDOWED_FAIRNESS="True")
     lines = {_tag(line): line for lines in _lines(script.lists, EVAL).values() for line in lines}
     assert set(lines) == EVAL_TAGS | WINDOWED
-    assert {len(lines) for lines in _lines(script.lists, EVAL).values()} == {5}
+    assert {len(lines) for lines in _lines(script.lists, EVAL).values()} <= {5, 6, 7}
     r = _check(script)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (50 runs)", r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (60 runs)"], r.stdout
     have = _settings(lines["fanout_beta1_n48_sync_betatuned_cnn_gsm8kset_s4001"])
     expected = {**DATASET, "controller.beta_fair_ra": True, "controller.beta_fair_scale": 600000.0,
                 "controller.beta_fair_rate_window_ms": 60000.0, "controller.beta_fair_alpha_age": 0.1,
@@ -760,25 +821,19 @@ def test_windowed_fairness_is_off_and_can_be_turned_on(kit):
 
 
 def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
-    """Another rule for the main controller: one constant changes it in the smoke, with the told price and with the fitted one."""
-    script = kit(CNN_FITTED_PRICE_MS="3.87", CNN_SKIP_FITTED_PRICE="False", CNN_MAIN_ARM='S12Arm("lag", ("sync", "cap20", "holdnever"))')
-    for stage, runs in ((SMOKE, 4), (EVAL, 40)):
+    """Another rule for the main controller: one constant changes it in both stages, with and without the added parts."""
+    script = kit(CNN_MAIN_ARM='S12Arm("lag", ("sync", "cap20", "holdnever"))')
+    for stage, runs in ((SMOKE, 9), (EVAL, 50)):
         r = _check(script, stage)
-        assert r.returncode == 0 and r.stdout.splitlines()[-1] == f"PREFLIGHT OK ({runs} runs)", r.stdout
+        assert r.returncode == 0 and r.stdout.splitlines() == [f"PREFLIGHT OK ({runs} runs)"], r.stdout
     lag = [line for stage in (SMOKE, EVAL) for lines in _lines(script.lists, stage).values() for line in lines if "fanout_lag_" in line]
-    assert len(lag) == 22 and all("_sync_cap20_holdnever_cnn" in line and "lag_rule_hold_back_mode=never" in line for line in lag)
-
-
-def test_the_arms_share_one_description_of_the_main_controller():
-    arms = kc.cnn_arms(64)
-    told, fitted = arms[0], arms[1]
-    assert dataclasses.replace(fitted, words=told.words) == told
-    assert told.words == (*kc.CNN_MAIN_ARM.words, "cnn") and fitted.words == (*told.words, "fitprice")
+    assert len(lag) == 25 and all("_sync_cap20_holdnever_" in line and "lag_rule_hold_back_mode=never" in line for line in lag)
 
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## CNN/DailyMail under fan-out"
+README = "## Three short stages"
+SHORT = (SMOKE, "s13_fanout_smoke", "s13_native_smoke")
 
 
 def _readme_commands():
@@ -789,7 +844,8 @@ def _readme_commands():
 def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
-    assert SMOKE in opening and EVAL in opening and "s12" not in opening
+    assert all(f"`{stage}`" in opening for stage in (*SHORT, EVAL)) and "s12" not in opening
+    assert "15 runs in three\njobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in SHORT) == 15
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -797,26 +853,34 @@ def test_the_readme_gives_the_steps_in_order():
     env = "bash scripts/s8/python_env_s8.sh scripts/s8/"
     commands = [line for line in _readme_commands() if line.startswith(("bash ", "python3 ", "git "))]
     assert commands == [
-        "git fetch origin", "git worktree add <new worktree> origin/s13-eval", "git rev-parse --short=7 HEAD", "git status --short",
+        "git fetch origin", "git worktree add <new worktree> <commit named in the message>", "git rev-parse --short=7 HEAD", "git status --short",
         f"{env}preflight.py --split-rows {ROWS}",
         """bash scripts/s8/python_env_s8.sh -c 'import os; os.environ["HF_HUB_OFFLINE"]="0"; from datasets import load_dataset; """
         """load_dataset("abisee/cnn_dailymail","3.0.0",split="test")'""",
-        f"bash scripts/s8/submit_s8.sh {SMOKE} go",
+        *(f"bash scripts/s8/submit_s8.sh {stage} go" for stage in SHORT),
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>',
-        f"{env}fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz",
-        f"{env}cnn_lists.py", "git add scripts/s8/s8_common.py scripts/s8/lists", 'git commit -m "Set the fitted price per position"',
-        "git push origin HEAD:s13-eval", "git status --short -- . ':(exclude)results/s8'",
-        "git fetch origin", "git checkout --detach origin/s13-eval", "git rev-parse --short=7 HEAD",
-        f"bash scripts/s8/submit_s8.sh {EVAL} go"]
+        f"{env}fit_price.py results/s8/packages/s8_{SMOKE}_all.tar.gz"]
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["724", "4", "30", "40"]
-    assert json.dumps(sorted(kc.CNN_JOB_SEEDS[EVAL].values())) == "[[4001], [4002], [4003], [4004], [4005]]"
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["785", *(str(len(kc.PLANNED_RUNS[stage])) for stage in SHORT)]
+
+
+def test_the_readme_names_every_short_run_and_explains_its_words():
+    text = tk._readme_section(README)
+    runs = text.index("### 6. The runs")
+    table = [line for line in text[runs:text.index("### 7.")].splitlines() if line.startswith("|")]
+    named = sorted(f"{tag}_s{seed}" for line in table if line.startswith("| `s13_") for seed in [line.split("|")[2].strip()]
+                   for tag in re.findall(r"`((?:fanout|native)_\S+)`", line))
+    assert named == sorted(tag for stage in SHORT for tag in kc.PLANNED_RUNS[stage])
+    explained = {word for line in table if not line.startswith("| `s13_") for word in re.findall(r"`([^`]+)`", line.split("|")[1])}
+    assert explained == {word for stage in SHORT for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words} - {"sync", "cap20", "gs600"}
+    jobs = [str(len(kc.JOB_SEEDS[stage])) for stage in SHORT]
+    assert jobs == ["1"] * 3 and len(kc.PLANNED_RUNS[EVAL]) == 50 and "`s13_cnn_fanout` has 50 runs in five jobs" in text
 
 
 def test_the_setup_check_of_the_readme_passes(kit):
-    """The command as it is printed, on the kit as it is before the price is known."""
-    script = kit(CNN_FITTED_PRICE_MS="None", CNN_SKIP_FITTED_PRICE="False")
+    """The command as it is printed."""
+    script = kit()
     line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
     command, comment = line.split("   #")
     r = script("preflight.py", *command.split("preflight.py ")[1].split())

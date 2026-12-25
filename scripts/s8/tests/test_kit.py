@@ -56,9 +56,10 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 
 # --- preflight ---------------------------------------------------------------
 
-# s13_cnn_fanout has 40 runs, or 30 without the arm with the fitted price; preflight leaves it out while it needs a price and has none
-CNN_RUNS = 30 if kc.CNN_SKIP_FITTED_PRICE else 40
-WITH_FITTED_PRICE = CNN_RUNS if kc.CNN_SKIP_FITTED_PRICE or kc.CNN_FITTED_PRICE_MS is not None else 0
+# Preflight leaves out a stage with a part that the program does not read
+S13_RUNS = {"s13_fanout_smoke": 4, "s13_native_smoke": 2, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50}
+WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
+    {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
 
 def _stages_all_go(tmp_path: Path) -> Path:
@@ -71,17 +72,17 @@ def _stages_all_go(tmp_path: Path) -> Path:
 
 
 def test_preflight_passes_on_every_shipped_list():
-    """The stages that are only packed again are left out of the count, and the 40 runs that wait for a fitted price while it is missing."""
+    """The stages that are only packed again are left out of the count, and so are those that the program cannot run yet."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({724 + WITH_FITTED_PRICE} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
-    """Their lines are those that ran: with the gate go, every check passes on them as before (724 + 87 + 12 runs)."""
+    """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({823 + WITH_FITTED_PRICE} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -107,11 +108,11 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
         "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
         "s12_depths_fanout": 30, "s12_limits_native64": 24,
-        "s13_cnn_smoke": 4, "s13_cnn_fanout": CNN_RUNS}
+        **S13_RUNS}
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 4 + CNN_RUNS
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 65
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1005,6 +1006,10 @@ def test_one_model_pair_per_stage():
 
 def test_values_of_the_words():
     """Written out: the settings that a word of a tag stands for, at depth 4 and depth 8."""
+    form = {"controller.lag_rule_depth_form.reaction": 0.3, "controller.lag_rule_depth_form.half_round": True}
+    first, repair = {"controller.lag_rule_first_requests": True}, {"controller.stall_repair": True}
+    profile = {"controller.lag_rule_price_profile.fixed_ms": 45.72, "controller.lag_rule_price_profile.per_request_ms": 0.0,
+               "controller.lag_rule_price_profile.per_position_ms": 1.701}
     for depth, budget in ((4, 100), (8, 180)):
         assert {word: settings(depth) for word, settings in kc.VARIANTS.items()} == {
             "pair2": {"models.target": SECOND_PAIR[0], "models.draft": SECOND_PAIR[1],
@@ -1046,8 +1051,23 @@ def test_values_of_the_words():
             "gmax8": {"controller.gamma_choices": [0, 1, 2, 3, 4, 5, 6, 7, 8], "simulation.gamma_max": 8},
             "cnn": {"dataset.name": "cnn_dailymail", "dataset.split": "test", "dataset.max_article_chars": 12000,
                     "dataset.max_new_tokens": 96, "dataset.streaming": False},
-            "fitprice": {"verification_batching.theta_f_fixed_ms": "unset" if kc.CNN_FITTED_PRICE_MS is None else kc.CNN_FITTED_PRICE_MS},
-            "gsm8kset": {}}
+            "gsm8kset": {},
+            "k0.3half": form, "first": first, "stallfix": repair, "ratio": profile,
+            "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
+            "add-k0.3half-stallfix-ratio": form | repair | profile,
+            "mixed": {"clients.draft_speed_factors": [2.0, 0.5]},
+            "rtt200": {"clients.rtt_ms_range": [200.0, 200.0]},
+            "stagger": {"simulation.stagger_first_answer": True},
+            "late20": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 30000, "simulation.stall_event.delay_ms": 20000},
+            "stall20never": {"simulation.stall_event.client": 20, "simulation.stall_event.start_ms": 60000,
+                             "simulation.stall_event.delay_ms": "never"},
+            "betatuned1e6": {"controller.beta_fair_scale": 1e6, "controller.beta_fair_rate_window_ms": 60000.0,
+                             "controller.beta_fair_alpha_age": 0.1},
+            "betatuned3.5e5": {"controller.beta_fair_scale": 3.5e5, "controller.beta_fair_rate_window_ms": 60000.0,
+                               "controller.beta_fair_alpha_age": 0.1},
+            "long300": {"experiment.measurement_seconds": 270.0},
+            "train": {"dataset.split": "train", "simulation.questions_per_client": 116, "simulation.population_n_max": 64},
+            "long450": {"experiment.measurement_seconds": 420.0}}
 
 
 @pytest.mark.parametrize("word, speeds, factor", [("slow1.5", "[13.333333333333334,40.0]", "1.5"), ("slow2", "[10.0,30.0]", "2")])

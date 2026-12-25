@@ -4,8 +4,8 @@
 # (seq_slots_s8.sh). Stages marked "go" are submitted only with the word go, after a go message.
 # Stages marked "repack" ran already and are only packed again: they are never submitted.
 # Runs preflight.py on the stage first and submits nothing if it fails.
-# A stage s13_* is submitted only from a committed state: nothing is submitted if a tracked file is changed, or if an
-# untracked file lies in scripts/s8 or legacy/src, where a run could load it.
+# A stage s13_* is submitted only from a committed state: nothing is submitted if a tracked file is changed, or if there is an
+# untracked file outside results/. Files that git ignores do not count.
 # --dependency=singleton: a job waits until every earlier job of the same name (stage and job number) has
 # ended, so a stage submitted twice does not share its runs between two jobs that run side by side.
 # Output: results/s8/<STAGE>/ (runs/, logs/, jobs/<stage>_<job>_<jobid>.out).
@@ -27,15 +27,16 @@ if awk '{print $5}' <<<"$ROWS" | grep -qx go && [ "$GO" != go ]; then
   echo "!! stage $STAGE runs only after a go message: bash $K/submit_s8.sh $STAGE go" >&2; exit 2
 fi
 if [[ $STAGE == s13_* ]]; then
-  CHANGED=$(git status --porcelain --untracked-files=no) && NEW=$(git status --porcelain --untracked-files=all -- $K legacy/src) \
-    && OTHER=$(git status --porcelain --untracked-files=all -- . ":(exclude)$K" ":(exclude)legacy/src" ":(exclude)results/s8") \
+  CHANGED=$(git status --porcelain --untracked-files=no) \
+    && NEW=$(git status --porcelain --untracked-files=all -- . ":(exclude)results") \
+    && OTHER=$(git status --porcelain --untracked-files=all -- results ":(exclude)results/s8") \
     || { echo "!! git status failed in $AUCSPEC_REPO, so the state of the code is not known; nothing submitted" >&2; exit 1; }
   if [ -n "$CHANGED" ] || grep -q '^??' <<<"$NEW"; then
     echo "!! the worktree is changed; commit or remove this first, nothing submitted:" >&2
     { [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED"; grep '^??' <<<"$NEW"; } >&2; exit 1
   fi
   if [ -n "$OTHER" ]; then
-    printf '%s\n' "!! untracked files in the worktree; the packages will say tree_clean=no, and fit_price.py then gives no price:" "$OTHER" >&2
+    printf '%s\n' "!! untracked files in results/ outside results/s8; the packages will say tree_clean=no:" "$OTHER" >&2
   fi
 fi
 bash $K/python_env_s8.sh $K/preflight.py --stage "$STAGE" || { echo "!! preflight failed; nothing submitted" >&2; exit 1; }

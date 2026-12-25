@@ -23,10 +23,13 @@ For every line of every list in scripts/s8/stages.txt:
   only for those in CNN_STAGES.
 * a stage with gate repack ran already and is never run again: --stage with it
   fails, and a check of all stages leaves it out of the count.
-* the stage s13_cnn_fanout has runs with a price that is fitted on another stage.
-  While it is not set, --stage with it fails, and a check of all stages leaves it
-  out of the count and says so. With CNN_SKIP_FITTED_PRICE the stage has no such
-  runs and needs no price; a note says so and gives the number of its runs.
+* the words of a tag must be a known combination: one part of the lag rule
+  (s8_common.SWITCHES) alone, or a word of the added controller; and a run of
+  450 s only with the long question list.
+* a stage with the words in PROGRAM_WORDS needs a program that reads their
+  options, because another one ignores them silently. While the source in
+  legacy/src does not name one of them, --stage with this stage fails, and a
+  check of all stages leaves the stage out of the count and says so.
 * CNN/DailyMail: only the stages in CNN_STAGES may have it. Its split must be in
   the cache that the jobs read, so the check needs HF_HUB_OFFLINE=1, which the
   environment of the jobs sets.
@@ -227,6 +230,16 @@ def weights_problem(model: str, cache: str | None) -> str | None:
     return f"{model}: {', '.join(missing)} missing in {folder}" if missing else None
 
 
+def missing_options(words) -> list[str]:
+    """The options of the words in PROGRAM_WORDS among these that the program of this worktree does not read. Looked up as quoted names
+    in its source, because an import would need the packages of the cluster."""
+    options = {key.split(".")[1] for word in words if word in kc.PROGRAM_WORDS for key in kc.VARIANTS[word](None)}
+    if not options:
+        return []
+    source = "".join(path.read_text(encoding="utf-8") for path in sorted((kc.REPO_ROOT / "legacy/src/edge_specsim").glob("*.py")))
+    return sorted(option for option in options if f'"{option}"' not in source)
+
+
 def parse_split_rows(spec: str | None) -> dict[str, int] | None:
     if spec is None:
         return None
@@ -274,16 +287,16 @@ class Preflight:
     def run(self, stages: list[str] | None) -> None:
         known = {j.stage for j in self.jobs}
         repack = {j.stage for j in self.jobs if j.gate == kc.REPACK}
-        price = kc.fitted_price_problem()
-        waiting = {kc.CNN_EVAL} & known if price else set()
-        if waiting and (stages and kc.CNN_EVAL in stages or kc.CNN_FITTED_PRICE_MS is not None):
-            self.problems.add("stages", f"stage {kc.CNN_EVAL} cannot run: {price}")
-        elif waiting and not stages:
-            self.notes.append(f"not checked: stage {kc.CNN_EVAL}: {price}")
-        if kc.CNN_SKIP_FITTED_PRICE and kc.CNN_EVAL in known and (not stages or kc.CNN_EVAL in stages):
-            unused = "" if kc.CNN_FITTED_PRICE_MS is None else f"; the price {kc.CNN_FITTED_PRICE_MS} in CNN_FITTED_PRICE_MS is not used"
-            self.notes.append(f"note: stage {kc.CNN_EVAL} has {len(kc.STAGE_TAGS[kc.CNN_EVAL])} runs, without the arm with the fitted price: "
-                              f"CNN_SKIP_FITTED_PRICE is on{unused}")
+        waiting = set()
+        for stage in (s for s in kc.PLANNED_STAGES if s in known and (not stages or s in stages)):
+            missing = missing_options({word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words})
+            if missing:
+                waiting.add(stage)
+                message = f"the program in legacy/src does not read {', '.join(missing)}"
+                if stages:
+                    self.problems.add("stages", f"stage {stage} cannot run: {message}")
+                else:
+                    self.notes.append(f"not checked: stage {stage}: {message}")
         for stage in stages or []:
             if stage not in known:
                 self.problems.add("stages", f"unknown stage {stage!r}")
@@ -346,6 +359,8 @@ class Preflight:
                                 self.problems.add(where, f"{type(exc).__name__}: {exc}")
                 if stage in kc.PLANNED_STAGES:
                     self.check_jobs(stage, tags_by_job)
+                if stage in kc.PLANS or stage == kc.CNN_EVAL:
+                    self.check_time_limits(stage, [j for j in jobs if j.stage == stage])
         if self.split_rows is None:
             for model, where in self.models.items():
                 problem = weights_problem(model, os.environ.get("HF_HUB_CACHE"))
@@ -370,6 +385,18 @@ class Preflight:
             if found != [job]:
                 place = f"in job {' and '.join(found)}" if found else "in no job"
                 self.problems.add(stage, f"tag {tag} is {place}, all runs of its seed belong to job {job}")
+
+    def check_time_limits(self, stage: str, jobs: list) -> None:
+        """The planned time of the longest slot of a job is at most LIMIT_SHARE of its limit."""
+        for job in jobs:
+            hours, minutes, seconds = map(int, job.time.split(":"))
+            limit = 60 * hours + minutes + seconds / 60
+            for name in filter(None, (job.list_a, job.list_b)):
+                path = self.lists_dir / name
+                tags = [kc.tag_of(kc.split_words(line)) for line in kc.read_list(path)] if path.is_file() else []
+                planned = sum(kc.PLANNED_RUNS[stage][tag][1].minutes for tag in tags if tag in kc.PLANNED_RUNS[stage])
+                if planned > kc.LIMIT_SHARE * limit:
+                    self.problems.add(name, f"planned for {planned:.0f} min, more than {kc.LIMIT_SHARE:.0%} of the limit {job.time} of job {job.job}")
 
     # --- launcher environment ---------------------------------------------
     def check_exports(self, mode: str) -> None:
@@ -438,6 +465,10 @@ class Preflight:
             self.problems.add(where, f"tag says {m['mode']}, stage {stage} runs {mode}")
         tag_words = kc.tag_words(m)
         self.check_words(where, stage, tag_words, tag)
+        combination = kc.words_problem("lag" if m["lag"] else "", tag_words)
+        if combination:
+            self.problems.add(where, f"tag {tag}: {combination}")
+            return
         declared = {}
         for word in tag_words:
             if (
@@ -446,8 +477,11 @@ class Preflight:
                 and word not in kc.LAG_WORDS
                 and word not in kc.RA_WORDS
                 and word not in kc.S11_WORDS
+                and word not in kc.SCALE_WORDS
                 and word not in kc.S12_WORDS
                 and word not in kc.CNN_WORDS
+                and word not in kc.PROGRAM_WORDS
+                and word not in kc.RUN_WORDS
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
@@ -490,7 +524,7 @@ class Preflight:
             "s11_gs_native128", "s11_llama_ra", "s11_dyn_native_cyc_smoke", kc.S12_LIMITS,
         ) or (
             stage == "s11_smoke" and (mode == "native" or "dynsmoke" in kc.tag_words(m))
-        )
+        ) or (stage in kc.PLANS and kc.long_list(mode, kc.tag_words(m)))
         if m["lag"] and not (is_lag_stage or is_ra_stage or is_s11_stage):
             p.add(where, f"tag {m.group(0)}: lag arm belongs only to stages {', '.join(kc.LAG_STAGES + kc.RA_STAGES + kc.S11_STAGES)}")
             return
@@ -546,7 +580,7 @@ class Preflight:
             allowed |= {"controller.lag_rule"}
         if m["beta1"]:
             allowed |= {"controller.beta_fair_ra"}
-        if is_smoke or is_dyn:
+        if is_smoke or is_dyn or stage in kc.PLANS:
             allowed |= {"experiment.warmup_seconds", "capacity_search.warmup_seconds", "experiment.measurement_seconds"}
         if use_train_layout:
             allowed |= {"dataset.split"}
@@ -556,7 +590,8 @@ class Preflight:
             if name not in allowed:
                 p.add(where, f"{name} = {flatten(cfg).get(name, '<absent>')!r}, "
                              f"row of the paper: {flatten(ref).get(name, '<absent>')!r}")
-        window = kc.SMOKE_WINDOW if is_smoke else kc.DYN_WINDOW if is_dyn else kc.WINDOW
+        window = kc.run_window(stage, kc.tag_words(m)) if stage in kc.PLANNED_STAGES else \
+            kc.SMOKE_WINDOW if is_smoke else kc.DYN_WINDOW if is_dyn else kc.WINDOW
         expected = {
             "dataset.name": "gsm8k", "dataset.split": split, "dataset.max_new_tokens": kc.MAX_NEW_TOKENS,
             "simulation.num_clients": n, "simulation.seed": int(m["seed"]), "simulation.min_interactivity_tps": x,
