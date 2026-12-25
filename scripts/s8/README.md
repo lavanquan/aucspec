@@ -1,12 +1,12 @@
 # s8 runs: launch kit
 
-This branch, `s13-wait`, has seven stages with 168 runs in 20 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
-`s13_steady` and `s13_shorten_smoke`. **Each is sent on its own: run only the stages that the message names, from the commit that it
-names, and only after a go message.** Only one of them may be started from this commit, see section 2. Two more stages, both with short
+This branch, `s13-wait`, has eight stages with 178 runs in 21 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
+`s13_steady`, `s13_shorten_smoke` and `s13_light`. **Each is sent on its own: run only the stages that the message names, from the commit that it
+names, and only after a go message.** Only two of them may be started from this commit, see section 2. Two more stages, both with short
 runs, belong to an earlier commit with a worktree and a README of its own; please leave that worktree as it is. Everything after the
 first section is the README of earlier branches, kept for their stages.
 
-## Seven stages, each on its own
+## Eight stages, each on its own
 
 Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
 jobs of another branch. All jobs may run at the same time.
@@ -24,7 +24,7 @@ export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started agai
 cd "$AUCSPEC_REPO"
 git rev-parse --short=7 HEAD     # must print the commit named in the message
 git status --short               # must print nothing
-bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (901 runs)
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (911 runs)
 ```
 
 If the last command prints a line that begins with `not checked:`, the program lacks a new part: please stop and send the output. In
@@ -42,11 +42,12 @@ not tested on the cluster.
 
 ### 2. Submit the stages that the message names
 
-Only `s13_shorten_smoke` is started from this commit. The other six stages are in the tree, but please do not submit them from here: each is
+Only `s13_shorten_smoke` and `s13_light` are started from this commit. The other six stages are in the tree, but please do not submit them from here: each is
 started from the commit that its own message names.
 
 ```bash
 bash scripts/s8/submit_s8.sh s13_shorten_smoke go   # PREFLIGHT OK (2 runs), then 1 job, about 15 min
+bash scripts/s8/submit_s8.sh s13_light go           # PREFLIGHT OK (10 runs), then 1 job, about 1.3 h
 ```
 
 They are submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
@@ -104,6 +105,7 @@ with `long450`. In `s13_shorten_smoke` it is 60 s after a warmup of 15 s.
 | `s13_steady`, N = 40 | the same | 3941 to 3945 | `fanout_lag_n40_sync_cap20_add-k0.3half-first-stallfix-ratio_train_long450`, `fanout_lag_n40_sync_cap20_train_long450`, `fanout_beta1_n40_sync_betatuned_train_long450`, `fanout_lift_n40_sync_train_x12.6` |
 | `s13_stall` | 1 | 3951 to 3953 | `fanout_lag_n40_sync_cap20_stall20never`, `fanout_lag_n40_sync_cap20_stallfix_stall20never` |
 | `s13_shorten_smoke` | 1 | 3961 to 3962 | `fanout_lag_n64_sync_cap20_add-k0.3half-first-stallfix-ratio-shorten_dynsmoke` |
+| `s13_light` | 1 | 3971 to 3975 | `fanout_lag_n16_sync_cap20`, `fanout_static_depth4_n16_sync` |
 
 | Word in a tag | Meaning |
 |---|---|
@@ -135,6 +137,15 @@ before the first run:
 - The stage passes if at least one run passes and no run fails. A run without evidence does not stop the other.
 - If no run fails and none passes, the stage has no evidence, and it does not pass.
 - A run that is not in the package, or that cannot be read, counts as a run that fails.
+
+**What `s13_light` compares.** With 16 clients: does a fixed depth of 4 have more goodput than the lag rule, at nearly the same floor? The
+two arms of a seed run side by side, with the same clients and the same questions. This was written before the first run:
+
+- The primary comparison is fixed depth 4 over the lag rule: the ratio of the floors and the ratio of the goodputs, over the usual window of
+  30 to 150 s. Both are means over the five paired seeds, with two-sided 95% intervals.
+- A simulation expects a floor ratio of 0.970 and a goodput ratio of 1.089.
+- The result is reported whatever it is. A seed with a missing or faulty run is named, and it is not replaced by another seed.
+- The target rate is 9.7 in both arms. It does not decide who is served: 16 requests of at most 5 positions always fit into one batch.
 
 On CNN/DailyMail every seed gives a client the same articles, as in the earlier stages: the spread over the seeds does not contain the
 spread over articles.

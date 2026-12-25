@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (901 runs)"], r.stdout   # 720 + 13 + 168
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (911 runs)"], r.stdout   # 720 + 13 + 178
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -258,7 +258,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
             f"!! stages: stage {stage} cannot run: the program in legacy/src does not read lag_rule_price_profile, stall_repair",
             "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)"], r.stdout
     r = _check(script, None)   # a check of all stages names every new stage and leaves it out
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (720 runs)", r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (730 runs)", r.stdout   # s13_light needs no new part
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
                                kc.SHORTEN_SMOKE)]
@@ -869,9 +869,9 @@ def test_the_arm_of_the_main_controller_is_set_at_one_place(kit):
 
 # --- README --------------------------------------------------------------------------------------------------------------------
 
-README = "## Seven stages, each on its own"
-NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady", kc.SHORTEN_SMOKE)   # in the order of the README
-STARTED = (kc.SHORTEN_SMOKE,)   # the ones that may be started from this commit
+README = "## Eight stages, each on its own"
+NOW = ("s13_stall", "s13_trace", "s13_rtt200", EVAL, "s13_mixed", "s13_steady", kc.SHORTEN_SMOKE, "s13_light")   # in the order of the README
+STARTED = (kc.SHORTEN_SMOKE, "s13_light")   # the ones that may be started from this commit
 
 
 def _readme_commands():
@@ -883,9 +883,9 @@ def test_the_readme_starts_with_the_stages_of_this_branch():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
     assert re.findall(r"`(s\d+_\w+)`", opening) == list(NOW)
-    assert "168 runs in 20 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 168
-    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 20
-    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 2 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 1
+    assert "178 runs in 21 jobs" in opening and sum(len(kc.PLANNED_RUNS[stage]) for stage in NOW) == 178
+    assert sum(len(kc.JOB_SEEDS[stage]) for stage in NOW) == 21
+    assert sum(len(kc.PLANNED_RUNS[stage]) for stage in STARTED) == 12 and sum(len(kc.JOB_SEEDS[stage]) for stage in STARTED) == 2
     assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
@@ -901,8 +901,8 @@ def test_the_readme_gives_the_steps_in_order():
         f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
         f'{env}package_runs.py "$st" --dest "$P" --population <population file>']
     text = tk._readme_section(README)
-    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["901", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
-    assert "Only `s13_shorten_smoke` is started from this commit. The other six stages are in the tree, but please do not submit them from here" in text
+    assert re.findall(r"PREFLIGHT OK \((\d+) runs\)", text) == ["911", *(str(len(kc.PLANNED_RUNS[stage])) for stage in STARTED)]
+    assert "Only `s13_shorten_smoke` and `s13_light` are started from this commit. The other six stages are in the tree, but please do not submit them from here" in text
     for stage in STARTED:
         assert re.search(rf"submit_s8.sh {stage} go .*then {len(kc.JOB_SEEDS[stage])} jobs?,", text)
 

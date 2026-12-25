@@ -432,6 +432,9 @@ PLANS: dict[str, Plan] = {
     # the added controller with the batch rule that shortens drafts, in the condition of the first stage with clients that join: two
     # seeds, one in each slot. check_shortened_run.py reads them
     SHORTEN_SMOKE: Plan("fanout", {64: (_lag(f"{SHORTEN_WORD} dynsmoke", 15.0),)}, {"1": (3961, 3962)}, short=True, order=(((64, 0),), ())),
+    # light load. With 16 clients a batch can hold every waiting request: 16 times 5 positions are 80 of 100. The target of the fixed
+    # depth then never decides who is served, and both arms have the one of PAPER_X
+    "s13_light": Plan("fanout", {16: (_lag("", 15.5), _arm("static_depth4", "sync", 15.5))}, {"1": (3971, 3972, 3973, 3974, 3975)}),
 }
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3

@@ -90,7 +90,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (901 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (911 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -169,7 +169,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 42 list files (144 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 44 list files (154 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 
@@ -269,6 +269,7 @@ MAIN = {
         F.format(40) + "_train_long450", P.format(40) + "_train_long450", "fanout_beta1_n40_sync_betatuned_train_long450",
         "fanout_lift_n40_sync_train_x12.6"]),
     "s13_stall": ("fanout", "03:00:00", [[3951, 3952, 3953]], [P.format(40) + "_stall20never", P.format(40) + "_stallfix_stall20never"]),
+    "s13_light": ("fanout", "02:00:00", [[3971, 3972, 3973, 3974, 3975]], [P.format(16), "fanout_static_depth4_n16_sync"]),
 }
 
 
@@ -289,11 +290,11 @@ def test_the_runs_of_the_main_stages(stage):
             assert order == sorted(order)
 
 
-def test_the_main_stages_the_articles_and_the_short_runs_are_168_runs_in_20_jobs(kit):  # noqa: F811
-    stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall", "s13_shorten_smoke"]
-    assert set(stages) == {*MAIN, "s13_cnn_fanout", "s13_shorten_smoke"} and sum(j.stage in stages for j in kc.read_stages()) == 20
+def test_the_main_stages_the_articles_and_the_short_runs_are_178_runs_in_21_jobs(kit):  # noqa: F811
+    stages = ["s13_trace", "s13_rtt200", "s13_cnn_fanout", "s13_mixed", "s13_steady", "s13_stall", "s13_shorten_smoke", "s13_light"]
+    assert set(stages) == {*MAIN, "s13_cnn_fanout", "s13_shorten_smoke"} and sum(j.stage in stages for j in kc.read_stages()) == 21
     r = kit()("preflight.py", "--split-rows", ROWS, *(word for stage in stages for word in ("--stage", stage)))
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (168 runs)"], r.stdout
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (178 runs)"], r.stdout
 
 
 def test_the_long_runs_of_a_seed_are_in_both_slots():
@@ -322,7 +323,8 @@ def test_the_settings_of_the_main_stages():
         "s13_steady": [(lag40, load | small | added), (lag40, load | small), (fair40, load | small | scale), None,
                        (lag40, load | added), (lag40, load), (fair40, load | scale), None,
                        (lag40, long | added), (lag40, long), (fair40, long), None],
-        "s13_stall": [(lag40, event), (lag40, event | {"controller.stall_repair"})]}
+        "s13_stall": [(lag40, event), (lag40, event | {"controller.stall_repair"})],
+        "s13_light": [("fanout_lag_n16_sync_cap20_s3301", set()), None]}     # the fixed depth: test_the_two_arms_at_light_load
 
     def settings(tag):
         return pf.flatten(crc.config_of_line(tag.split("_")[0], crc.line_of_tag(tag)[2]))
@@ -407,6 +409,40 @@ def test_the_runs_with_shortened_drafts(kit):  # noqa: F811
         assert new["controller.lag_rule_shorten_to_fit"] is True and new["simulation.seed"] == int(tag[-4:])
     r = kit()("preflight.py", "--split-rows", ROWS, "--stage", "s13_shorten_smoke")
     assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (2 runs)"], r.stdout
+
+
+def test_the_two_arms_at_light_load(tmp_path):
+    """The lag rule has the settings of its arm in s13_steady but for the load, and the fixed depth those of s12_depths_fanout but for the
+    load, the depth and the target. The two arms of a seed run side by side with the same clients, questions and window. A batch can hold
+    every request."""
+    def settings(tag):
+        return pf.flatten(crc.config_of_line("fanout", crc.line_of_tag(tag)[2]))
+
+    def other_keys(a, b):
+        return {key for key in a | b if a.get(key) != b.get(key)} - {"simulation.output_csv"}
+    lag, fixed = (settings(f"{head}_s3971") for head in MAIN["s13_light"][3])
+    load = {"simulation.num_clients", "simulation.population_n_max", "simulation.questions_per_client", "simulation.seed"}
+    target = {"simulation.min_interactivity_tps", "controller.min_interactivity_tps"}
+    assert other_keys(lag, settings("fanout_lag_n24_sync_cap20_s3941")) == load | target | {"dataset.num_questions"}
+    assert other_keys(fixed, settings("fanout_static_depth3_n40_sync_x5.04_s3751")) == load | target | {"controller.fixed_gamma"}
+    assert fixed["controller.fixed_gamma"] == 4 and fixed["verification_batching.scheduler"] == lag["verification_batching.scheduler"] == "capacity_knapsack"
+    assert {key.split(".")[0] for key in other_keys(lag, fixed)} == {"controller"}
+    assert lag["simulation.questions_per_client"] == 80 and lag["experiment.measurement_seconds"] == 120.0
+    assert 16 * (4 + 1) <= fixed["verification_batching.verify_token_budget"] and 16 <= fixed["verification_batching.max_batch_size"]
+    for a, b in zip(*_tags_of_slots("s13_light", 1), strict=True):
+        assert a.rsplit("_s", 1)[1] == b.rsplit("_s", 1)[1] and a.split("_")[1] != b.split("_")[1]
+
+
+@pytest.mark.parametrize("old, new, message", [
+    ("controller.fixed_gamma=4", "controller.fixed_gamma=3", "controller.fixed_gamma = 3, expected 4"),
+    ("_n16_sync_s3971", "_n16_sync_cap20_s3971", "is not a run of stage s13_light"),
+    ("--seeds 3971", "--seeds 3972", "simulation.seed = 3972, expected 3971"),
+    ("scheduler=capacity_knapsack", "scheduler=fcfs", "scheduler = 'fcfs', expected 'capacity_knapsack'")])
+def test_preflight_refuses_a_wrong_line_at_light_load(tmp_path, old, new, message):
+    assert _tags_of_slots("s13_light", 1)[1][0] == "fanout_static_depth4_n16_sync_s3971"     # the line that is changed
+    r = tk.run_preflight("--split-rows", ROWS, "--stage", "s13_light", "--lists-dir", str(
+        tk._lists_with(tmp_path, "s13_light_1B.txt", lambda line: line.replace(old, new))))
+    assert r.returncode == 1 and message in r.stdout, r.stdout
 
 
 def test_the_late_request_lies_inside_the_short_window():

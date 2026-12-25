@@ -107,3 +107,5 @@ s13_steady             5  fanout  06:00:00  go      s13_steady_5A.txt  s13_stead
 s13_stall              1  fanout  03:00:00  go      s13_stall_1A.txt  s13_stall_1B.txt
 # Two short runs of the batch rule that shortens drafts, side by side. check_shortened_run.py reads their package.
 s13_shorten_smoke      1  fanout  01:00:00  go      s13_shorten_smoke_1A.txt  s13_shorten_smoke_1B.txt
+# LIFT-RA and fixed depth 4 with 16 clients, five seeds.
+s13_light              1  fanout  02:00:00  go      s13_light_1A.txt  s13_light_1B.txt
