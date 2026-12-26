@@ -29,7 +29,7 @@ STATUS_PATHSPEC = ("--", ".", f":(exclude){RESULTS_DIR}")
 
 MODES = ("native", "fanout", "agreement")
 # Gate of a stage in stages.txt. open: submit_s8.sh STAGE; go: submit_s8.sh STAGE go, after a go message;
-# closed: the stage is not sent, and its lists are still checked. repack: the stage ran already and is only packed again, from the
+# closed: the stage ran already from an earlier commit or is not sent, and its lists are still checked. repack: the stage ran already and is only packed again, from the
 # worktree where it ran. Neither of the two is ever submitted.
 GATES = ("open", "go", "closed", "repack")
 REPACK = "repack"
@@ -267,6 +267,10 @@ def drawn_config(seed: int) -> str:
     return f"{DRAWN_FOLDER}/drawn_{seed}.yaml"
 
 
+# The added controller once more, in the job of its rivals: the word only gives its run another tag than in the stage where it ran first.
+BESIDE = "beside"
+
+
 def words_problem(arm: str, words: list[str]) -> str | None:
     """What is wrong with the combination of words in a tag, None if it is known. Of the parts of the controller a run has none, one
     alone, or a word of ADDED_WORDS."""
@@ -286,8 +290,32 @@ def words_problem(arm: str, words: list[str]) -> str | None:
     return None
 
 
-# Windowed fairness with a window of 60 s, an age weight of 0.1 and the scale of the word
-SCALES = {"betatuned1e6": 1000000.0, "betatuned3.5e5": 350000.0}
+# --- the settings of the rivals in the stages s15_* -------------------------------------------------------------------------------------
+# One setting for each family, the same in every condition. windowed_fairness: the scale. target_lift and wisp: the target rate.
+# fixed_depth: the depth and the target rate. After a change, run balanced_lists.py.
+ONE_SETTING = {
+    "windowed_fairness": 600000.0,
+    "target_lift": 6.885,
+    "wisp": 10.0,
+    "fixed_depth": (3, 4.0),
+}
+# Windowed fairness tuned for one load: the scale at each load of s15_steady.
+TUNED_SCALE = {
+    8: 400000.0,
+    16: 1250000.0,
+    40: 1000000.0,
+    64: 600000.0,
+}
+
+
+def scale_word(scale: float) -> str:
+    """The word for windowed fairness with a window of 60 s, an age weight of 0.1 and this scale."""
+    mantissa, _, exponent = f"{scale:.6e}".partition("e")
+    return "betatuned" if scale == 600000.0 else f"betatuned{mantissa.rstrip('0').rstrip('.')}e{int(exponent)}"
+
+
+# word -> scale. 1e6 and 3.5e5 belong to the stages s13_steady and s13_rtt200.
+SCALES = {scale_word(scale): scale for scale in sorted({1000000.0, 350000.0, ONE_SETTING["windowed_fairness"], *TUNED_SCALE.values()} - {600000.0})}
 
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
@@ -350,6 +378,7 @@ VARIANTS = {
     "cnn": lambda depth: dict(CNN_DATASET),
     "gsm8kset": lambda depth: {},
     DRAWN: lambda depth: {},   # its settings depend on the seed, see drawn_settings
+    BESIDE: lambda depth: {},
     **{word: lambda depth, settings=settings: dict(settings) for word, settings in (SWITCHES | CLIENT_WORDS | RUN_WORDS).items()},
     **{word: lambda depth, parts=parts: {key: value for part in parts for key, value in SWITCHES[part].items()}
        for word, parts in ADDED_WORDS.items()},
@@ -478,6 +507,12 @@ class Plan:
     job_seeds: dict[str, tuple[int, ...]]   # all runs of a seed are in one job
     short: bool = False                     # the short window of the first stages: 15 s warmup and 60 s
     order: tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]] | None = None
+    names: tuple[str, ...] = ()             # what each place of arms is, for the stages in which two places can hold the same arm
+
+    def places(self, n: int) -> list[int]:
+        """The places at a load whose arm is run. If two places hold the same arm, it is run once, for the first of them."""
+        arms = self.arms[n]
+        return [k for k, arm in enumerate(arms) if arm not in arms[:k]]
 
 
 # The stages that are planned with balanced_lists.py. A stage here also needs its jobs in stages.txt. After a change, run it.
@@ -558,6 +593,56 @@ PLANS |= {
     "s15_native_trace": Plan("native", {128: _native("natdyn510 cyc", 185.0)}, {str(job): (5070 + job,) for job in range(1, 6)}),
     "s15_native_steady": Plan("native", {n: _native("", 73.0) for n in (64, 128)}, {"1": (5081, 5082), "2": (5083, 5084), "3": (5085,)}),
 }
+
+# --- the added controller beside its rivals ----------------------------------------------------------------------------------------------------
+# Each rival has one setting. In s15_steady there is also windowed fairness tuned for the load; FCFS is in s15_own.
+RIVALS = ("windowed_fairness", "target_lift", "wisp", "fixed_depth", "fcfs")
+TUNED = "windowed_fairness_tuned"
+# The option of a rival for clients that join. WISP, a fixed depth and FCFS have none in the program.
+JOIN_OPTIONS = {"windowed_fairness": "joinwarm3s", "target_lift": "liftjoin"}
+
+
+def _rival(name: str, n: int, words: str, minutes: float) -> S12Arm:
+    """words: of the clients, the prompts and the window."""
+    join = JOIN_OPTIONS.get(name, "") if "dyn510" in words.split() else ""
+    if name in ("windowed_fairness", TUNED):
+        return _arm("beta1", f"sync {scale_word(TUNED_SCALE[n] if name == TUNED else ONE_SETTING[name])} {join} {words}", minutes)
+    if name == "fcfs":   # it has no setting: its depth is the largest of the depth set
+        return _arm("fcfs_depth4", f"sync {words}", minutes)
+    if name == "fixed_depth":
+        depth, x = ONE_SETTING[name]
+        return _arm(f"static_depth{depth}", f"sync {words}", minutes, x=x)
+    return _arm({"target_lift": "lift", "wisp": "wisp_stop"}[name], f"sync {join} {words}", minutes, x=ONE_SETTING[name])
+
+
+def _rival_stage(loads: dict[int, tuple[str, float]], job_seeds: dict[str, tuple[int, ...]], word: str = ADDED_WORD, rivals: tuple[str, ...] = RIVALS) -> Plan:
+    """loads: load -> (words of every run, planned minutes of a run). word: the word of the added controller, and others for it alone."""
+    return Plan("fanout", {n: (_lag(f"{word} {words}", minutes), *(_rival(name, n, words, minutes) for name in rivals)) for n, (words, minutes) in loads.items()},
+                job_seeds, names=("added_controller", *rivals))
+
+
+PLANS |= {
+    # the seeds, clients and prompts of s15_own
+    "s15_steady": _rival_stage({n: (words, minutes) for n, (words, minutes, _) in _OWN_LOADS.items()}, PLANS["s15_own"].job_seeds,
+                               word=f"{ADDED_WORD} {BESIDE}", rivals=(TUNED, "windowed_fairness", "target_lift", "wisp", "fixed_depth")),
+    "s15_rtt200": _rival_stage({32: ("rtt200", 20.0)}, {"1": (5021, 5022, 5023), "2": (5024, 5025)}),
+    # clients join and leave: 16, 48, 64, 24
+    "s15_trace": _rival_stage({64: ("dyn510", 68.0)}, {str(k): (5030 + k,) for k in range(1, 6)}, word=JOIN_WORD),
+    "s15_cnn": _rival_stage({64: ("cnn", 17.0)}, {"1": (5041,), "2": (5042,), "3": (5043,)}),
+    # the first five seeds of s15_mixed_own, with their clients and prompts
+    "s15_mixed": _rival_stage({64: (f"mixed {DRAWN} train long300", 56.0)}, {str(job): (5050 + job,) for job in range(1, 6)}, word=f"{ADDED_WORD} {BESIDE}"),
+}
+# Two stages with the same seeds on purpose: stage -> the stage that has all of its seeds, with the same clients and prompts.
+SAME_SEEDS = {"s15_steady": "s15_own", "s15_mixed": "s15_mixed_own"}
+
+
+def arm_names(stage: str, tag: str) -> list[str]:
+    """What a run of a stage with Plan.names is: two names if two places of the load hold the same arm."""
+    if stage not in PLANS or tag not in PLANNED_RUNS.get(stage, {}):
+        return []
+    plan, arm = PLANS[stage], PLANNED_RUNS[stage][tag][1]
+    return [name for name, other in zip(plan.names, plan.arms[int(TAG_RE.match(tag)["n"])]) if other == arm]
+
 
 # The longest slot of a job takes at most this share of the time limit of the job, by the planned minutes.
 LIMIT_SHARE = 2 / 3
@@ -790,10 +875,10 @@ AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": 
 
 def seeds_of_other_stages(stage: str) -> dict[int, str]:
     """Seed -> a stage that has it already, over all other stages with the same verifier. A stage without its tags in STAGE_TAGS has the
-    seeds 1, 2 and 3."""
+    seeds 1, 2 and 3. A stage of SAME_SEEDS and its partner do not count for each other."""
     out = dict.fromkeys((1, 2, 3), "the first stages")
     for other, tags in STAGE_TAGS.items():
-        if other != stage:
+        if other != stage and SAME_SEEDS.get(stage) != other and SAME_SEEDS.get(other) != stage:
             out |= {int(tag.rsplit("_s", 1)[1]): other for tag in tags if tag.startswith(f"{stage_mode(stage)}_")}
     return out
 

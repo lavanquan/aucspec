@@ -13,6 +13,7 @@ run side by side. The order keeps these rules:
 
 The order is found by a search that draws from random.Random(seed).random() only, so every version of Python finds the same one. If it
 keeps a rule of the first five not, no list is written. A stage whose runs are not compared can give its order by hand (kc.Plan.order).
+An arm that stands at two places of a load is run once (kc.Plan.places).
 
 It also writes the config files with the clients and prompts of a seed, scripts/s8/configs/drawn_<seed>.yaml, for the runs with the word
 kc.DRAWN.
@@ -81,7 +82,7 @@ def _long_runs_apart(plan: kc.Plan, block: Block) -> int:
 def broken_rules(plan: kc.Plan, jobs: dict[str, list[Block]]) -> list[str]:
     """The rules of the first five that an order does not keep."""
     found = []
-    everything = sorted((n, k) for n, arms in plan.arms.items() for k in range(len(arms)))
+    everything = sorted((n, k) for n in plan.arms for k in plan.places(n))
     in_a = dict.fromkeys(everything, 0)
     longest = max(arm.minutes for arms in plan.arms.values() for arm in arms)
     for job, blocks in jobs.items():
@@ -139,7 +140,7 @@ def balanced_order(plan: kc.Plan, search_seed: int = 1) -> dict[str, list[Block]
 
     def below(k: int) -> int:
         return int(draw() * k)
-    runs = [(n, k) for n, arms in plan.arms.items() for k in range(len(arms))]
+    runs = [(n, k) for n in plan.arms for k in plan.places(n)]
     seeds = sum(map(len, plan.job_seeds.values()))
     longest = max(arm.minutes for arms in plan.arms.values() for arm in arms)
     best: tuple[float, dict[str, list[Block]]] | None = None

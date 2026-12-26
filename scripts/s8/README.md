@@ -1,8 +1,118 @@
 # s8 runs: launch kit
 
-This branch, `s15-full`, has three stages with 130 runs in 12 jobs: `s15_own`, `s15_mixed_own` and `s15_native_trace`. **Please run them
-from the commit that the message names, and only after a go message.** Everything after the first section is the README of earlier
-branches, kept for their stages. Please leave the worktrees of earlier branches as they are.
+This branch, `s15-full`, has two groups of stages. This commit adds the second one, five stages with 223 runs in 20 jobs: `s15_steady`,
+`s15_rtt200`, `s15_trace`, `s15_cnn` and `s15_mixed`. **Please run them from the commit that the message names, and only after a go
+message.** The later sections are for the three stages of the first group, which have an earlier commit and a worktree of their
+own. Please leave that worktree, and those of earlier branches, as they are. In this commit the stages of `s13` and of the first
+group are closed: `submit_s8.sh` refuses them, so that nothing runs twice.
+
+## Five stages from one commit
+
+Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
+jobs of another branch. All jobs may run at the same time, in any order.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+```bash
+cd <main clone>
+git fetch origin
+git worktree add <new worktree> <commit named in the message>
+export AUCSPEC_REPO=<new worktree>
+export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started again by itself
+cd "$AUCSPEC_REPO"
+git rev-parse --short=7 HEAD     # must print the commit named in the message
+git status --short               # must print nothing
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (1284 runs)
+```
+
+If the last command prints another last line, please stop and send the output. In every later shell, first repeat the lines with `export`
+and `cd "$AUCSPEC_REPO"`.
+
+### 2. Submit
+
+```bash
+bash scripts/s8/submit_s8.sh s15_steady go    # PREFLIGHT OK (115 runs), then 5 jobs, about 3.7 h each
+bash scripts/s8/submit_s8.sh s15_rtt200 go    # PREFLIGHT OK (30 runs), then 2 jobs, about 3 h and 2 h
+bash scripts/s8/submit_s8.sh s15_trace go     # PREFLIGHT OK (30 runs), then 5 jobs, about 3.4 h each
+bash scripts/s8/submit_s8.sh s15_cnn go       # PREFLIGHT OK (18 runs), then 3 jobs, about 0.9 h each
+bash scripts/s8/submit_s8.sh s15_mixed go     # PREFLIGHT OK (30 runs), then 5 jobs, about 2.8 h each
+```
+
+Each stage is submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
+names it and submits nothing. Submit each stage once. If a check fails, please send the output. `s15_cnn` reads the articles that
+the stage `s13_cnn_fanout` used, from the same cache.
+
+When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
+last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, see section 5. Please do not change or update this worktree before
+its stages are packed: all runs of a stage must have the same commit.
+
+### 3. Check and pack one stage, only after all jobs of this stage have ended
+
+`<population file>` is the full path of `population_128_clients.csv`, as for the earlier stages.
+
+```bash
+st=<stage>
+P=results/s8/packages
+mkdir -p "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P" --population <population file>
+```
+
+The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
+another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason in its
+`sanity.txt`. The packing then ends with exit code 1. If it says `tarball exists, not overwritten`, the stage was packed before: please
+pack it again with `--dest results/s8/packages_repeat` and send both packages. A line that begins with `!!` names a run that could only be
+packed in part. The other runs are packed all the same: please send the package, and keep the raw files.
+
+### 4. What to send back, for each stage
+
+From the folder `P` of section 3, unopened: `s8_<stage>_all.tar.gz`, `s8_<stage>_all.tar.gz.sha256` and `s8_<stage>_overlap.txt`. Also
+the job output files `results/s8/<stage>/jobs/*.out`. A stage can be sent alone as soon as it is packed. Please keep
+the raw files in `results/s8/<stage>/runs/`, and please do not quote numbers from any file or log in chat.
+
+### 5. If a job dies
+
+This is for a job that has ended and whose `.out` file has no line `=== SEQ_SLOTS_S8_DONE ===`. **Please do not submit it again before
+an answer.** The steps are those of the section "If a job dies" further below, in the README of `s12-pilot`; its sections 3 and 4 are
+the sections 3 and 4 here.
+
+### 6. The runs
+
+All runs: fan-out verifier, 96 new tokens, a token budget of 100, at most 32 requests per batch, depth set 0 to 4, `wait_for_all_drafts`
+on, and a warmup of 30 s. All arms of a seed run in the same job.
+
+| Stage | Jobs | Seeds | Clients | Window | Arms |
+|---|---|---|---|---|---|
+| `s15_steady` | 5 | 5011 to 5015 | 8, 16, 40, 64 | 120 s | the lag rule with the added parts, windowed fairness at two scales, Target-LIFT, WISP-S, a fixed depth of 3 |
+| `s15_rtt200` | 2 | 5021 to 5025 | 32 | 120 s | the lag rule with the added parts, windowed fairness, Target-LIFT, WISP-S, a fixed depth of 3, FCFS at depth 4 |
+| `s15_trace` | 5 | 5031 to 5035 | 16, 48, 64, 24 in turn | 480 s | the same six |
+| `s15_cnn` | 3 | 5041 to 5043 | 64 | 120 s | the same six |
+| `s15_mixed` | 5 | 5051 to 5055 | 64 | 270 s | the same six |
+
+| Word in a tag | Meaning |
+|---|---|
+| `add-k0.3half-first-stallfix-ratio` | the lag rule with four added parts, each named in the word. `SWITCHES` in `s8_common.py` has their settings |
+| `add-k0.3half-first-shared-stallfix-ratio` | the four parts and `shared`: a client that joins starts with the acceptance measured over all clients |
+| `beside` | no setting: the run has the settings of a run of the first group, in the job of the other arms |
+| `betatuned` and a number | windowed fairness at this scale, with a window of 60 s; `betatuned` alone is a scale of 6e5 |
+| `drawn` | round trips, fixed delays, drafting speeds and questions drawn by the seed, as in the first group |
+| `cnn` | prompts of CNN/DailyMail |
+| `dyn510`, `joinwarm3s`, `liftjoin` | clients join and leave during the run; the rule for clients that join, of windowed fairness and of Target-LIFT |
+| `rtt200` | every client has a round trip of 200 ms |
+| `mixed` | the first half of the clients drafts twice as fast, the second half at half the speed |
+| `train`, `long300` | the long question list of 116 per client from the train split; a run of 300 s |
+
+**One run for two arms.** With 64 clients the two scales of windowed fairness are equal, and the run is made once. `arm_names` in
+`sanity.txt` then has both names.
+
+## README of the first group of stages
+
+This section and the next one are for the first group, which has an earlier commit of the branch `s15-full` and a worktree of its own.
+There, "this commit" means that one, and the count of its setup check holds in its own worktree only. In the later commit its three stages
+are closed.
+
+It has three stages with 130 runs in 12 jobs: `s15_own`, `s15_mixed_own` and `s15_native_trace`. **Please run them
+from the commit that the message names, and only after a go message.**
 
 ## Three stages from one commit
 
@@ -102,13 +212,15 @@ other runs have the clients of the population file and the usual questions.
 
 ### 7. For a change of the kit
 
-After a change of an arm or a setting in `s8_common.py`, run `balanced_lists.py` and commit: it writes the lists and the config files
-`drawn_<seed>.yaml`. The stage `s15_native_steady` is closed: its lists are checked, and `submit_s8.sh` refuses it.
+The settings of the rivals are in `ONE_SETTING` and `TUNED_SCALE` of `s8_common.py`. After a change of an arm or a setting there, run
+`balanced_lists.py` and commit: it writes the lists and the config files `drawn_<seed>.yaml`. The stage `s15_native_steady` is closed: its lists are checked, and `submit_s8.sh` refuses it.
 
 ## README of the branch `s13-wait`
 
 The next section is for the branch `s13-wait`, with a worktree of its own. There, "this branch" and "this commit" mean `s13-wait`. On the
-branch `s15-full` the stages `s13_mixed`, `s13_shorten_smoke` and `s13_light` are closed: `submit_s8.sh` refuses them.
+branch `s15-full` all of these stages are closed, with the two of the earlier commit: `s13_fanout_smoke`, `s13_cnn_smoke`,
+`s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`, `s13_steady`, `s13_shorten_smoke` and `s13_light`.
+`submit_s8.sh` refuses them.
 
 This branch, `s13-wait`, has eight stages with 178 runs in 21 jobs: `s13_stall`, `s13_trace`, `s13_rtt200`, `s13_cnn_fanout`, `s13_mixed`,
 `s13_steady`, `s13_shorten_smoke` and `s13_light`. **Each is sent on its own: run only the stages that the message names, from the commit that it

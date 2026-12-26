@@ -47,8 +47,9 @@ OUTCOME_WORDS = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepte
                  "questions_completed", "tokens_per", "throughput", "latency")
 # Stages with gate repack: they ran already, and are only packed again, from the worktree where they ran.
 PACKED_AGAIN = ("wisp_fanout_grid", "wisp_native_rest")
-# Stages that are not sent
-CLOSED = ("s13_mixed", "s13_shorten_smoke", "s13_light", "s15_native_steady")
+# Stages that ran already from an earlier commit, and stages that are not sent
+RAN = ("s13_fanout_smoke", "s13_cnn_smoke", "s13_cnn_fanout", "s13_trace", "s13_rtt200", "s13_steady", "s13_stall", "s15_own", "s15_mixed_own", "s15_native_trace")
+CLOSED = (*RAN, "s13_mixed", "s13_shorten_smoke", "s13_light", "s15_native_steady")
 
 
 def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -61,7 +62,8 @@ def run_preflight(*args: str, env: dict | None = None) -> subprocess.CompletedPr
 # Preflight leaves out a stage with a part that the program does not read
 S13_RUNS = {"s13_fanout_smoke": 4, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50,
             "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6, "s13_shorten_smoke": 2, "s13_light": 10}
-S15_RUNS = {"s15_own": 100, "s15_mixed_own": 20, "s15_native_trace": 10, "s15_native_steady": 20}
+S15_RUNS = {"s15_own": 100, "s15_mixed_own": 20, "s15_native_trace": 10, "s15_native_steady": 20,
+            "s15_steady": 115, "s15_rtt200": 30, "s15_trace": 30, "s15_cnn": 18, "s15_mixed": 30}
 WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
     {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
@@ -79,14 +81,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count, and so are those that the program cannot run yet."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 150} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 373} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
     """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 150} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 373} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -116,7 +118,7 @@ def test_shipped_lists_follow_the_stage_table():
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 150
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 373
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -1065,6 +1067,9 @@ def test_values_of_the_words():
             "shorten": {"controller.lag_rule_shorten_to_fit": True}, "natratio": native, "k0.15half": slow, "k0.6half": fast, "drawn": {},
             "add-k0.15half-first-stallfix-ratio": slow | first | repair | profile, "add-k0.6half-first-stallfix-ratio": fast | first | repair | profile,
             "add-k0.3half-first-shared-stallfix-natratio": form | first | shared | repair | native,
+            "beside": {},
+            "betatuned4e5": {"controller.beta_fair_scale": 4e5, "controller.beta_fair_rate_window_ms": 60000.0, "controller.beta_fair_alpha_age": 0.1},
+            "betatuned1.25e6": {"controller.beta_fair_scale": 1.25e6, "controller.beta_fair_rate_window_ms": 60000.0, "controller.beta_fair_alpha_age": 0.1},
             "add-k0.3half-first-stallfix-ratio": form | first | repair | profile,
             "add-k0.3half-stallfix-ratio": form | repair | profile,
             "add-k0.3half-first-shared-stallfix-ratio": form | first | shared | repair | profile,
@@ -2056,6 +2061,30 @@ def test_package_reduces_and_seals(tmp_path, capsys):
     assert out[0] == f"{tag} packaged exit=0"
     assert out[1].startswith(f"wrote {tarball} sha256=")
     assert len(out) == 2
+
+
+def _questions(finished: int, rounds_of_the_next: int) -> pd.DataFrame:
+    """The rounds of one client: `finished` questions of 5 rounds each, with 96 tokens at the end, and the first rounds of the next one. As in the
+    program, round_id begins at 0 again with each question. The rows are not in the order of time."""
+    rows, t = [], 0.0
+    for question in range(finished + (rounds_of_the_next > 0)):
+        for k in range(5 if question < finished else rounds_of_the_next):
+            t += 100.0
+            rows.append({"client_id": 0, "sample_id": f"q{question}", "round_id": k, "generated_for_sample": 96 if k == 4 else 20 * (k + 1), "max_new_tokens": 96,
+                         "reached_eos": False, "client_receive_ms": t, "in_measurement_window": True, "experiment_measurement_end_ms": 5000.0})
+    return pd.DataFrame(rows).sample(frac=1.0, random_state=1)
+
+
+@pytest.mark.parametrize("finished, rounds_of_the_next, ran_out", [(3, 0, 1), (2, 1, 0), (2, 4, 0), (2, 0, 0), (1, 3, 0)])
+def test_a_client_ran_out_only_after_the_end_of_its_last_question(finished, rounds_of_the_next, ran_out):
+    """Of three questions. A client that is still at the last one has work, also when an earlier question had more rounds."""
+    assert pr.run_out_counts(_questions(finished, rounds_of_the_next), 1, 3) == (ran_out, 0)
+
+
+def test_a_last_question_that_ends_early_counts_as_finished():
+    df = _questions(2, 2)
+    df.loc[(df["sample_id"] == "q2") & (df["round_id"] == 1), "reached_eos"] = True
+    assert pr.run_out_counts(df, 1, 3) == (1, 0)
 
 
 def test_sanity_is_layout_only(tmp_path):

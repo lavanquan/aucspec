@@ -496,11 +496,11 @@ def _bool(series: pd.Series) -> pd.Series:
 
 
 def run_out_counts(df: pd.DataFrame, n: int, qpc: int) -> tuple[int, int]:
-    """(clients whose catalog block ran out, clients whose last in-window
+    """(clients that finished the last question of their catalog block, clients whose last in-window
     receive is more than 5 s before the window end or who have none)."""
     ran_out = 0
     for _, g in df.groupby("client_id"):
-        g = g.sort_values("round_id")
+        g = g.sort_values("client_receive_ms", kind="stable")   # not round_id, which begins at 0 again with each question
         last = g.iloc[-1]
         finished = str(last["reached_eos"]).lower() in ("true", "1") or \
             int(last["generated_for_sample"]) >= int(last["max_new_tokens"])
@@ -794,6 +794,9 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
         "node": meta.get("node", "missing"),
         "companion_runs": ",".join(companions(outdir, meta)) or "none",
     }
+    names = kc.arm_names(stage, tag)
+    if names:   # two names if two arms of the stage have the same settings at this load: the run is made once, for both
+        fields["arm_names"] = ",".join(names)
     tail = {"pandas_version": pd.__version__, "packager_sha256": PACKAGER_SHA256}   # after every key of the old format
     problems = commit_problems(tag, commits) if commits else []
     for name in (f"{tag}.log", f"{tag}.meta"):

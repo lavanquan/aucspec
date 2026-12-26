@@ -27,7 +27,7 @@ For every line of every list in scripts/s8/stages.txt:
   (s8_common.SWITCHES) alone, or a word of the added controller; and a run of
   450 s only with the long question list.
 * a stage in PLANS or CNN_STAGES has seeds that no other stage with the same
-  verifier has.
+  verifier has. A stage in SAME_SEEDS has only seeds of its partner.
 * a run with the word drawn has the clients and the prompts of its seed
   (s8_common.drawn_settings), every key with exactly that value.
 * a stage with the words in PROGRAM_WORDS needs a program that reads their
@@ -398,6 +398,11 @@ class Preflight:
         for seed in sorted(seed for seeds in kc.JOB_SEEDS[stage].values() for seed in seeds):
             if seed in used:
                 self.problems.add(stage, f"seed {seed} was used before, in {used[seed]}")
+        partner = kc.SAME_SEEDS.get(stage)
+        if partner:
+            own, other = ({seed for seeds in kc.JOB_SEEDS[name].values() for seed in seeds} for name in (stage, partner))
+            for seed in sorted(own - other):
+                self.problems.add(stage, f"seed {seed} is not a seed of {partner}, whose clients and prompts this stage has")
 
     def check_time_limits(self, stage: str, jobs: list) -> None:
         """The planned time of the longest slot of a job is at most LIMIT_SHARE of its limit."""
@@ -495,7 +500,7 @@ class Preflight:
                 and word not in kc.CNN_WORDS
                 and word not in kc.PROGRAM_WORDS
                 and word not in kc.RUN_WORDS
-                and word != kc.DRAWN
+                and word not in (kc.DRAWN, kc.BESIDE)
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return

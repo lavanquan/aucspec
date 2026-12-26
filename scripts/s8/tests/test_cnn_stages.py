@@ -130,8 +130,8 @@ def test_the_runs_of_both_stages(full):
         assert len(lines) in (4, 5, 6) and all(_tag(line).endswith(f"_s400{job}") for line in lines)
     assert all(len(runs[job, "A"] + runs[job, "B"]) == 10 for job in "12345")
     jobs = {(j.stage, j.job): (j.mode, j.time, j.gate) for j in kc.read_stages() if j.stage in (SMOKE, EVAL)}
-    assert jobs == {(SMOKE, "1"): ("fanout", "03:00:00", "go"),
-                    **{(EVAL, str(job)): ("fanout", "05:00:00", "go") for job in range(1, 6)}}
+    assert jobs == {(SMOKE, "1"): ("fanout", "03:00:00", "closed"),
+                    **{(EVAL, str(job)): ("fanout", "05:00:00", "closed") for job in range(1, 6)}}
 
 
 def test_the_order_within_a_job(full):
@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1061 runs)"], r.stdout   # 720 + 13 + 178 + 150
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1284 runs)"], r.stdout   # 720 + 13 + 178 + 373
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -261,7 +261,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (730 runs)", r.stdout   # s13_light needs no new part
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
-                               kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady")]
+                               kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady", "s15_steady", "s15_rtt200", "s15_trace", "s15_cnn", "s15_mixed")]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -297,28 +297,31 @@ def submit(tmp_path):
     return run
 
 
+SENT = "s15_cnn"   # a stage with the gate go, in three jobs
+
+
 def test_submit_from_a_clean_worktree(submit):
-    r = submit(SMOKE)
+    r = submit(SENT)
     assert r.returncode == 2 and "only after a go message" in r.stderr and submit.sent() == 0
     for number in (1, 2):   # the output of the first submission under results/s8 does not count as a change
-        r = submit(SMOKE, "go")
-        assert r.returncode == 0 and "PREFLIGHT OK (9 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
-        assert submit.sent() == number
-        (submit.repo / f"results/s8/{SMOKE}/jobs/s13_cnn_smoke_1_7.out").write_text("x", encoding="utf-8")
+        r = submit(SENT, "go")
+        assert r.returncode == 0 and "PREFLIGHT OK (18 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
+        assert submit.sent() == 3 * number
+        (submit.repo / f"results/s8/{SENT}/jobs/s15_cnn_1_7.out").write_text("x", encoding="utf-8")
 
 
 def test_submit_sends_nothing_with_a_program_without_the_added_parts(submit):
     for path in (submit.repo / "legacy/src/edge_specsim").glob("*.py"):
         path.write_text(path.read_text(encoding="utf-8").replace('"lag_rule_first_requests"', '"forgotten"'), encoding="utf-8")
     submit.git("commit", "-q", "-a", "-m", "older program")
-    for stage in (SMOKE, EVAL):
+    for stage in (SENT, "s15_trace"):
         r = submit(stage, "go")
         assert r.returncode == 1 and "does not read lag_rule_first_requests" in r.stdout and "nothing submitted" in r.stderr
     assert submit.sent() == 0
 
 
 @pytest.mark.parametrize("path, tracked", [
-    ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s13_cnn_smoke_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
+    ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s15_cnn_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
     ("configs/capacity_frontier_v2_screen.yaml", True), ("scripts/s8/new_module.py", False), ("legacy/src/edge_specsim/new_module.py", False),
     ("notes.txt", False), ("scripts/new_script.sh", False), ("new_folder/results/x.csv", False)])
 def test_submit_refuses_a_changed_worktree(submit, path, tracked):
@@ -326,43 +329,43 @@ def test_submit_refuses_a_changed_worktree(submit, path, tracked):
     (submit.repo / path).parent.mkdir(parents=True, exist_ok=True)
     with (submit.repo / path).open("a", encoding="utf-8") as handle:
         handle.write("# a comment\n")
-    r = submit(SMOKE, "go")
+    r = submit(SENT, "go")
     assert r.returncode == 1 and path in r.stderr and "nothing submitted" in r.stderr and submit.sent() == 0, r.stderr
     assert "PREFLIGHT" not in r.stdout   # refused before the long check
     if tracked:
         submit.git("add", path)          # staged is not committed
-        assert submit(SMOKE, "go").returncode == 1 and submit.sent() == 0
+        assert submit(SENT, "go").returncode == 1 and submit.sent() == 0
     submit.git("add", path)
     submit.git("commit", "-q", "-m", "change")
-    r = submit(SMOKE, "go")
-    assert r.returncode == 0 and submit.sent() == 1, r.stdout + r.stderr
+    r = submit(SENT, "go")
+    assert r.returncode == 0 and submit.sent() == 3, r.stdout + r.stderr
 
 
 def test_submit_refuses_a_missing_file_and_a_folder_without_git(submit):
     (submit.repo / "scripts/s8/fit_price.py").unlink()
-    r = submit(SMOKE, "go")
+    r = submit(SENT, "go")
     assert r.returncode == 1 and "scripts/s8/fit_price.py" in r.stderr and submit.sent() == 0
     shutil.rmtree(submit.repo / ".git")
-    r = submit(SMOKE, "go")
+    r = submit(SENT, "go")
     assert r.returncode == 1 and "git status failed" in r.stderr and submit.sent() == 0
 
 
 def test_submit_lets_new_files_in_results_pass(submit):
     """The runs do not read them. Outside results/s8 they are named, because the packages then record tree_clean=no."""
-    (submit.repo / f"results/s8/{SMOKE}").mkdir(parents=True)
-    (submit.repo / f"results/s8/{SMOKE}/x.csv").write_text("x", encoding="utf-8")
-    r = submit(SMOKE, "go")
-    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
+    (submit.repo / f"results/s8/{SENT}").mkdir(parents=True)
+    (submit.repo / f"results/s8/{SENT}/x.csv").write_text("x", encoding="utf-8")
+    r = submit(SENT, "go")
+    assert r.returncode == 0 and submit.sent() == 3 and r.stderr == "", r.stderr
     (submit.repo / "results/other.csv").write_text("x", encoding="utf-8")
-    r = submit(SMOKE, "go")
-    assert r.returncode == 0 and submit.sent() == 2 and "results/other.csv" in r.stderr and "tree_clean=no" in r.stderr
+    r = submit(SENT, "go")
+    assert r.returncode == 0 and submit.sent() == 6 and "results/other.csv" in r.stderr and "tree_clean=no" in r.stderr
 
 
 def test_submit_does_not_count_ignored_files(submit):
     (submit.repo / "scripts/__pycache__").mkdir(exist_ok=True)
     (submit.repo / "scripts/__pycache__/x.pyc").write_bytes(b"x")
-    r = submit(SMOKE, "go")
-    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
+    r = submit(SENT, "go")
+    assert r.returncode == 0 and submit.sent() == 3 and r.stderr == "", r.stderr
 
 
 def test_the_older_stages_are_submitted_as_before(submit):

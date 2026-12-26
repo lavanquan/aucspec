@@ -4,7 +4,7 @@
 # (seq_slots_s8.sh). Stages marked "go" are submitted only with the word go, after a go message.
 # Stages marked "repack" ran already and are only packed again: they are never submitted.
 # Runs preflight.py on the stage first and submits nothing if it fails.
-# Stages marked "closed" are not sent: they are never submitted.
+# Stages marked "closed" ran already from an earlier commit, or are not sent: they are never submitted.
 # A stage s13_* or s15_* is submitted only from a committed state: nothing is submitted if a tracked file is changed, or if there is an
 # untracked file outside results/. Files that git ignores do not count.
 # --dependency=singleton: a job waits until every earlier job of the same name (stage and job number) has

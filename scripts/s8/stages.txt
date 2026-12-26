@@ -1,7 +1,7 @@
 # Jobs of each stage, read by submit_s8.sh, preflight.py and package_runs.py.
 # One sbatch job per row: 8 GCDs, list A on GCDs 0-3, list B on GCDs 4-7.
 # gate: open = submit_s8.sh STAGE; go = submit_s8.sh STAGE go (only after a go message);
-#       closed = not sent: submit_s8.sh refuses it, its lists are still checked;
+#       closed = ran already from an earlier commit, or is not sent: submit_s8.sh refuses it, its lists are still checked;
 #       repack = ran already, only packed again from the worktree where it ran (README, Pack again, no run).
 # stage           job  mode       time      gate  listA                   listB
 smoke             1    native     01:30:00  open  smoke_1A.txt            -
@@ -83,46 +83,67 @@ s12_limits_native64    1  native  07:00:00  go      s12_limits_native64_1A.txt  
 s12_limits_native64    2  native  07:00:00  go      s12_limits_native64_2A.txt  s12_limits_native64_2B.txt
 s12_limits_native64    3  native  07:00:00  go      s12_limits_native64_3A.txt  s12_limits_native64_3B.txt
 # Short runs of the parts that were added to the lag rule, and of other clients (balanced_lists.py).
-s13_fanout_smoke       1  fanout  02:00:00  go      s13_fanout_smoke_1A.txt  s13_fanout_smoke_1B.txt
+s13_fanout_smoke       1  fanout  02:00:00  closed  s13_fanout_smoke_1A.txt  s13_fanout_smoke_1B.txt
 # CNN/DailyMail under the fan-out verifier (cnn_lists.py). The first stage also has four runs with GSM8K, to compare the batch times.
-s13_cnn_smoke          1  fanout  03:00:00  go      s13_cnn_smoke_1A.txt    s13_cnn_smoke_1B.txt
-s13_cnn_fanout         1  fanout  05:00:00  go      s13_cnn_fanout_1A.txt   s13_cnn_fanout_1B.txt
-s13_cnn_fanout         2  fanout  05:00:00  go      s13_cnn_fanout_2A.txt   s13_cnn_fanout_2B.txt
-s13_cnn_fanout         3  fanout  05:00:00  go      s13_cnn_fanout_3A.txt   s13_cnn_fanout_3B.txt
-s13_cnn_fanout         4  fanout  05:00:00  go      s13_cnn_fanout_4A.txt   s13_cnn_fanout_4B.txt
-s13_cnn_fanout         5  fanout  05:00:00  go      s13_cnn_fanout_5A.txt   s13_cnn_fanout_5B.txt
+s13_cnn_smoke          1  fanout  03:00:00  closed  s13_cnn_smoke_1A.txt    s13_cnn_smoke_1B.txt
+s13_cnn_fanout         1  fanout  05:00:00  closed  s13_cnn_fanout_1A.txt   s13_cnn_fanout_1B.txt
+s13_cnn_fanout         2  fanout  05:00:00  closed  s13_cnn_fanout_2A.txt   s13_cnn_fanout_2B.txt
+s13_cnn_fanout         3  fanout  05:00:00  closed  s13_cnn_fanout_3A.txt   s13_cnn_fanout_3B.txt
+s13_cnn_fanout         4  fanout  05:00:00  closed  s13_cnn_fanout_4A.txt   s13_cnn_fanout_4B.txt
+s13_cnn_fanout         5  fanout  05:00:00  closed  s13_cnn_fanout_5A.txt   s13_cnn_fanout_5B.txt
 # The added controller and its rivals, one stage per question (balanced_lists.py).
-s13_trace              1  fanout  04:00:00  go      s13_trace_1A.txt  s13_trace_1B.txt
-s13_trace              2  fanout  04:00:00  go      s13_trace_2A.txt  s13_trace_2B.txt
-s13_trace              3  fanout  04:00:00  go      s13_trace_3A.txt  s13_trace_3B.txt
-s13_trace              4  fanout  04:00:00  go      s13_trace_4A.txt  s13_trace_4B.txt
-s13_trace              5  fanout  04:00:00  go      s13_trace_5A.txt  s13_trace_5B.txt
-s13_rtt200             1  fanout  04:00:00  go      s13_rtt200_1A.txt  s13_rtt200_1B.txt
-s13_rtt200             2  fanout  04:00:00  go      s13_rtt200_2A.txt  s13_rtt200_2B.txt
+s13_trace              1  fanout  04:00:00  closed  s13_trace_1A.txt  s13_trace_1B.txt
+s13_trace              2  fanout  04:00:00  closed  s13_trace_2A.txt  s13_trace_2B.txt
+s13_trace              3  fanout  04:00:00  closed  s13_trace_3A.txt  s13_trace_3B.txt
+s13_trace              4  fanout  04:00:00  closed  s13_trace_4A.txt  s13_trace_4B.txt
+s13_trace              5  fanout  04:00:00  closed  s13_trace_5A.txt  s13_trace_5B.txt
+s13_rtt200             1  fanout  04:00:00  closed  s13_rtt200_1A.txt  s13_rtt200_1B.txt
+s13_rtt200             2  fanout  04:00:00  closed  s13_rtt200_2A.txt  s13_rtt200_2B.txt
 s13_mixed              1  fanout  07:00:00  closed  s13_mixed_1A.txt  s13_mixed_1B.txt
-s13_steady             1  fanout  06:00:00  go      s13_steady_1A.txt  s13_steady_1B.txt
-s13_steady             2  fanout  06:00:00  go      s13_steady_2A.txt  s13_steady_2B.txt
-s13_steady             3  fanout  06:00:00  go      s13_steady_3A.txt  s13_steady_3B.txt
-s13_steady             4  fanout  06:00:00  go      s13_steady_4A.txt  s13_steady_4B.txt
-s13_steady             5  fanout  06:00:00  go      s13_steady_5A.txt  s13_steady_5B.txt
-s13_stall              1  fanout  03:00:00  go      s13_stall_1A.txt  s13_stall_1B.txt
+s13_steady             1  fanout  06:00:00  closed  s13_steady_1A.txt  s13_steady_1B.txt
+s13_steady             2  fanout  06:00:00  closed  s13_steady_2A.txt  s13_steady_2B.txt
+s13_steady             3  fanout  06:00:00  closed  s13_steady_3A.txt  s13_steady_3B.txt
+s13_steady             4  fanout  06:00:00  closed  s13_steady_4A.txt  s13_steady_4B.txt
+s13_steady             5  fanout  06:00:00  closed  s13_steady_5A.txt  s13_steady_5B.txt
+s13_stall              1  fanout  03:00:00  closed  s13_stall_1A.txt  s13_stall_1B.txt
 # Two short runs of the batch rule that shortens drafts, side by side. check_shortened_run.py reads their package.
 s13_shorten_smoke      1  fanout  01:00:00  closed  s13_shorten_smoke_1A.txt  s13_shorten_smoke_1B.txt
 # LIFT-RA and fixed depth 4 with 16 clients, five seeds.
 s13_light              1  fanout  02:00:00  closed  s13_light_1A.txt  s13_light_1B.txt
 # The added controller and its base form (balanced_lists.py). s15_mixed_own takes the place of s13_mixed.
-s15_own                1  fanout  06:00:00  go      s15_own_1A.txt  s15_own_1B.txt
-s15_own                2  fanout  06:00:00  go      s15_own_2A.txt  s15_own_2B.txt
-s15_own                3  fanout  06:00:00  go      s15_own_3A.txt  s15_own_3B.txt
-s15_own                4  fanout  06:00:00  go      s15_own_4A.txt  s15_own_4B.txt
-s15_own                5  fanout  06:00:00  go      s15_own_5A.txt  s15_own_5B.txt
-s15_mixed_own          1  fanout  07:30:00  go      s15_mixed_own_1A.txt  s15_mixed_own_1B.txt
-s15_mixed_own          2  fanout  07:30:00  go      s15_mixed_own_2A.txt  s15_mixed_own_2B.txt
-s15_native_trace       1  native  05:30:00  go      s15_native_trace_1A.txt  s15_native_trace_1B.txt
-s15_native_trace       2  native  05:30:00  go      s15_native_trace_2A.txt  s15_native_trace_2B.txt
-s15_native_trace       3  native  05:30:00  go      s15_native_trace_3A.txt  s15_native_trace_3B.txt
-s15_native_trace       4  native  05:30:00  go      s15_native_trace_4A.txt  s15_native_trace_4B.txt
-s15_native_trace       5  native  05:30:00  go      s15_native_trace_5A.txt  s15_native_trace_5B.txt
+s15_own                1  fanout  06:00:00  closed  s15_own_1A.txt  s15_own_1B.txt
+s15_own                2  fanout  06:00:00  closed  s15_own_2A.txt  s15_own_2B.txt
+s15_own                3  fanout  06:00:00  closed  s15_own_3A.txt  s15_own_3B.txt
+s15_own                4  fanout  06:00:00  closed  s15_own_4A.txt  s15_own_4B.txt
+s15_own                5  fanout  06:00:00  closed  s15_own_5A.txt  s15_own_5B.txt
+s15_mixed_own          1  fanout  07:30:00  closed  s15_mixed_own_1A.txt  s15_mixed_own_1B.txt
+s15_mixed_own          2  fanout  07:30:00  closed  s15_mixed_own_2A.txt  s15_mixed_own_2B.txt
+s15_native_trace       1  native  05:30:00  closed  s15_native_trace_1A.txt  s15_native_trace_1B.txt
+s15_native_trace       2  native  05:30:00  closed  s15_native_trace_2A.txt  s15_native_trace_2B.txt
+s15_native_trace       3  native  05:30:00  closed  s15_native_trace_3A.txt  s15_native_trace_3B.txt
+s15_native_trace       4  native  05:30:00  closed  s15_native_trace_4A.txt  s15_native_trace_4B.txt
+s15_native_trace       5  native  05:30:00  closed  s15_native_trace_5A.txt  s15_native_trace_5B.txt
 s15_native_steady      1  native  07:30:00  closed  s15_native_steady_1A.txt  s15_native_steady_1B.txt
 s15_native_steady      2  native  07:30:00  closed  s15_native_steady_2A.txt  s15_native_steady_2B.txt
 s15_native_steady      3  native  07:30:00  closed  s15_native_steady_3A.txt  s15_native_steady_3B.txt
+# The added controller beside its rivals with one setting each. s15_steady and s15_mixed have seeds of s15_own and s15_mixed_own.
+s15_steady             1  fanout  06:00:00  go      s15_steady_1A.txt  s15_steady_1B.txt
+s15_steady             2  fanout  06:00:00  go      s15_steady_2A.txt  s15_steady_2B.txt
+s15_steady             3  fanout  06:00:00  go      s15_steady_3A.txt  s15_steady_3B.txt
+s15_steady             4  fanout  06:00:00  go      s15_steady_4A.txt  s15_steady_4B.txt
+s15_steady             5  fanout  06:00:00  go      s15_steady_5A.txt  s15_steady_5B.txt
+s15_rtt200             1  fanout  05:00:00  go      s15_rtt200_1A.txt  s15_rtt200_1B.txt
+s15_rtt200             2  fanout  05:00:00  go      s15_rtt200_2A.txt  s15_rtt200_2B.txt
+s15_trace              1  fanout  06:00:00  go      s15_trace_1A.txt  s15_trace_1B.txt
+s15_trace              2  fanout  06:00:00  go      s15_trace_2A.txt  s15_trace_2B.txt
+s15_trace              3  fanout  06:00:00  go      s15_trace_3A.txt  s15_trace_3B.txt
+s15_trace              4  fanout  06:00:00  go      s15_trace_4A.txt  s15_trace_4B.txt
+s15_trace              5  fanout  06:00:00  go      s15_trace_5A.txt  s15_trace_5B.txt
+s15_cnn                1  fanout  02:00:00  go      s15_cnn_1A.txt  s15_cnn_1B.txt
+s15_cnn                2  fanout  02:00:00  go      s15_cnn_2A.txt  s15_cnn_2B.txt
+s15_cnn                3  fanout  02:00:00  go      s15_cnn_3A.txt  s15_cnn_3B.txt
+s15_mixed              1  fanout  05:30:00  go      s15_mixed_1A.txt  s15_mixed_1B.txt
+s15_mixed              2  fanout  05:30:00  go      s15_mixed_2A.txt  s15_mixed_2B.txt
+s15_mixed              3  fanout  05:30:00  go      s15_mixed_3A.txt  s15_mixed_3B.txt
+s15_mixed              4  fanout  05:30:00  go      s15_mixed_4A.txt  s15_mixed_4B.txt
+s15_mixed              5  fanout  05:30:00  go      s15_mixed_5A.txt  s15_mixed_5B.txt

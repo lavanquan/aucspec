@@ -31,7 +31,7 @@ from test_cnn_stages import kit, population_of, submit  # noqa: E402, F401
 from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F401
 
 ROWS = "train=7473,test=1319,cnn_dailymail/test=11490"
-SENT = ("s15_own", "s15_mixed_own", "s15_native_trace")
+SENT = ("s15_own", "s15_mixed_own", "s15_native_trace")   # from an earlier commit; here they are closed
 FULL = (*SENT, "s15_native_steady")
 F, NATIVE = "add-k0.3half-first-stallfix-ratio", "add-k0.3half-first-shared-stallfix-natratio"
 SEEDS = {"s15_own": [[5011], [5012], [5013], [5014], [5015]], "s15_mixed_own": [[5051, 5052, 5053, 5054, 5055], [5056, 5057, 5058, 5059, 5060]],
@@ -94,7 +94,7 @@ def test_the_runs_of_a_stage(stage):
         found += a + b
     assert len(found) == RUNS[stage]
     jobs, mode = [j for j in kc.read_stages() if j.stage == stage], "native" if "native" in stage else "fanout"
-    assert [(j.job, j.mode, j.gate) for j in jobs] == [(str(k), mode, "go" if stage in SENT else "closed") for k in range(1, len(SEEDS[stage]) + 1)]
+    assert [(j.job, j.mode, j.gate) for j in jobs] == [(str(k), mode, "closed") for k in range(1, len(SEEDS[stage]) + 1)]
     assert all(int(j.time[:2]) * 60 + int(j.time[3:5]) <= 480 for j in jobs)
 
 
@@ -223,13 +223,13 @@ def test_preflight_refuses_a_line_with_another_setting(tmp_path, stage, tag, old
 
 def test_the_seeds_are_new(kit):  # noqa: F811
     own = [seed for jobs in SEEDS.values() for job in jobs for seed in job]
-    others = {int(tag.rsplit("_s", 1)[1]) for stage, tags in kc.STAGE_TAGS.items() if stage not in FULL for tag in tags if "_s" in tag}
+    others = {int(tag.rsplit("_s", 1)[1]) for stage, tags in kc.STAGE_TAGS.items() if not stage.startswith("s15_") for tag in tags if "_s" in tag}
     text = "".join(path.read_text(encoding="utf-8") for path in kc.LISTS_DIR.glob("*.txt") if not path.name.startswith("s15_"))
     assert len(set(own)) == len(own) == 25 and not set(own) & (others | {int(seed) for seed in re.findall(r"--seeds (\d+)", text)})
     script = kit()
     path = script.repo / "scripts/s8/s8_common.py"
     text = path.read_text(encoding="utf-8")
-    for seed, stage in ((5015, "s15_own"), (3941, "s13_steady")):
+    for seed, stage in ((5015, "s15_"), (3941, "s13_steady")):
         assert text.count("5059, 5060)") == 1
         path.write_text(text.replace("5059, 5060)", f"5059, {seed})"), encoding="utf-8")
         assert script("balanced_lists.py").returncode == 0
@@ -545,21 +545,7 @@ def test_the_population_of_a_seed_is_checked_without_a_file():
 
 # --- submit -----------------------------------------------------------------------------------------------------------------------------------------
 
-def test_submit(submit):  # noqa: F811
-    """A stage is sent after the go message, from a committed state only."""
-    for stage in SENT:
-        r = submit(stage)
-        assert r.returncode == 2 and "only after a go message" in r.stderr
-        before = submit.sent()
-        r = submit(stage, "go")
-        assert r.returncode == 0 and f"PREFLIGHT OK ({RUNS[stage]} runs)" in r.stdout and submit.sent() == before + len(SEEDS[stage]), r.stdout + r.stderr
-    before = submit.sent()
-    (submit.repo / "scripts/s8/configs/drawn_5011.yaml").write_text("x: 1\n", encoding="utf-8")
-    r = submit("s15_own", "go")
-    assert r.returncode == 1 and "drawn_5011.yaml" in r.stderr and "the worktree is changed" in r.stderr and submit.sent() == before
-
-
-@pytest.mark.parametrize("stage", ["s13_mixed", "s13_shorten_smoke", "s13_light", "s15_native_steady"])
+@pytest.mark.parametrize("stage", tk.CLOSED)
 def test_a_closed_stage_is_never_sent_and_still_packed(submit, stage):  # noqa: F811
     for words in ((stage,), (stage, "go")):
         r = submit(*words)
@@ -573,13 +559,12 @@ def test_a_closed_stage_is_never_sent_and_still_packed(submit, stage):  # noqa: 
 README = "## Three stages from one commit"
 
 
-def test_the_readme_starts_with_the_stages_of_this_branch():
+def test_the_readme_names_the_stages_of_the_first_group():
     text = (KIT / "README.md").read_text(encoding="utf-8")
-    opening = text[:text.index("\n## ")]
+    opening = text[text.index("\n## README of the first group of stages\n"):text.index(f"\n{README}\n")]
     assert set(re.findall(r"`(s\d+_\w+)`", opening)) == set(SENT) and "`s15-full`" in opening
     runs, jobs = (sum(len(table[stage]) for stage in SENT) for table in (kc.PLANNED_RUNS, kc.JOB_SEEDS))
     assert f"{runs} runs in {jobs} jobs" in opening and (runs, jobs) == (130, 12)
-    assert re.search(r"^## .*$", text, re.M)[0] == README
 
 
 def test_the_readme_gives_the_steps_in_order():
@@ -596,14 +581,6 @@ def test_the_readme_gives_the_steps_in_order():
         assert (int(found[1]), int(found[2])) == (len(kc.PLANNED_RUNS[stage]), len(kc.JOB_SEEDS[stage]))
         hours = [max(sum(kc.PLANNED_RUNS[stage][tag][1].minutes for tag in slot) for slot in slots(stage, job)) / 60 for job in (1, len(SEEDS[stage]))]
         assert abs(float(found[3]) - hours[0]) < 0.12 and (found[4] is None or abs(float(found[4]) - hours[1]) < 0.12), (stage, hours)
-
-
-def test_the_setup_check_of_the_readme_passes():
-    """The command as it is printed."""
-    line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
-    command, comment = line.split("   #")
-    r = tk.run_preflight(*command.split("preflight.py ")[1].split())
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0], r.stdout
 
 
 def test_the_readme_names_every_stage_seed_and_word():
