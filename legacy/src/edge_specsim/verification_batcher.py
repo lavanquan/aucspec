@@ -12,6 +12,7 @@ from .verification_queue import (
     VerificationQueue,
     VerificationRequest,
 )
+from .work_timer import WorkTimer
 
 
 SERVICE_TIME_MODELS = {"batch_wall", "per_request_average"}
@@ -141,6 +142,8 @@ class VerificationBatcher:
         self.theta_f_fixed_ms = 0.0
         self.theta_f_ema_weight = 0.1
         self._theta_f_ema: float | None = None
+        # Log only: the time of the choice of the batch that is formed now. _process takes it and sets a new one.
+        self._batch_work = WorkTimer()
 
     def notify(self) -> None:
         self.queue.put_nowait(_WAKE)
@@ -356,12 +359,13 @@ class VerificationBatcher:
                 await self._process(batch, effective_budget)
 
     def _pop_batch(self, **kwargs):
-        if self.weight_refresh is not None:
-            now_ms = float(self.server_available_at_ms)
-            for request in self.server_queue.waiting:
-                request.weight = float(self.weight_refresh(request, now_ms))
-        self.server_queue.wisp_server_free_ms = self.server_available_at_ms
-        return self.server_queue.pop_batch(**kwargs)
+        with self._batch_work:
+            if self.weight_refresh is not None:
+                now_ms = float(self.server_available_at_ms)
+                for request in self.server_queue.waiting:
+                    request.weight = float(self.weight_refresh(request, now_ms))
+            self.server_queue.wisp_server_free_ms = self.server_available_at_ms
+            return self.server_queue.pop_batch(**kwargs)
 
     async def _drain_queue(self) -> None:
         while True:
@@ -404,6 +408,8 @@ class VerificationBatcher:
         batch: list[VerificationRequest],
         effective_budget: int,
     ) -> None:
+        batch_work, self._batch_work = self._batch_work, WorkTimer()
+        update_work = WorkTimer()
         lag_guard_fired = None
         lag_active_set_size = None
         lag_overdue_placed = None
@@ -415,7 +421,8 @@ class VerificationBatcher:
         ):
             plan, planned_eligible = self.server_queue._lag_rule_last_plan
             self.server_queue._lag_rule_last_plan = None
-            lag_diag = self.server_queue.lag_rule.commit_batch(plan, planned_eligible, batch)
+            with update_work:
+                lag_diag = self.server_queue.lag_rule.commit_batch(plan, planned_eligible, batch)
             lag_guard_fired = lag_diag["guard_fired"]
             lag_active_set_size = lag_diag["active_set_size"]
             lag_overdue_placed = lag_diag["overdue_placed"]
@@ -540,14 +547,15 @@ class VerificationBatcher:
         lag_pbar = None
         lag_kbar = None
         if self.server_queue.lag_rule is not None:
-            lag_tbar, lag_pbar, lag_kbar = self.server_queue.lag_rule.on_batch_end(
-                batch_id=batch_metadata.batch_id,
-                k=batch_metadata.batch_size,
-                positions=batch_metadata.batch_token_cost,
-                start_ms=batch_metadata.batch_start_ms,
-                end_ms=verify_finish_ms,
-                new_questions=sum(request.starts_question for request in batch),
-            )
+            with update_work:
+                lag_tbar, lag_pbar, lag_kbar = self.server_queue.lag_rule.on_batch_end(
+                    batch_id=batch_metadata.batch_id,
+                    k=batch_metadata.batch_size,
+                    positions=batch_metadata.batch_token_cost,
+                    start_ms=batch_metadata.batch_start_ms,
+                    end_ms=verify_finish_ms,
+                    new_questions=sum(request.starts_question for request in batch),
+                )
         batch_metadata = VerificationBatchMetadata(
             batch_id=batch_metadata.batch_id,
             batch_size=batch_metadata.batch_size,
@@ -574,6 +582,10 @@ class VerificationBatcher:
             lag_rule_pbar=lag_pbar,
             lag_rule_kbar=lag_kbar,
             lag_rule_dropped_by_client=batch_metadata.lag_rule_dropped_by_client,
+            work_batch_ms=batch_work.elapsed_ms,
+            work_batch_cpu_ms=batch_work.cpu_ms,
+            work_batch_update_ms=update_work.elapsed_ms,
+            work_batch_update_cpu_ms=update_work.cpu_ms,
         )
         self.server_available_at_ms = batch_metadata.verify_finish_ms
         if self.scheduler_name == "wisp":

@@ -58,6 +58,7 @@ from .roofline_budget import RooflineBudgetModel
 from .target_client import VLLMCandidateVerifier
 from .verification_batcher import VerificationBatcher, wait_for_all_drafts_setting
 from .verification_queue import WispSettings, wisp_expected_tokens
+from .work_timer import WorkTimer
 
 
 def resolve_native_tail(model_cfg: dict, verify_mode: str, gamma_choices: list[int]) -> int:
@@ -1315,7 +1316,9 @@ class EdgeSpecSimulator:
         server_queue_before = self.controller.server_queue
         self.controller.last_decision_terms = {}
         self.controller.goodspeed_population = [c.client_id for c in self._active_clients()]
-        selected_gamma = self.controller.choose_gamma(client, self.total_rounds)
+        depth_work, request_work, receipt_work = WorkTimer(), WorkTimer(), WorkTimer()
+        with depth_work:
+            selected_gamma = self.controller.choose_gamma(client, self.total_rounds)
         decision_terms = dict(self.controller.last_decision_terms)
         gamma = min(selected_gamma, max(0, remaining - 1))
         client.gamma = gamma
@@ -1410,6 +1413,16 @@ class EdgeSpecSimulator:
         # so its acceptance is per drafted token. Every other scheduler keeps alpha_hat.
         is_wisp = getattr(self.verifier, "scheduler_name", "") == "wisp"
         acceptance_rate = client.accepted_per_drafted() if is_wisp else client.alpha_hat
+        with request_work:   # what the batch choice reads of this request
+            # AUC_ACHIEVABLE_REGION_DIAGNOSTIC.md eq. in Section 4:
+            # w_i = m_{c(i)} * (V + Z_i). diagnostic_priority_multiplier
+            # defaults to 1.0 (no-op) unless clients.diagnostic_priority_multiplier
+            # is set in config, so this does not change any prior experiment.
+            weight = client.diagnostic_priority_multiplier * (
+                (self.controller.V if self.service_weight_v is None else self.service_weight_v)
+                + self.controller.capacity_dpp_weighted_z(client)
+            )
+            acceptance_profile = self._value_acceptance_profile(client, gamma)
         # no await between this add and the queue put inside submit(), so
         # the batcher never sees the client as neither drafting nor queued
         self._awaiting_verify.add(client.client_id)
@@ -1419,15 +1432,7 @@ class EdgeSpecSimulator:
             draft=draft,
             remaining_tokens=remaining,
             server_arrival_ms=server_arrival_ms,
-            # AUC_ACHIEVABLE_REGION_DIAGNOSTIC.md eq. in Section 4:
-            # w_i = m_{c(i)} * (V + Z_i). diagnostic_priority_multiplier
-            # defaults to 1.0 (no-op) unless clients.diagnostic_priority_multiplier
-            # is set in config, so this does not change any prior experiment.
-            weight=client.diagnostic_priority_multiplier
-            * (
-                (self.controller.V if self.service_weight_v is None else self.service_weight_v)
-                + self.controller.capacity_dpp_weighted_z(client)
-            ),
+            weight=weight,
             deadline=(
                 wisp_round_deadline_ms(
                     draft_start_ms,
@@ -1439,7 +1444,7 @@ class EdgeSpecSimulator:
                 else None
             ),
             expected_acceptance_rate=acceptance_rate,
-            expected_acceptance_profile=self._value_acceptance_profile(client, gamma),
+            expected_acceptance_profile=acceptance_profile,
             # CAPACITY_AWARE_FRAMEWORK_CODEX_IMPLEMENTATION.md Section 6:
             # only used by the capacity_knapsack value_fn (0.0 default is a
             # no-op for every legacy scheduler, see verification_queue.py).
@@ -1490,14 +1495,15 @@ class EdgeSpecSimulator:
             )
         client.generated_for_sample += useful
         client.generated_tokens += useful
-        if gamma > 0:
-            client.observe_acceptance_feedback(
-                proposed_tokens=verified_gamma,
-                accepted_length=verification.accepted_length,
-                inspected_tokens=len(verification.acceptance_probabilities),
-            )
-            client.speculative_rounds += 1
-        client.refresh_learning_stats(self.total_rounds)
+        with receipt_work:
+            if gamma > 0:
+                client.observe_acceptance_feedback(
+                    proposed_tokens=verified_gamma,
+                    accepted_length=verification.accepted_length,
+                    inspected_tokens=len(verification.acceptance_probabilities),
+                )
+                client.speculative_rounds += 1
+            client.refresh_learning_stats(self.total_rounds)
         client.drafted_tokens += gamma
         client.accepted_tokens += verification.accepted_length
         client.useful_tokens += useful
@@ -1515,38 +1521,39 @@ class EdgeSpecSimulator:
             verify_finish_ms=batch_metadata.verify_finish_ms,
             stall_delay_ms=stall_delay_ms,
         )
-        self.controller.observe_batch_fill(
-            batch_id=batch_id,
-            token_cost=batch_metadata.batch_token_cost,
-            budget=batch_metadata.batch_token_budget,
-        )
-        if self.server_queue_work == "backlog":
-            lambda_price = self.controller.observe_server_backlog(
+        with receipt_work:
+            self.controller.observe_batch_fill(
                 batch_id=batch_id,
-                backlog_ms=self.controller.current_verifier_theta_f_ms_per_token
-                * batch_metadata.backlog_token_cost,
+                token_cost=batch_metadata.batch_token_cost,
+                budget=batch_metadata.batch_token_budget,
             )
-        else:
-            lambda_price = self.controller.observe_server_batch(
-                batch_id=batch_id,
-                verify_finish_ms=batch_metadata.verify_finish_ms,
-                theta_f_ms_per_token=(
-                    self.controller.current_verifier_theta_f_ms_per_token
-                    if self.server_queue_work == "theta_f"
-                    else batch_metadata.theta_f_ms_per_token
-                ),
-                verifier_token_cost=batch_metadata.batch_token_cost,
-            )
-        lag_rule = getattr(self, "_lag_rule", None)
-        lag_obs_n = None
-        if lag_rule is not None:
-            lag_obs_n = lag_rule.on_receipt(
-                client_id=client.client_id,
-                n_tok=useful,
-                rec_t=virtual_timing["client_receive_ms"],
-                arrival_ms=server_arrival_ms,
-                uplink_ms=client.rtt_ms / 2.0 + upload_ms,
-            )
+            if self.server_queue_work == "backlog":
+                lambda_price = self.controller.observe_server_backlog(
+                    batch_id=batch_id,
+                    backlog_ms=self.controller.current_verifier_theta_f_ms_per_token
+                    * batch_metadata.backlog_token_cost,
+                )
+            else:
+                lambda_price = self.controller.observe_server_batch(
+                    batch_id=batch_id,
+                    verify_finish_ms=batch_metadata.verify_finish_ms,
+                    theta_f_ms_per_token=(
+                        self.controller.current_verifier_theta_f_ms_per_token
+                        if self.server_queue_work == "theta_f"
+                        else batch_metadata.theta_f_ms_per_token
+                    ),
+                    verifier_token_cost=batch_metadata.batch_token_cost,
+                )
+            lag_rule = getattr(self, "_lag_rule", None)
+            lag_obs_n = None
+            if lag_rule is not None:
+                lag_obs_n = lag_rule.on_receipt(
+                    client_id=client.client_id,
+                    n_tok=useful,
+                    rec_t=virtual_timing["client_receive_ms"],
+                    arrival_ms=server_arrival_ms,
+                    uplink_ms=client.rtt_ms / 2.0 + upload_ms,
+                )
         round_latency_ms = virtual_timing["virtual_round_latency_ms"]
         edge_finish_ms = virtual_timing["uplink_start_ms"] + upload_ms
         tau_d_ms = self.controller._draft_time_ms_per_token(client)
@@ -1557,15 +1564,16 @@ class EdgeSpecSimulator:
             rate_mbps=uplink_rate_mbps,
         )
         paper_edge_service_ms = gamma * (tau_d_ms + kappa_over_r_ms)
-        slot_observation = self.controller.update(
-            client,
-            useful_tokens=useful,
-            client_receive_ms=virtual_timing["client_receive_ms"],
-            edge_finish_ms=edge_finish_ms,
-            gamma=gamma,
-            tau_d_ms=tau_d_ms,
-            kappa_over_r_ms=kappa_over_r_ms,
-        )
+        with receipt_work:
+            slot_observation = self.controller.update(
+                client,
+                useful_tokens=useful,
+                client_receive_ms=virtual_timing["client_receive_ms"],
+                edge_finish_ms=edge_finish_ms,
+                gamma=gamma,
+                tau_d_ms=tau_d_ms,
+                kappa_over_r_ms=kappa_over_r_ms,
+            )
 
         record: dict[str, object] = {
             "client_id": client.client_id,
@@ -1678,6 +1686,18 @@ class EdgeSpecSimulator:
             "round_latency_ms": round_latency_ms,
             "wall_round_latency_ms": wall_round_latency_ms,
             "wall_clock_time_ms": (time.perf_counter() - self.wall_clock_start) * 1000.0,
+            # Real time of the server's own work (work_timer.py): elapsed, and processor time of this thread. The two
+            # pairs of the batch are the same in every round of the batch.
+            "work_depth_ms": depth_work.elapsed_ms,
+            "work_depth_cpu_ms": depth_work.cpu_ms,
+            "work_request_ms": request_work.elapsed_ms,
+            "work_request_cpu_ms": request_work.cpu_ms,
+            "work_receipt_ms": receipt_work.elapsed_ms,
+            "work_receipt_cpu_ms": receipt_work.cpu_ms,
+            "work_batch_ms": batch_metadata.work_batch_ms,
+            "work_batch_cpu_ms": batch_metadata.work_batch_cpu_ms,
+            "work_batch_update_ms": batch_metadata.work_batch_update_ms,
+            "work_batch_update_cpu_ms": batch_metadata.work_batch_update_cpu_ms,
             "virtual_system_time_ms": self.virtual_system_time_ms,
             "virtual_target_available_at_ms": self.virtual_target_available_at_ms,
             "committed_text": verification.committed_text,

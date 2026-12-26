@@ -18,7 +18,8 @@ results/s8/<stage>/runs/:
   fingerprint, client parameters, run-out counts, static depth check, and the
   models, limits, target x and device speeds of the run YAML), and at the
   end the pandas version and the sha256 of this file. It holds
-  no rate, goodput, batch size, wait, accepted length or question count.
+  no rate, goodput, batch size, wait, accepted length or question count
+  (runs with the word natural: see below).
 * runs with an option in REPORTED_OPTIONS or with simulation.stall_event:
   sanity.txt has a problem if the program did not report the option with its
   value at the start (lag_rule_startup in run_config.json), or if the run does
@@ -54,6 +55,11 @@ results/s8/<stage>/runs/:
 * runs with the wisp scheduler: wisp_decisions.csv, gzipped as written. A run
   without it, or with another number of rows than rounds, is a problem.
 * agreement runs: the output CSV and meta.json as written, plus sanity.txt.
+* runs with the word natural (the stages in NATURAL_STAGES of s8_common, and the agreement runs of s17_answers): sanity.txt also has the
+  number of answers, how many ended at the end token and how many at the limit, and their lengths in tokens. These are properties of the
+  model and the prompts. For the simulator runs it has the number of new questions in a batch after the warmup, too. It is a problem if an
+  answer stops anywhere else, if a token stands behind the end token, if a question does not start fresh, or if a column with the time of
+  the server's own computations (WORK_COLUMNS) is missing or empty.
 
 The run log, run YAML, run_config.json, summary.json and smoke_summary.json go
 into the tarball as they are. Nothing about the content is printed: the output is
@@ -168,6 +174,10 @@ REPORTED_OPTIONS = {"stall_repair": "stall_repair", "lag_rule_depth_form": "dept
                     "lag_rule_shorten_to_fit": "shorten_to_fit"}
 # Every run with simulation.stall_event also keeps the delay of the request of every round.
 STALL_COLUMNS = ["stall_delay_ms"]
+# How long the server's own computations took in a round, elapsed and as processor time of the thread: the choice of a draft length, the
+# weight of a request, the updates after a receipt, the choice of a batch and the update after it. The last two are those of the whole
+# batch, repeated in each of its rounds. None of them enters the virtual clock.
+WORK_COLUMNS = [f"work_{part}_{kind}" for part in ("depth", "request", "receipt", "batch", "batch_update") for kind in ("ms", "cpu_ms")]
 TOKEN_COLUMNS = ["committed_token_ids", "proposed_token_ids"]
 TOKEN_STAGES = {"smoke", "tailcheck", "tailscan", "depthpair_tight", "depthloads_tight", "pair2_batchtime",
                 "slower_devices", "pair2_depths", "pair2_curve_n16", "pair2_depths_n32", "pair2_curve_n32"}
@@ -399,11 +409,110 @@ def native_depth_violations(df: pd.DataFrame, cfg: dict) -> int:
     return int((df["selected_gamma"].astype(int) != expected).sum())
 
 
+# --- answers that end by themselves -------------------------------------------------
+
+def _length_fields(lengths: pd.Series, ended: pd.Series) -> dict[str, object]:
+    """How many answers there are, how they ended, and their lengths in tokens."""
+    count, cut = len(lengths), int((~ended).sum())
+    out: dict[str, object] = {"answers_ended_by_end_token": count - cut, "answers_cut_at_limit": cut,
+                              "answers_share_cut": f"{cut / count:.4f}" if count else "no answer"}
+    if count:
+        out["answer_tokens_min_median_mean_max"] = f"{lengths.min():g}, {lengths.median():g}, {lengths.mean():.1f}, {lengths.max():g}"
+    return out
+
+
+def _ids(cell: object) -> list[int]:
+    """Token ids of one cell of the rounds file."""
+    return [int(token) for token in json.loads(str(cell))]
+
+
+def natural_answers(df: pd.DataFrame, limit: int) -> tuple[dict[str, object], list[str]]:
+    """The answers of a run with the word natural, from its raw rounds: (lines of sanity.txt, problems). limit: of its stage. An answer is a group of rounds of
+    one client with one sample id. It is finished if its last round has the end token or reaches the limit, and only the last answer of a
+    client may be unfinished: the run stops during it."""
+    needed = {"client_id", "sample_id", "prompt", "round_id", "useful_tokens", "generated_for_sample", "max_new_tokens", "reached_eos",
+              "accepted_length", "gamma", "draft_start_ms", "batch_start_ms", "experiment_warmup_end_ms", "verification_batch_id",
+              "history_token_ids", *TOKEN_COLUMNS}
+    if lacking := sorted(needed - set(df.columns)):
+        return {}, [f"the answers were not checked, columns missing: {','.join(lacking)}"]
+    rounds = df[sorted(needed)].sort_values(["client_id", "draft_start_ms"], kind="stable").reset_index(drop=True)
+    end = _bool(rounds["reached_eos"])
+    start = (rounds["client_id"] != rounds["client_id"].shift()) | (rounds["sample_id"] != rounds["sample_id"].shift())
+    answers = rounds.assign(answer=start.cumsum(), end=end).groupby("answer")
+    last = answers.tail(1)
+    at_limit = last["generated_for_sample"] >= limit
+    finished = last[last["end"] | at_limit]
+    committed, history = rounds["committed_token_ids"].map(_ids), rounds["history_token_ids"].map(_ids)
+    proposed = rounds["proposed_token_ids"].map(_ids)
+
+    problems = []
+
+    def check(wrong: pd.Series | int, what: str) -> None:
+        if count := int(wrong if isinstance(wrong, int) else wrong.sum()):
+            problems.append(f"answers: {what}: {count}")
+
+    check(rounds["max_new_tokens"] != limit, f"rounds with a limit other than {limit}")
+    check(rounds["round_id"] != answers.cumcount(), "rounds whose number is not their place in the answer")
+    check(rounds["generated_for_sample"] != answers["useful_tokens"].cumsum(), "rounds whose tokens do not add up to the length so far")
+    check(rounds["generated_for_sample"] > limit, "rounds beyond the limit")
+    check(committed.map(len) != rounds["useful_tokens"], "rounds with another number of tokens than they count")
+    # the history is written after the round: the tokens of this answer so far, and none of the question before
+    check(sum(now != ([] if fresh else earlier) + new for now, earlier, new, fresh in zip(history, [[], *history[:-1]], committed, start)),
+          "rounds that did not start from the tokens of this answer alone")
+    check(sum(a[:k] != p[:k] for a, p, k in zip(committed, proposed, rounds["accepted_length"].astype(int))),
+          "rounds that accepted other tokens than were drafted")
+    check(rounds["accepted_length"] > rounds["gamma"], "rounds that accepted more tokens than were drafted")
+    # what follows the end of an answer: another question, with another prompt, or nothing
+    inside = ~rounds.index.isin(last.index)
+    check(inside & (end | (rounds["generated_for_sample"] >= limit)), "rounds after which a finished answer went on")
+    not_last_of_client = last["client_id"] == last["client_id"].shift(-1)
+    check(not_last_of_client & ~(last["end"] | at_limit), "answers that stopped before the end token and the limit")
+    first = rounds[start]
+    check(first.duplicated("sample_id"), "questions that came twice")
+    check((first["client_id"] == first["client_id"].shift()) & (first["prompt"] == first["prompt"].shift()), "questions with the prompt of the one before")
+    # the end token itself: one token id, last in its round, and nowhere else
+    ids = {tokens[-1] for tokens in committed[end] if tokens}
+    if len(ids) > 1:
+        problems.append(f"answers: the end token has {len(ids)} ids")
+    check(sum(not tokens for tokens in committed[end]), "rounds that ended an answer without a token")
+    check(sum(bool(ids & set(tokens[:-1] if stop else tokens)) for tokens, stop in zip(committed, end)),
+          "rounds with the end token before their last token")
+    for column in WORK_COLUMNS:
+        if column in df.columns and (empty := int(pd.to_numeric(df[column], errors="coerce").isna().sum())):
+            problems.append(f"{column} is empty in {empty} rounds")
+
+    fields: dict[str, object] = {"answers_started": int(start.sum()), "answers_finished": len(finished),
+                                 **_length_fields(finished["generated_for_sample"], finished["end"])}
+    later = rounds[rounds["batch_start_ms"] >= rounds["experiment_warmup_end_ms"]]
+    new = (later["round_id"] == 0).groupby(later["verification_batch_id"]).sum()
+    fields["batches_after_warmup"] = len(new)
+    fields["batches_with_a_new_question"] = int((new > 0).sum())
+    fields["new_questions_in_such_a_batch_mean"] = f"{new[new > 0].mean():.3f}" if (new > 0).any() else "no such batch"
+    return fields, problems
+
+
+def natural_lengths(rows: pd.DataFrame, info: dict, limit: int) -> tuple[dict[str, object], list[str]]:
+    """The same for the answers of the model alone, from the output of agreement_by_position.py, one row per position."""
+    problems = [] if info.get("max_tokens") == limit else [f"max_tokens={info.get('max_tokens')}, not {limit}"]
+    end, lengths = rows["target_is_eos"] == 1, rows["continuation_tokens"]
+    last = rows["pos"] == lengths - 1
+    answers = rows[last]
+    if len(answers) != info.get("num_prompts") or len(rows) != int(answers["continuation_tokens"].sum()):
+        problems.append(f"answers: {len(answers)} of {info.get('num_prompts')} prompts, or positions are missing")
+    ended = end[last]
+    for wrong, what in ((end & ~last, "positions with the end token before the last one"),
+                        (~ended & (answers["continuation_tokens"] < limit), "answers that stopped before the end token and the limit"),
+                        (answers["continuation_tokens"] > limit, "answers beyond the limit")):
+        if count := int(wrong.sum()):
+            problems.append(f"answers: {what}: {count}")
+    return {"answers": len(answers), **_length_fields(answers["continuation_tokens"], ended)}, problems
+
+
 # --- reduction ---------------------------------------------------------------
 
 def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
                   paper_stage: bool = False, wait_stage: bool = False,
-                  lag_run: bool = False) -> tuple[pd.DataFrame, list[str]]:
+                  lag_run: bool = False, natural_stage: bool = False) -> tuple[pd.DataFrame, list[str]]:
     """Every round, with a fixed column list. N and seed come from the run YAML when the rounds
     file lacks them. Returns the reduced frame and the missing columns."""
     df = df.copy()
@@ -420,6 +529,7 @@ def reduce_rounds(df: pd.DataFrame, run_cfg: dict | None, with_tokens: bool,
         if lag_run and (set(columns) & set(df.columns) or (run_cfg or {}).get("controller", {}).get(option) not in (None, False)):
             wanted += columns
     wanted += STALL_COLUMNS if stall_event_of(run_cfg) is not None else []
+    wanted += WORK_COLUMNS if natural_stage else []
     wanted += TOKEN_COLUMNS if with_tokens else []
     missing = [c for c in wanted if c not in df.columns]
     return df[[c for c in wanted if c in df.columns]], missing
@@ -818,6 +928,11 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                 fields[key] = info.get(key)
             clean = info.get("tree_clean")
             fields["tree_clean"] = {True: "yes", False: "no"}.get(clean, "unknown")
+            if stage == kc.NATURAL_ANSWERS:
+                problems += [f"{key}={fields[key]}" for key, good in (("exit", "0"), ("tree_clean", "yes")) if fields[key] != good]
+                counts, found = natural_lengths(pd.read_csv(outputs[0]), info, kc.ANSWER_LIMITS[stage])
+                fields.update(counts)
+                problems += found
     else:
         csvs = sorted(p for p in (run_dir / "raw").glob("*.csv"))
         if len(csvs) != 1:
@@ -851,10 +966,11 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     or cfg.get("controller", {}).get("beta_fair_ra") is True
                 )
             )
-            reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES),
+            is_natural_stage = stage in kc.NATURAL_STAGES
+            reduced, missing = reduce_rounds(df, cfg, with_tokens=(mode == "native" and stage in TOKEN_STAGES) or stage == kc.NATURAL_PILOT,
                                              paper_stage=(stage in kc.PAPER_STAGES or is_lag_stage or is_ra_stage or is_s11_stage),
                                              wait_stage=(stage in WAIT_STAGES or is_lag_stage or is_ra_stage or is_s11_stage),
-                                             lag_run=is_lag_run)
+                                             lag_run=is_lag_run, natural_stage=is_natural_stage)
             if missing:
                 problems.append(f"columns missing: {','.join(missing)}")
             fields["missing_columns"] = ",".join(missing) or "none"
@@ -897,6 +1013,10 @@ def package_run(stage: str, mode: str, tag: str, outdir: Path, staging: Path, ca
                     problems += shorten_problems(cfg, df)
                     problems += record_problems(artifacts)
                     problems += log_problems(len(df), outdir / "runs" / f"{tag}.log")
+                if is_natural_stage:
+                    counts, found = natural_answers(df, kc.ANSWER_LIMITS[stage])
+                    fields.update(counts)
+                    problems += found
                 if stage in kc.PLANS and mode == "native" and cfg["controller"].get("lag_rule") is True:
                     count = native_depth_violations(df, cfg)
                     fields["native_rounds_not_at_full_depth"] = count

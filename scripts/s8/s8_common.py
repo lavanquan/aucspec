@@ -96,6 +96,15 @@ WISP_FULL_BATCH_MS = {"fanout": 257, "native": 148}
 # agreement_by_position.py runs: split -> number of prompts, and the response length
 AGREEMENT_PROMPTS = {"train": 7424, "test": 1280}
 AGREEMENT_MAX_TOKENS = 192
+# The word for answers that end where the model ends them: at its end token, or at the limit of the stage, in new tokens. Every other run
+# stops an answer at MAX_NEW_TOKENS, and every other agreement run at AGREEMENT_MAX_TOKENS. After a change, run balanced_lists.py; the list
+# of s17_answers is written by hand.
+NATURAL = "natural"
+ANSWER_LIMITS = {
+    "s17_pilot": 512,
+    **dict.fromkeys(("s17_natural", "s17_light"), 512),   # the two stages with all methods have one limit
+    "s17_answers": 1024,
+}
 
 # Emulated devices: the drafting speed of a client is drawn uniformly from this range, in tokens/s. It is the range of
 # 9 December and of the population file, and the simulator's default.
@@ -204,6 +213,7 @@ RUN_WORDS = {
     "train": {"dataset.split": SPLIT, **{f"simulation.{key}": value for key, value in LAYOUT_SMALL.items()}},
     "long300": {"experiment.measurement_seconds": 270.0},
     "long450": {"experiment.measurement_seconds": 420.0},
+    NATURAL: {},   # its setting depends on the stage, see word_settings
 }
 LONG_WORDS = ("long300", "long450")
 
@@ -287,6 +297,8 @@ def words_problem(arm: str, words: list[str]) -> str | None:
     others = [word for word in words if word in ("rtt200", "slow1.5", "slow2")]   # mixed only multiplies the drafting speeds
     if DRAWN in words and others:
         return f"unknown combination {DRAWN} + {others[0]}: both set the clients"
+    if NATURAL in words and "cnn" in words:
+        return f"unknown combination {NATURAL} + cnn: both set the length of an answer"
     return None
 
 
@@ -308,6 +320,33 @@ TUNED_SCALE = {
 }
 
 
+# --- the settings of the rivals in the stages s17_* -------------------------------------------------------------------------------------
+# One setting for each family and load, tuned for answers that end by themselves. None: NOT CHOSEN YET. A stage with a None at one of its
+# loads has no runs: its lists hold a comment only, and preflight.py refuses it, so submit_s8.sh sends nothing. fixed_depth_2,
+# fixed_depth_3, wisp and target_lift: the target rate. windowed_fairness: the scale. goodspeed: the budget in tokens. FCFS has no setting,
+# and the lag rule with and without the added parts keeps its constants. After a change, run balanced_lists.py.
+NATURAL_SETTINGS: dict[int, dict[str, float | None]] = {
+    8: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
+    16: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
+    40: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
+    64: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
+}
+
+
+def natural_values(name: str) -> set[float]:
+    """The settings of a family that are chosen, over all loads."""
+    return {settings[name] for settings in NATURAL_SETTINGS.values() if settings[name] is not None}
+
+
+def goodspeed_word(budget: float) -> str:
+    """The word for GoodSpeed with this budget; none for 100, the budget of its line in the reference file."""
+    return "" if budget == PAPER_BUDGET else f"gs{budget:g}"
+
+
+# word -> budget. gs600 belongs to the stages s11_*.
+BUDGETS = {goodspeed_word(budget): budget for budget in sorted(natural_values("goodspeed") - {PAPER_BUDGET, 600})}
+
+
 def scale_word(scale: float) -> str:
     """The word for windowed fairness with a window of 60 s, an age weight of 0.1 and this scale."""
     mantissa, _, exponent = f"{scale:.6e}".partition("e")
@@ -315,7 +354,7 @@ def scale_word(scale: float) -> str:
 
 
 # word -> scale. 1e6 and 3.5e5 belong to the stages s13_steady and s13_rtt200.
-SCALES = {scale_word(scale): scale for scale in sorted({1000000.0, 350000.0, ONE_SETTING["windowed_fairness"], *TUNED_SCALE.values()} - {600000.0})}
+SCALES = {scale_word(scale): scale for scale in sorted({1000000.0, 350000.0, ONE_SETTING["windowed_fairness"], *TUNED_SCALE.values(), *natural_values("windowed_fairness")} - {600000.0})}
 
 # A word in the tag, between the tail and the seed, stands for exact settings of the run YAML that are not
 # those of 9 December. depth is the depth in the tag. No other value passes preflight.
@@ -363,6 +402,7 @@ VARIANTS = {
     "liftjoin": lambda depth: {"controller.lift_join_active_mean": True},
     "joinwarm3s": lambda depth: {"controller.beta_fair_join_warmup_ms": 3000.0},
     "gs600": lambda depth: {"controller.goodspeed_orig.budget_tokens": 600},
+    **{word: lambda depth, budget=budget: {"controller.goodspeed_orig.budget_tokens": budget} for word, budget in BUDGETS.items()},
     "llama": lambda depth: {
         "models.target": f"{PAIR2_FOLDER}/Meta-Llama-3.1-8B-Instruct",
         "models.draft": f"{PAIR2_FOLDER}/Llama-3.2-1B-Instruct",
@@ -388,7 +428,7 @@ WAIT_WORDS = ("waiton", "waitoff")
 LAG_WORDS = ("sync", "leave0", "join0")
 RA_WORDS = ("holdalways", "holdnever", "agingonly", "dyn510", "dynsmoke")
 S11_WORDS = ("cap20", "beta1e5", "betatuned", "natdyn510", "liftjoin", "joinwarm3s", "gs600", "llama", "cyc")
-SCALE_WORDS = tuple(SCALES)
+SCALE_WORDS = (*SCALES, *BUDGETS)
 S12_WORDS = ("max12", "max10", "max6", "gmax8")
 CNN_WORDS = ("cnn", "gsm8kset")
 # Words whose options a program without these parts ignores silently: preflight looks for the options in the source.
@@ -508,6 +548,7 @@ class Plan:
     short: bool = False                     # the short window of the first stages: 15 s warmup and 60 s
     order: tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]] | None = None
     names: tuple[str, ...] = ()             # what each place of arms is, for the stages in which two places can hold the same arm
+    unset: tuple[str, ...] = ()             # the settings that are not chosen yet. Such a stage has no arms and is refused
 
     def places(self, n: int) -> list[int]:
         """The places at a load whose arm is run. If two places hold the same arm, it is run once, for the first of them."""
@@ -633,7 +674,45 @@ PLANS |= {
     "s15_mixed": _rival_stage({64: (f"mixed {DRAWN} train long300", 56.0)}, {str(job): (5050 + job,) for job in range(1, 6)}, word=f"{ADDED_WORD} {BESIDE}"),
 }
 # Two stages with the same seeds on purpose: stage -> the stage that has all of its seeds, with the same clients and prompts.
-SAME_SEEDS = {"s15_steady": "s15_own", "s15_mixed": "s15_mixed_own"}
+SAME_SEEDS = {"s15_steady": "s15_own", "s15_mixed": "s15_mixed_own", "s17_light": "s17_natural"}
+
+# --- answers that end by themselves -----------------------------------------------------------------------------------------------------------
+# Every run has the words drawn and natural. The pilot has the lag rule and a fixed depth of 2 side by side, and shows that answers end as
+# they should. s17_answers has the answers of the model alone, over the prompts of both splits (agreement_by_position.py).
+NATURAL_PILOT, NATURAL_ANSWERS = "s17_pilot", "s17_answers"
+NATURAL_STAGES = (NATURAL_PILOT, "s17_natural", "s17_light")
+NATURAL_WORDS = f"{DRAWN} {NATURAL}"
+NATURAL_MINUTES = {8: 11.0, 16: 15.5, 40: 23.5, 64: 26.5}
+NATURAL_ARMS = ("lag_rule", "added_controller", "fcfs", "fixed_depth_2", "fixed_depth_3", "wisp", "goodspeed", "target_lift", "windowed_fairness")
+NATURAL_JOB_SEEDS = {str(job): (5200 + job,) for job in range(1, 6)}
+
+
+def _natural_arm(name: str, n: int) -> S12Arm:
+    words, minutes, value = NATURAL_WORDS, NATURAL_MINUTES[n], NATURAL_SETTINGS[n].get(name)
+    if name in ("lag_rule", "added_controller"):
+        return _lag(words if name == "lag_rule" else f"{ADDED_WORD} {words}", minutes)
+    if name == "fcfs":
+        return _arm("fcfs_depth4", f"sync {words}", minutes)
+    if name == "goodspeed":
+        return _arm("goodspeed", f"sync {goodspeed_word(value)} {words}", minutes)
+    if name == "windowed_fairness":
+        return _arm("beta1", f"sync {scale_word(value)} {words}", minutes)
+    arm = {"fixed_depth_2": "static_depth2", "fixed_depth_3": "static_depth3", "wisp": "wisp_stop", "target_lift": "lift"}[name]
+    return _arm(arm, f"sync {words}", minutes, x=value)
+
+
+def _natural_stage(loads: tuple[int, ...]) -> Plan:
+    unset = tuple(f"{name} at N = {n}" for n in loads for name, value in NATURAL_SETTINGS[n].items() if value is None)
+    arms = {} if unset else {n: tuple(_natural_arm(name, n) for name in NATURAL_ARMS) for n in loads}
+    return Plan("fanout", arms, NATURAL_JOB_SEEDS, names=NATURAL_ARMS, unset=unset)
+
+
+PLANS |= {
+    NATURAL_PILOT: Plan("fanout", {40: (_natural_arm("lag_rule", 40), _arm("static_depth2", f"sync {NATURAL_WORDS}", NATURAL_MINUTES[40], x=S12_FIXED_DEPTH_X[40, 2]))},
+                        {"1": (5200,)}, order=(((40, 0),), ((40, 1),)), names=("lag_rule", "fixed_depth_2")),
+    "s17_natural": _natural_stage((40, 64)),
+    "s17_light": _natural_stage((8, 16)),
+}
 
 
 def arm_names(stage: str, tag: str) -> list[str]:
@@ -730,6 +809,7 @@ PLANNED_RUNS = {stage: {s12_tag(stage, n, arm, seed): (job, arm) for job, seeds 
 # and with it the second model pair, is in every tag of the stages pair2_* and in no other.
 STAGE_TAGS = {
     "pair2_agreement": {"agreement_train_pair2"},
+    NATURAL_ANSWERS: {f"agreement_{split}_{NATURAL}" for split in AGREEMENT_PROMPTS},
     "pair2_batchtime": {f"native_static_{arm}_pair2_s{seed}" for seed in (1, 2) for arm in (
         "depth4_n8_tail5", "depth4_n48_tail5", "depth4_n96_tail5", "depth8_n96_tail9")},
     "slower_devices": {f"native_static_{arm}_s{seed}" for seed in (1, 2, 3) for arm in (
@@ -870,7 +950,20 @@ STAGE_TAGS = {
     **{stage: set(runs) for stage, runs in PLANNED_RUNS.items()},
 }
 # Config file of an agreement run, by the word in its tag
-AGREEMENT_CONFIGS = {None: "configs/capacity_frontier_v2_screen.yaml", "pair2": "scripts/s8/configs/pair2.yaml"}
+AGREEMENT_CONFIGS = {None: BASE_CONFIG, "pair2": "scripts/s8/configs/pair2.yaml", NATURAL: BASE_CONFIG}
+
+
+def agreement_tokens(stage: str) -> int:
+    """The largest number of new tokens of the agreement runs of a stage."""
+    return ANSWER_LIMITS.get(stage, AGREEMENT_MAX_TOKENS)
+
+
+def word_settings(stage: str, word: str, depth: int | None) -> dict[str, object]:
+    """The settings that a word of a tag stands for in a stage. Only the word natural means another value in another stage. Outside the
+    stages of ANSWER_LIMITS it means none, and preflight.py refuses it there."""
+    if word == NATURAL:
+        return {"dataset.max_new_tokens": ANSWER_LIMITS[stage]} if stage in ANSWER_LIMITS else {}
+    return VARIANTS[word](depth)
 
 
 def seeds_of_other_stages(stage: str) -> dict[int, str]:

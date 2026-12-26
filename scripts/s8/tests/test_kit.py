@@ -48,7 +48,8 @@ OUTCOME_WORDS = ("rate", "goodput", "batch_size", "mean_batch", "wait", "accepte
 # Stages with gate repack: they ran already, and are only packed again, from the worktree where they ran.
 PACKED_AGAIN = ("wisp_fanout_grid", "wisp_native_rest")
 # Stages that ran already from an earlier commit, and stages that are not sent
-RAN = ("s13_fanout_smoke", "s13_cnn_smoke", "s13_cnn_fanout", "s13_trace", "s13_rtt200", "s13_steady", "s13_stall", "s15_own", "s15_mixed_own", "s15_native_trace")
+RAN = ("s13_fanout_smoke", "s13_cnn_smoke", "s13_cnn_fanout", "s13_trace", "s13_rtt200", "s13_steady", "s13_stall", "s15_own", "s15_mixed_own", "s15_native_trace",
+       "s15_steady", "s15_rtt200", "s15_trace", "s15_cnn", "s15_mixed")
 CLOSED = (*RAN, "s13_mixed", "s13_shorten_smoke", "s13_light", "s15_native_steady")
 
 
@@ -64,6 +65,9 @@ S13_RUNS = {"s13_fanout_smoke": 4, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50,
             "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6, "s13_shorten_smoke": 2, "s13_light": 10}
 S15_RUNS = {"s15_own": 100, "s15_mixed_own": 20, "s15_native_trace": 10, "s15_native_steady": 20,
             "s15_steady": 115, "s15_rtt200": 30, "s15_trace": 30, "s15_cnn": 18, "s15_mixed": 30}
+# Without the two stages whose settings are not chosen yet: they have no runs, and preflight names them
+S17_RUNS = {"s17_pilot": 2, "s17_answers": 2}
+NOT_CHOSEN = ["s17_natural", "s17_light"]
 WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
     {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
@@ -81,14 +85,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count, and so are those that the program cannot run yet."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 373} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 373 + 4} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
     """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 373} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 373 + 4} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -114,11 +118,11 @@ def test_shipped_lists_follow_the_stage_table():
         "s11_dyn_native_cyc_smoke": 2, "s11_dyn_native_cyc": 18,
         "s11_g1_fanout40": 20, "s11_g2_fanout64": 15, "s11_g3_dynfair": 10,
         "s12_depths_fanout": 30, "s12_limits_native64": 24,
-        **S13_RUNS, **S15_RUNS}
-    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110
+        **S13_RUNS, **S15_RUNS, **S17_RUNS, **dict.fromkeys(NOT_CHOSEN, 0)}
+    assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110 + 2   # s17_answers
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 373
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 373 + 2   # s17_pilot
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
@@ -251,7 +255,7 @@ def test_stage_names_in_the_code_exist():
     assert set(kc.TIGHT_STAGES) <= pr.TOKEN_STAGES <= stages
     assert set(kc.PAPER_STAGES) <= stages and not set(kc.PAPER_STAGES) & pr.TOKEN_STAGES
     assert set(kc.STAGE_TAGS) == (
-        {s for s in stages if s.startswith("pair2")} | {"slower_devices", "wisp_fanout_wait"}
+        {s for s in stages if s.startswith("pair2")} | {"slower_devices", "wisp_fanout_wait", "s17_answers"}
         | set(kc.LAG_STAGES) | set(kc.RA_STAGES) | set(kc.S11_STAGES)
     )
 
@@ -1060,6 +1064,7 @@ def test_values_of_the_words():
             "max10": {"verification_batching.max_batch_size": 10},
             "max6": {"verification_batching.max_batch_size": 6},
             "gmax8": {"controller.gamma_choices": [0, 1, 2, 3, 4, 5, 6, 7, 8], "simulation.gamma_max": 8},
+            "natural": {},   # test_natural_stages.py has its setting in each stage
             "cnn": {"dataset.name": "cnn_dailymail", "dataset.split": "test", "dataset.max_article_chars": 12000,
                     "dataset.max_new_tokens": 96, "dataset.streaming": False},
             "gsm8kset": {},
@@ -1460,7 +1465,9 @@ class _FakeDraft:
 
 
 WALL_CLOCK_COLUMNS = ["wall_clock_time_ms", "wall_round_latency_ms", "draft_measured_wall_latency_ms",
-                      "draft_queue_wait_ms", "verification_batch_measured_service_ms"]
+                      "draft_queue_wait_ms", "verification_batch_measured_service_ms",
+                      "work_depth_ms", "work_depth_cpu_ms", "work_request_ms", "work_request_cpu_ms", "work_receipt_ms", "work_receipt_cpu_ms",
+                      "work_batch_ms", "work_batch_cpu_ms", "work_batch_update_ms", "work_batch_update_cpu_ms"]
 
 
 def _simulate(sim, monkeypatch, tmp_path: Path, cfg: dict, label: str, wall_clock: bool = False,

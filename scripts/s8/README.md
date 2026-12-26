@@ -1,5 +1,94 @@
 # s8 runs: launch kit
 
+This branch, `s17-natural`, has runs in which an answer ends where the model ends it: at its end token, or at the limit of its stage. In all
+earlier stages an answer stops at 96 tokens. This commit adds two stages with 4 runs in 2 jobs: `s17_pilot` and `s17_answers`. **Please run
+them from the commit that the message names, and only after a go message.** Two more stages, `s17_natural` and `s17_light`, follow from a
+later commit: some of their settings are not chosen yet, and until then `submit_s8.sh` refuses them. The later sections are for the stages
+of earlier branches. Please leave their worktrees as they are. Only `s13_*` and `s15_*` are closed here. Please submit nothing but
+`s17_pilot` and `s17_answers` from this worktree.
+
+## Pilot of the natural answers
+
+Each job has two slots of four GPUs. Both jobs may run at the same time, in any order, beside the jobs of other branches.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+```bash
+cd <main clone>
+git fetch origin
+git worktree add <new worktree> <commit named in the message>
+export AUCSPEC_REPO=<new worktree>
+export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started again by itself
+cd "$AUCSPEC_REPO"
+git rev-parse --short=7 HEAD     # must print the commit named in the message
+git status --short               # must print nothing
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (1288 runs)
+```
+
+Above the last line, two lines name `s17_natural` and `s17_light` as not checked. That is expected. If the last line is another one, please
+stop and send the output. In every later shell, first repeat the lines with `export` and `cd "$AUCSPEC_REPO"`.
+
+### 2. Submit
+
+```bash
+bash scripts/s8/submit_s8.sh s17_pilot go      # PREFLIGHT OK (2 runs), then 1 job, about 0.4 h
+bash scripts/s8/submit_s8.sh s17_answers go    # PREFLIGHT OK (2 runs), then 1 job, about 0.5 h, at most 1.5 h
+```
+
+Each stage is submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
+names it and submits nothing. Submit each stage once. If a check fails, please send the output.
+
+When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
+last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, or a run ended with another code than 0, please do not submit the job
+again before an answer. Please do not change or update this worktree before its stages are packed.
+
+### 3. Check and pack, after the job of the stage has ended
+
+```bash
+P=results/s8/packages
+mkdir -p "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage s17_pilot results/s8/s17_pilot/runs > "$P/s8_s17_pilot_overlap.txt"; echo "overlap exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py s17_pilot --dest "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py s17_answers --dest "$P"
+pawseyAccountBalance
+```
+
+The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
+another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason in its
+`sanity.txt`. The packing then ends with exit code 1. If it says `tarball exists, not overwritten`, the stage was packed before: please
+pack it again with `--dest results/s8/packages_repeat` and send both packages. A line that begins with `!!` names a run that could only be
+packed in part. The other runs are packed all the same: please send the package, and keep the raw files.
+
+### 4. What to send back
+
+From the folder `P`, unopened: for both stages `s8_<stage>_all.tar.gz` and `s8_<stage>_all.tar.gz.sha256`, and `s8_s17_pilot_overlap.txt`.
+Also the job output files `results/s8/<stage>/jobs/*.out` and the output of `pawseyAccountBalance`. Please keep the raw files in
+`results/s8/<stage>/runs/`, and please do not quote numbers from any file or log in chat.
+
+### 5. The runs
+
+| Stage | Jobs | Seeds | Clients | Runs |
+|---|---|---|---|---|
+| `s17_pilot` | 1 | 5200 | 40 | the lag rule and a fixed depth of 2, side by side. Fan-out verifier, a warmup of 30 s, a window of 120 s, and the other settings of the stages below |
+| `s17_answers` | 1 | none | none | the answers of the target model alone, up to 1024 tokens, and the agreement of the draft model at each position: 7424 questions of the train split and 1280 of the test split |
+
+| Word in a tag | Meaning |
+|---|---|
+| `natural` | an answer ends at the end token of the model, or at the limit: 512 tokens in `s17_pilot`, 1024 in `s17_answers` |
+| `drawn` | round trips, fixed delays, drafting speeds and questions drawn by the seed |
+
+**The batch choice is faster than in the earlier branches, and its choices are the same.** It no longer visits states that no selection can
+reach. `legacy/tests/test_batch_choice_same_as_reference.py` compares it with the former function.
+
+The program also writes how long the server's own computations took in each round, in columns whose names begin with `work_`. They are a log
+only: no simulated time and no choice reads them. `sanity.txt` counts the answers, how each ended, and their lengths, and names a problem
+if one ended anywhere else than at the end token or at the limit of its stage.
+
+## README of the second group of `s15-full`
+
+This section and the next one are for that group, which has an earlier commit and a worktree of its own. There, "this commit" means that
+one, and the count of its setup check holds in its own worktree only. In this commit its five stages are closed.
+
 This branch, `s15-full`, has two groups of stages. This commit adds the second one, five stages with 223 runs in 20 jobs: `s15_steady`,
 `s15_rtt200`, `s15_trace`, `s15_cnn` and `s15_mixed`. **Please run them from the commit that the message names, and only after a go
 message.** The later sections are for the three stages of the first group, which have an earlier commit and a worktree of their

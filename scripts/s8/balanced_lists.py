@@ -182,7 +182,10 @@ def balanced_order(plan: kc.Plan, search_seed: int = 1) -> dict[str, list[Block]
 
 
 def stage_lists(reference: dict[str, list[str]], stage: str, plan: kc.Plan) -> dict[str, str]:
-    """File name -> content."""
+    """File name -> content. The lists of a stage with a setting that is not chosen yet hold no run."""
+    if plan.unset:
+        text = f"# No runs yet. Not chosen in NATURAL_SETTINGS of s8_common.py: {', '.join(plan.unset)}\n"
+        return {f"{stage}_{job}{name}.txt": text for job in plan.job_seeds for name in "AB"}
     return {f"{stage}_{job}{name}.txt": "".join(s12_lists.format_line(reference, stage, n, plan.arms[n][k], seed) + "\n"
                                                for seed, block in zip(plan.job_seeds[job], blocks, strict=True) for n, k in block[slot])
             for job, blocks in balanced_order(plan).items() for slot, name in enumerate("AB")}
@@ -194,8 +197,10 @@ def all_lists(reference_file: Path = kc.PAPER_REFERENCE_FILE) -> dict[str, str]:
 
 
 def drawn_configs() -> dict[str, str]:
-    """File name -> content: one config file for each seed whose runs have the word kc.DRAWN."""
-    seeds = sorted({int(tag.rsplit("_s", 1)[1]) for runs in kc.PLANNED_RUNS.values() for tag, (_, arm) in runs.items() if kc.DRAWN in arm.words})
+    """File name -> content: one config file for each seed whose runs have the word kc.DRAWN, also for the stages of kc.NATURAL_STAGES
+    whose settings are not chosen yet."""
+    seeds = sorted({int(tag.rsplit("_s", 1)[1]) for runs in kc.PLANNED_RUNS.values() for tag, (_, arm) in runs.items() if kc.DRAWN in arm.words}
+                   | {seed for stage in kc.NATURAL_STAGES for job in kc.JOB_SEEDS[stage].values() for seed in job})
     out = {}
     for seed in seeds:
         cfg = yaml.safe_load((kc.REPO_ROOT / kc.BASE_CONFIG).read_text(encoding="utf-8"))
@@ -216,7 +221,7 @@ def main() -> None:
     lists = all_lists()
     for name, content in lists.items():
         (kc.LISTS_DIR / name).write_text(content, encoding="utf-8")
-    print(f"Wrote {len(lists)} list files ({sum(len(content.splitlines()) for content in lists.values())} runs total).")
+    print(f"Wrote {len(lists)} list files ({sum(not line.startswith('#') for content in lists.values() for line in content.splitlines())} runs total).")
 
 
 if __name__ == "__main__":

@@ -110,7 +110,7 @@ def test_the_order_of_the_lists_keeps_its_rules():
 
 def test_the_lists_and_the_config_files_are_those_of_the_generator():
     assert {name: (REPO / kc.DRAWN_FOLDER / name).read_text(encoding="utf-8") for name in bl.drawn_configs()} == bl.drawn_configs()
-    assert {path.name for path in (KIT / "configs").glob("drawn_*.yaml")} == {f"drawn_{seed}.yaml" for seed in (*range(5011, 5016), *range(5051, 5061))}
+    assert {path.name for path in (KIT / "configs").glob("drawn_*.yaml")} == {f"drawn_{seed}.yaml" for seed in (*range(5011, 5016), *range(5051, 5061), *range(5200, 5206))}
     assert {name for name in bl.all_lists() if name.startswith("s15_")} == {path.name for path in kc.LISTS_DIR.glob("s15_*.txt")}
 
 

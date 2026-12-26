@@ -40,7 +40,9 @@ METHODS = ("lag_rule", "windowed_fairness", "deficit", "wisp")
 RATE_AGNOSTIC = METHODS[:2]
 # Columns that hold a real time of this machine
 REAL_TIME = {"wall_round_latency_ms", "wall_clock_time_ms", "draft_measured_wall_latency_ms",
-             "verification_batch_measured_service_ms", "draft_queue_wait_ms"}
+             "verification_batch_measured_service_ms", "draft_queue_wait_ms",
+             "work_depth_ms", "work_depth_cpu_ms", "work_request_ms", "work_request_cpu_ms", "work_receipt_ms", "work_receipt_cpu_ms",
+             "work_batch_ms", "work_batch_cpu_ms", "work_batch_update_ms", "work_batch_update_cpu_ms"}
 
 
 class _Tokenizer:

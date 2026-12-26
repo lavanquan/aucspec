@@ -92,7 +92,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (1284 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (1288 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):
@@ -171,7 +171,7 @@ def planned(kit):  # noqa: F811
     assert text.count("def stage_mode(") == 1
     path.write_text(text.replace("def stage_mode(", f"PLANS |= {PLANS}\n\n\ndef stage_mode("), encoding="utf-8")
     r = script("balanced_lists.py")
-    assert r.returncode == 0 and "Wrote 114 list files (527 runs total)" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "Wrote 136 list files (529 runs total)" in r.stdout, r.stdout + r.stderr
     with (script.repo / "scripts/s8/stages.txt").open("a", encoding="utf-8") as handle:
         handle.write(JOBS)
 

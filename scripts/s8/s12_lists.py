@@ -75,8 +75,8 @@ def format_line(reference: dict[str, list[str]], stage: str, n: int, arm: kc.S12
     if mode == "native":
         parts.append(f"--set models.target_native_tail={arm.tail}")
     for word in arm.words:
-        if word not in ("gmax8", *kc.RUN_WORDS):   # the options below and the layout above set the keys of these words
-            parts += [f"--set {key}={set_value(value)}" for key, value in kc.VARIANTS[word](None).items()]
+        if word == kc.NATURAL or word not in ("gmax8", *kc.RUN_WORDS):   # the options below and the layout above set the keys of the others
+            parts += [f"--set {key}={set_value(value)}" for key, value in kc.word_settings(stage, word, None).items()]
     if arm.largest != kc.PAPER_DEPTH:
         parts.append(f"--gamma-choices {','.join(map(str, range(arm.largest + 1)))}")
     window = kc.run_window(stage, arm.words)

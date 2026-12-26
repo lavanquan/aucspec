@@ -250,7 +250,8 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1284 runs)"], r.stdout   # 720 + 13 + 178 + 373
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (1288 runs)", r.stdout   # 720 + 13 + 178 + 373 + 4
+    assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [f"stage {stage}" for stage in tk.NOT_CHOSEN]
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
         r = _check(script, stage)
@@ -258,10 +259,11 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
             f"!! stages: stage {stage} cannot run: the program in legacy/src does not read lag_rule_price_profile, stall_repair",
             "PREFLIGHT FAILED: 1 problem(s) in 0 run(s)"], r.stdout
     r = _check(script, None)   # a check of all stages names every new stage and leaves it out
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (730 runs)", r.stdout   # s13_light needs no new part
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (734 runs)", r.stdout   # s13_light and the s17 stages need no new part
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
-                               kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady", "s15_steady", "s15_rtt200", "s15_trace", "s15_cnn", "s15_mixed")]
+                               kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady", "s15_steady", "s15_rtt200", "s15_trace", "s15_cnn", "s15_mixed",
+                               *tk.NOT_CHOSEN)]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):
@@ -297,7 +299,16 @@ def submit(tmp_path):
     return run
 
 
-SENT = "s15_cnn"   # a stage with the gate go, in three jobs
+SENT = "s17_pilot"   # a stage with the gate go, in one job
+
+
+def reopen(submit, *stages):
+    """In the copy of the kit, gives closed stages the gate go again, as in the commit from which they ran."""
+    path = submit.repo / "scripts/s8/stages.txt"
+    text, count = re.subn(rf"^({'|'.join(stages)})( .*) closed ", r"\1\2 go ", path.read_text(encoding="utf-8"), flags=re.M)
+    assert count == sum(len(kc.JOB_SEEDS[stage]) for stage in stages)
+    path.write_text(text, encoding="utf-8")
+    submit.git("commit", "-q", "-a", "-m", "gates of an earlier commit")
 
 
 def test_submit_from_a_clean_worktree(submit):
@@ -305,23 +316,24 @@ def test_submit_from_a_clean_worktree(submit):
     assert r.returncode == 2 and "only after a go message" in r.stderr and submit.sent() == 0
     for number in (1, 2):   # the output of the first submission under results/s8 does not count as a change
         r = submit(SENT, "go")
-        assert r.returncode == 0 and "PREFLIGHT OK (18 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
-        assert submit.sent() == 3 * number
-        (submit.repo / f"results/s8/{SENT}/jobs/s15_cnn_1_7.out").write_text("x", encoding="utf-8")
+        assert r.returncode == 0 and "PREFLIGHT OK (2 runs)" in r.stdout and "worktree" not in r.stderr, r.stdout + r.stderr
+        assert submit.sent() == number
+        (submit.repo / f"results/s8/{SENT}/jobs/s17_pilot_1_7.out").write_text("x", encoding="utf-8")
 
 
 def test_submit_sends_nothing_with_a_program_without_the_added_parts(submit):
     for path in (submit.repo / "legacy/src/edge_specsim").glob("*.py"):
         path.write_text(path.read_text(encoding="utf-8").replace('"lag_rule_first_requests"', '"forgotten"'), encoding="utf-8")
     submit.git("commit", "-q", "-a", "-m", "older program")
-    for stage in (SENT, "s15_trace"):
+    reopen(submit, "s15_cnn", "s15_trace")
+    for stage in ("s15_cnn", "s15_trace"):
         r = submit(stage, "go")
         assert r.returncode == 1 and "does not read lag_rule_first_requests" in r.stdout and "nothing submitted" in r.stderr
     assert submit.sent() == 0
 
 
 @pytest.mark.parametrize("path, tracked", [
-    ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s15_cnn_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
+    ("scripts/s8/s8_common.py", True), ("scripts/s8/lists/s17_pilot_1A.txt", True), ("legacy/src/edge_specsim/dataset.py", True),
     ("configs/capacity_frontier_v2_screen.yaml", True), ("scripts/s8/new_module.py", False), ("legacy/src/edge_specsim/new_module.py", False),
     ("notes.txt", False), ("scripts/new_script.sh", False), ("new_folder/results/x.csv", False)])
 def test_submit_refuses_a_changed_worktree(submit, path, tracked):
@@ -338,7 +350,7 @@ def test_submit_refuses_a_changed_worktree(submit, path, tracked):
     submit.git("add", path)
     submit.git("commit", "-q", "-m", "change")
     r = submit(SENT, "go")
-    assert r.returncode == 0 and submit.sent() == 3, r.stdout + r.stderr
+    assert r.returncode == 0 and submit.sent() == 1, r.stdout + r.stderr
 
 
 def test_submit_refuses_a_missing_file_and_a_folder_without_git(submit):
@@ -355,17 +367,17 @@ def test_submit_lets_new_files_in_results_pass(submit):
     (submit.repo / f"results/s8/{SENT}").mkdir(parents=True)
     (submit.repo / f"results/s8/{SENT}/x.csv").write_text("x", encoding="utf-8")
     r = submit(SENT, "go")
-    assert r.returncode == 0 and submit.sent() == 3 and r.stderr == "", r.stderr
+    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
     (submit.repo / "results/other.csv").write_text("x", encoding="utf-8")
     r = submit(SENT, "go")
-    assert r.returncode == 0 and submit.sent() == 6 and "results/other.csv" in r.stderr and "tree_clean=no" in r.stderr
+    assert r.returncode == 0 and submit.sent() == 2 and "results/other.csv" in r.stderr and "tree_clean=no" in r.stderr
 
 
 def test_submit_does_not_count_ignored_files(submit):
     (submit.repo / "scripts/__pycache__").mkdir(exist_ok=True)
     (submit.repo / "scripts/__pycache__/x.pyc").write_bytes(b"x")
     r = submit(SENT, "go")
-    assert r.returncode == 0 and submit.sent() == 3 and r.stderr == "", r.stderr
+    assert r.returncode == 0 and submit.sent() == 1 and r.stderr == "", r.stderr
 
 
 def test_the_older_stages_are_submitted_as_before(submit):

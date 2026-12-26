@@ -180,6 +180,12 @@ class VerificationBatchMetadata:
     # (client, drafted tokens that were not verified) for each request of the batch, zeros included.
     # None without controller.lag_rule_shorten_to_fit. The client reads its verified length from here.
     lag_rule_dropped_by_client: tuple[tuple[int, int], ...] | None = None
+    # Log only (work_timer.py). The choice of the batch, a second time included if it was formed again, and the
+    # update of the lag rule's state when the batch is taken and when it ends.
+    work_batch_ms: float = 0.0
+    work_batch_cpu_ms: float = 0.0
+    work_batch_update_ms: float = 0.0
+    work_batch_update_cpu_ms: float = 0.0
 
 
 @dataclass

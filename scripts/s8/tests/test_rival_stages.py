@@ -18,7 +18,7 @@ import check_draft_overlap as cdo  # noqa: E402
 import s8_common as kc  # noqa: E402
 import test_full_stages as tf  # noqa: E402
 import test_kit as tk  # noqa: E402
-from test_cnn_stages import kit, submit  # noqa: E402, F401
+from test_cnn_stages import kit, reopen, submit  # noqa: E402, F401
 from test_full_stages import F, ROWS, check, clients_of, differ, run_and_pack, settings, slots  # noqa: E402
 from test_kit import _simulator, isolated_modules, legacy_path  # noqa: E402, F401
 
@@ -70,7 +70,7 @@ def test_the_runs_of_a_stage(stage):
         found += a + b
     assert len(found) == len(set(found)) == RUNS[stage]
     jobs = [j for j in kc.read_stages() if j.stage == stage]
-    assert [(j.job, j.mode, j.gate) for j in jobs] == [(str(k), "fanout", "go") for k in range(1, len(SEEDS[stage]) + 1)]
+    assert [(j.job, j.mode, j.gate) for j in jobs] == [(str(k), "fanout", "closed") for k in range(1, len(SEEDS[stage]) + 1)]
     assert all(int(j.time[:2]) * 60 + int(j.time[3:5]) <= 480 for j in jobs)
     for (n, name), head in HEADS[stage].items():
         both = stage == "s15_steady" and n == 64 and name.startswith("windowed_fairness")
@@ -238,6 +238,11 @@ def test_a_run_through_the_program_and_the_packager(_simulator, monkeypatch, tmp
 # --- submit and README -------------------------------------------------------------------------------------------------------------------------
 
 def test_submit(submit):  # noqa: F811
+    """They ran from an earlier commit, in which their gate was go. Here they are closed, and nothing is sent."""
+    for stage in RIVAL:
+        r = submit(stage, "go")
+        assert r.returncode == 2 and f"stage {stage} is closed" in r.stderr and submit.sent() == 0
+    reopen(submit, *RIVAL)
     for stage in RIVAL:
         r = submit(stage)
         assert r.returncode == 2 and "only after a go message" in r.stderr
@@ -251,18 +256,19 @@ def test_submit(submit):  # noqa: F811
 
 
 def test_no_earlier_stage_of_these_branches_can_be_sent_again():
-    assert {j.stage for j in kc.read_stages() if j.stage.startswith(("s13_", "s15_")) and j.gate != "closed"} == set(RIVAL)
+    assert {j.stage for j in kc.read_stages() if j.stage.startswith(("s13_", "s15_")) and j.gate != "closed"} == set()
 
 
 README = "## Five stages from one commit"
 
 
-def test_the_readme_starts_with_the_stages_of_this_commit():
+def test_the_readme_names_the_stages_of_the_second_group():
     text = (KIT / "README.md").read_text(encoding="utf-8")
-    opening = text[:text.index("\n## ")]
+    opening = text[text.index("\n## README of the second group of `s15-full`\n"):text.index(f"\n{README}\n")]
     assert set(re.findall(r"`(s\d+_\w+)`", opening)) == set(RIVAL) and "`s15-full`" in opening
     assert "223 runs in 20 jobs" in opening and (sum(RUNS.values()), sum(map(len, SEEDS.values()))) == (223, 20)
-    assert re.findall(r"^## .*$", text, re.M)[:3] == [README, "## README of the first group of stages", tf.README]
+    headings = re.findall(r"^## .*$", text, re.M)
+    assert headings[headings.index(README):][:3] == [README, "## README of the first group of stages", tf.README]
 
 
 def test_the_readme_gives_the_steps_in_order():
@@ -284,7 +290,8 @@ def test_the_setup_check_of_the_readme_passes():
     line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
     command, comment = line.split("   #")
     r = tk.run_preflight(*command.split("preflight.py ")[1].split())
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0], r.stdout
+    said = int(re.search(r"PREFLIGHT OK \((\d+) runs\)", comment)[1])   # that of its own commit, without the stages added since
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == f"PREFLIGHT OK ({said + sum(tk.S17_RUNS.values())} runs)", r.stdout
 
 
 def test_the_readme_names_every_stage_seed_and_word():

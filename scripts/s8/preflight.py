@@ -34,6 +34,12 @@ For every line of every list in scripts/s8/stages.txt:
   options, because another one ignores them silently. While the source in
   legacy/src does not name one of them, --stage with this stage fails, and a
   check of all stages leaves the stage out of the count and says so.
+* a stage with a rival whose setting is not chosen yet (s8_common.NATURAL_SETTINGS)
+  has no runs: --stage with it fails, and a check of all stages names it and
+  leaves it out of the count.
+* a run with the word natural, and no other run, has the limit of its stage in
+  s8_common.ANSWER_LIMITS in place of 96 new tokens, and an agreement run with
+  this word in place of 192.
 * CNN/DailyMail: only the stages in CNN_STAGES may have it. Its split must be in
   the cache that the jobs read, so the check needs HF_HUB_OFFLINE=1, which the
   environment of the jobs sets.
@@ -294,9 +300,11 @@ class Preflight:
         waiting = set()
         for stage in (s for s in kc.PLANNED_STAGES if s in known and (not stages or s in stages)):
             missing = missing_options({word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words})
-            if missing:
+            unset = kc.PLANS[stage].unset if stage in kc.PLANS else ()
+            if missing or unset:
                 waiting.add(stage)
-                message = f"the program in legacy/src does not read {', '.join(missing)}"
+                message = f"the program in legacy/src does not read {', '.join(missing)}" if missing else \
+                    f"not chosen yet in NATURAL_SETTINGS of s8_common.py: {', '.join(unset)}"
                 if stages:
                     self.problems.add("stages", f"stage {stage} cannot run: {message}")
                 else:
@@ -437,9 +445,9 @@ class Preflight:
         expected = kc.AGREEMENT_PROMPTS.get(args.split)
         if args.num_prompts != expected:
             self.problems.add(where, f"--num-prompts {args.num_prompts}, layout says {expected}")
-        if args.max_tokens != kc.AGREEMENT_MAX_TOKENS:
-            self.problems.add(where, f"--max-tokens {args.max_tokens}, layout says {kc.AGREEMENT_MAX_TOKENS}")
         word = m["word"] if m else None
+        if args.max_tokens != kc.agreement_tokens(stage):
+            self.problems.add(where, f"--max-tokens {args.max_tokens}, layout says {kc.agreement_tokens(stage)}")
         self.check_words(where, stage, [word] if word else [], tag)
         if args.config != kc.AGREEMENT_CONFIGS[word]:
             self.problems.add(where, f"--config {args.config}, tag {tag} uses {kc.AGREEMENT_CONFIGS[word]}")
@@ -504,7 +512,7 @@ class Preflight:
             ):
                 self.problems.add(where, f"tag {tag}: the word {word} needs a static arm")
                 return
-            declared.update(kc.VARIANTS[word](None if m["depth"] is None else int(m["depth"])))
+            declared.update(kc.word_settings(stage, word, None if m["depth"] is None else int(m["depth"])))
         built = builder.build(common + words)
         if len(built) != 1:
             self.problems.add(where, f"the line builds {len(built)} runs, expected 1")

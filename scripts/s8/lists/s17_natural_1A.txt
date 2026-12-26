@@ -1,0 +1,1 @@
+# No runs yet. Not chosen in NATURAL_SETTINGS of s8_common.py: fixed_depth_2 at N = 40, fixed_depth_3 at N = 40, wisp at N = 40, goodspeed at N = 40, target_lift at N = 40, windowed_fairness at N = 40, fixed_depth_2 at N = 64, fixed_depth_3 at N = 64, wisp at N = 64, goodspeed at N = 64, target_lift at N = 64, windowed_fairness at N = 64
