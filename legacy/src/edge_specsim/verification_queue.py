@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+from bisect import bisect_right, insort
 from dataclasses import dataclass, field, replace
 from math import inf, isfinite
 
@@ -645,60 +646,59 @@ class VerificationQueue:
         value_fn,
     ) -> list[VerificationRequest]:
         """Exact 0/1 knapsack DP. `value_fn(request) -> float` may return
-        negative values (Section 6.2); dp[0][0] = (0.0, []) means the
-        EMPTY selection always competes on equal footing, so the DP
-        naturally returns an empty batch when every value is non-positive
-        -- no special-casing needed."""
+        negative values (Section 6.2); the EMPTY selection (value 0.0) is
+        among the states from the start, so the DP naturally returns an
+        empty batch when every value is negative -- no special-casing
+        needed.
+
+        Values are added in the order of `eligible`. Of two equal sums, in
+        one state or at the end, the selection whose list of indices is the
+        smaller one wins. The empty selection loses against every other."""
         capped_budget = max(1, verify_token_budget)
         max_items = max(1, max_batch_size)
-        dp: list[list[tuple[float, list[int]]]] = [
-            [(-inf, []) for _ in range(capped_budget + 1)]
-            for _ in range(max_items + 1)
-        ]
-        dp[0][0] = (0.0, [])
-        for index, request in enumerate(eligible):
-            value = value_fn(request)
+        unreached: tuple[float, tuple[int, ...]] = (-inf, ())
+        # states[n][used]: best (value, indices) of n requests with `used`
+        # verifier tokens. Only the pairs that some selection reaches are
+        # there: few, when most requests have the same cost.
+        states: list[dict[int, tuple[float, tuple[int, ...]]]] = [{0: (0.0, ())}]
+        values = [value_fn(request) for request in eligible]
+        # A request is left out if so many earlier ones of the same cost are
+        # worth more that no selection can hold them all beside it. Putting a
+        # missing one in its place keeps the number and the tokens and gives a
+        # larger sum, so no state would ever hold the request, and leaving it
+        # out changes no state. The margin is far above the rounding error of
+        # a sum. It is inf or nan if a value is not finite; then only requests
+        # above the budget are left out.
+        margin = 1e-9 * sum(abs(value) for value in values)
+        kept_values: dict[int, list[float]] = {}  # by cost, ascending
+        for index, (request, value) in enumerate(zip(eligible, values)):
             cost = request.verifier_token_cost
-            next_dp = [row[:] for row in dp]
-            for item_count in range(max_items - 1, -1, -1):
-                for used_budget in range(capped_budget - cost + 1):
-                    current_value, current_items = dp[item_count][used_budget]
-                    if current_value == -inf:
+            same_cost = kept_values.setdefault(cost, [])
+            worth_more = len(same_cost) - bisect_right(same_cost, value + margin)
+            if worth_more >= min(max_items, capped_budget // cost):
+                continue
+            insort(same_cost, value)
+            if len(states) <= max_items:
+                states.append({})
+            # From the largest number down, so that states[n] does not hold
+            # this request yet when states[n + 1] is made from it.
+            for item_count in range(len(states) - 2, -1, -1):
+                larger = states[item_count + 1]
+                for used_budget, (current_value, current_items) in states[item_count].items():
+                    new_budget = used_budget + cost
+                    if new_budget > capped_budget:
                         continue
                     new_value = current_value + value
-                    new_budget = used_budget + cost
-                    existing_value, existing_items = next_dp[item_count + 1][new_budget]
-                    candidate_items = current_items + [index]
-                    if (
-                        new_value > existing_value
-                        or (
-                            new_value == existing_value
-                            and cls._tie_break_indices(candidate_items, existing_items)
-                        )
+                    existing_value, existing_items = larger.get(new_budget, unreached)
+                    if new_value > existing_value or (
+                        new_value == existing_value
+                        and (*current_items, index) < existing_items
                     ):
-                        next_dp[item_count + 1][new_budget] = (new_value, candidate_items)
-            dp = next_dp
+                        larger[new_budget] = (new_value, (*current_items, index))
 
-        best_value = -inf
-        best_indices: list[int] = []
-        for item_count in range(max_items + 1):
-            for used_budget in range(capped_budget + 1):
-                value, indices = dp[item_count][used_budget]
-                if value == -inf:
-                    continue
-                if (
-                    value > best_value
-                    or (
-                        value == best_value
-                        and cls._tie_break_indices(indices, best_indices)
-                    )
-                ):
-                    best_value = value
-                    best_indices = indices
+        _, _, best_indices = min(
+            (-value, not indices, indices)
+            for row in states
+            for value, indices in row.values()
+        )
         return [eligible[index] for index in best_indices]
-
-    @staticmethod
-    def _tie_break_indices(candidate: list[int], incumbent: list[int]) -> bool:
-        if not incumbent:
-            return True
-        return tuple(candidate) < tuple(incumbent)
