@@ -1,13 +1,84 @@
 # s8 runs: launch kit
 
 This branch, `s17-natural`, has runs in which an answer ends where the model ends it: at its end token, or at the limit of its stage. In all
-earlier stages an answer stops at 96 tokens. This commit adds two stages with 4 runs in 2 jobs: `s17_pilot` and `s17_answers`. **Please run
-them from the commit that the message names, and only after a go message.** Two more stages, `s17_natural` and `s17_light`, follow from a
-later commit: some of their settings are not chosen yet, and until then `submit_s8.sh` refuses them. The later sections are for the stages
-of earlier branches. Please leave their worktrees as they are. Only `s13_*` and `s15_*` are closed here. Please submit nothing but
-`s17_pilot` and `s17_answers` from this worktree.
+earlier stages an answer stops at 96 tokens. This commit fills `NATURAL_SETTINGS` and writes the lists of the two main stages, 180 runs in
+10 jobs: `s17_natural` and `s17_light`. **Please run them from the commit that the message names, and only after a go message.** The
+sections below are for the pilot commit (`s17_pilot` and `s17_answers`) and earlier branches. Please leave their worktrees as they are.
+Please submit nothing but `s17_natural` and `s17_light` from this worktree.
+
+## Main runs with natural answers
+
+Each job has two slots of four GPUs. Each stage has jobs, folders and a package of its own, so the stages do not touch each other or the
+jobs of another branch. All 10 jobs may run at the same time, in any order.
+
+### 1. Setup (once): a worktree of its own, in a new shell
+
+```bash
+cd <main clone>
+git fetch origin
+git worktree add <new worktree> <commit named in the message>
+export AUCSPEC_REPO=<new worktree>
+export SBATCH_NO_REQUEUE=1       # a job that loses its node is not started again by itself
+cd "$AUCSPEC_REPO"
+git rev-parse --short=7 HEAD     # must print the commit named in the message
+git status --short               # must print nothing
+bash scripts/s8/python_env_s8.sh scripts/s8/preflight.py --split-rows train=7473,test=1319,cnn_dailymail/test=11490     # last line: PREFLIGHT OK (1468 runs)
+```
+
+If the last command prints another last line, please stop and send the output. In every later shell, first repeat the lines with `export`
+and `cd "$AUCSPEC_REPO"`.
+
+### 2. Submit
+
+```bash
+bash scripts/s8/submit_s8.sh s17_natural go    # PREFLIGHT OK (90 runs), then 5 jobs, about 3.8 h each
+bash scripts/s8/submit_s8.sh s17_light go      # PREFLIGHT OK (90 runs), then 5 jobs, about 2.0 h each
+```
+
+Each stage is submitted only from a committed state: if a tracked file is changed, or there is a new file outside `results/`, the command
+names it and submits nothing. Submit each stage once. If a check fails, please send the output.
+
+When a job has ended, the file `results/s8/<stage>/jobs/<stage>_<job>_<jobid>.out` holds one line `<tag> exit=<code>` per run and the
+last line `=== SEQ_SLOTS_S8_DONE ===`. If that last line is absent, see "5. If a job dies" below. Please do not change or update this
+worktree before its stages are packed: all runs of a stage must have the same commit.
+
+### 3. Check and pack one stage, only after all jobs of this stage have ended
+
+```bash
+st=<stage>
+P=results/s8/packages
+mkdir -p "$P"
+bash scripts/s8/python_env_s8.sh scripts/s8/check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${st}_overlap.txt"; echo "overlap exit=$?"
+bash scripts/s8/python_env_s8.sh scripts/s8/package_runs.py "$st" --dest "$P"
+```
+
+The check should print `overlap exit=0`, and every run `<tag> packaged exit=0`. Please run the packing also if the check prints
+another code. A line that ends in ` problems` is no reason to run anything again: that run is in the package, with the reason in its
+`sanity.txt`. The packing then ends with exit code 1. If it says `tarball exists, not overwritten`, the stage was packed before: please
+pack it again with `--dest results/s8/packages_repeat` and send both packages. A line that begins with `!!` names a run that could only be
+packed in part. The other runs are packed all the same: please send the package, and keep the raw files.
+
+### 4. What to send back, for each stage
+
+From the folder `P`, unopened: `s8_<stage>_all.tar.gz`, `s8_<stage>_all.tar.gz.sha256` and `s8_<stage>_overlap.txt`. Also the job output
+files `results/s8/<stage>/jobs/*.out`. A stage can be sent alone as soon as it is packed. Please keep the raw files in
+`results/s8/<stage>/runs/`, and please do not quote numbers from any file or log in chat.
+
+### 5. The runs
+
+All runs: fan-out verifier, limit of 512 new tokens (`natural`), a token budget of 100, at most 32 requests per batch, depth set 0 to 4,
+`wait_for_all_drafts` on, warmup of 30 s and window of 120 s. All 18 runs of a seed run in the same job, with clients and questions drawn
+by the seed (`drawn`).
+
+| Stage | Jobs | Seeds | Clients | Arms |
+|---|---|---|---|---|
+| `s17_natural` | 5 | 5201 to 5205 | 40, 64 | LIFT-RA, LIFT-RA+, FCFS 4, fixed 2, fixed 3, WISP, GoodSpeed, Target-LIFT, windowed fairness |
+| `s17_light` | 5 | 5201 to 5205 | 8, 16 | the same nine arms |
 
 ## Pilot of the natural answers
+
+This section is for the earlier pilot commit (`s17_pilot` and `s17_answers`), with a worktree of its own. There, "this commit" means that
+one, and its setup check prints `PREFLIGHT OK (1288 runs)`.
 
 Each job has two slots of four GPUs. Both jobs may run at the same time, in any order, beside the jobs of other branches.
 

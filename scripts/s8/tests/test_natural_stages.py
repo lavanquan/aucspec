@@ -103,17 +103,9 @@ def test_the_word_stands_beside_no_other_length():
     assert kc.words_problem("lag", ["drawn", "natural"]) is None
 
 
-# --- the two stages that wait for their settings ----------------------------------------------------------------------------------------------
+# --- the two main stages and their settings ---------------------------------------------------------------------------------------------------
 
-def test_a_stage_without_its_settings_is_refused(submit):  # noqa: F811
-    for stage, loads in ((NATURAL, (40, 64)), (LIGHT, (8, 16))):
-        assert kc.PLANS[stage].arms == {} and all(slots(stage, job) == [[], []] for job in range(1, 6))
-        r = submit(stage, "go")
-        assert r.returncode == 1 and "nothing submitted" in r.stderr and submit.sent() == 0
-        assert f"stage {stage} cannot run: not chosen yet in NATURAL_SETTINGS" in r.stdout
-        for n in loads:
-            for name in ("fixed_depth_2", "fixed_depth_3", "wisp", "goodspeed", "target_lift", "windowed_fairness"):
-                assert f"{name} at N = {n}" in r.stdout
+NAMES = ("fixed_depth_2", "fixed_depth_3", "wisp", "goodspeed", "target_lift", "windowed_fairness")
 
 
 def choose(script, settings_by_load):
@@ -121,12 +113,37 @@ def choose(script, settings_by_load):
     path = script.repo / "scripts/s8/s8_common.py"
     text = path.read_text(encoding="utf-8")
     for n, values in settings_by_load.items():
-        text, count = re.subn(rf"^    {n}: (\{{\"fixed_depth_2\": None, .*\}}),$", lambda m, v=iter(values): f"    {n}: " + re.sub("None", lambda _: repr(next(v)), m[1]) + ",",
-                              text, flags=re.M)
+        row = ", ".join(f'"{name}": {value!r}' for name, value in zip(NAMES, values, strict=True))
+        text, count = re.subn(rf'^    {n}: \{{"fixed_depth_2": .*\}},$', f"    {n}: {{{row}}},", text, flags=re.M)
         assert count == 1
     path.write_text(text, encoding="utf-8")
     r = script("balanced_lists.py")
     assert r.returncode == 0, r.stderr
+
+
+def test_a_stage_without_its_settings_is_refused(submit):  # noqa: F811
+    def run_in_repo(name, *args):
+        return subprocess.run([sys.executable, "-B", str(submit.repo / "scripts/s8" / name), *args],
+                              capture_output=True, text=True, cwd=str(submit.repo), check=False)
+    run_in_repo.repo = submit.repo
+    choose(run_in_repo, {n: (None,) * 6 for n in (8, 16, 40, 64)})
+    submit.git("commit", "-q", "-a", "-m", "clear settings")
+    for stage, loads in ((NATURAL, (40, 64)), (LIGHT, (8, 16))):
+        r = submit(stage, "go")
+        assert r.returncode == 1 and "nothing submitted" in r.stderr and submit.sent() == 0
+        assert f"stage {stage} cannot run: not chosen yet in NATURAL_SETTINGS" in r.stdout
+        for n in loads:
+            for name in NAMES:
+                assert f"{name} at N = {n}" in r.stdout
+
+
+def test_the_shipped_main_stages_pass_preflight():
+    for stage, loads in ((NATURAL, (40, 64)), (LIGHT, (8, 16))):
+        assert set(kc.PLANS[stage].arms) == set(loads) and not kc.PLANS[stage].unset
+        r = tk.run_preflight("--split-rows", ROWS, "--stage", stage)
+        assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (90 runs)"], r.stdout
+    r = tk.run_preflight("--split-rows", ROWS)
+    assert r.returncode == 0 and r.stdout.splitlines() == ["PREFLIGHT OK (1468 runs)"], r.stdout
 
 
 def test_with_their_settings_the_two_stages_have_every_method_in_every_job(kit):  # noqa: F811
@@ -458,28 +475,28 @@ def test_wrong_answers_are_a_problem_of_the_package(tmp_path, lengths, options, 
 
 # --- README ----------------------------------------------------------------------------------------------------------------------------------------
 
-README = "## Pilot of the natural answers"
+README = "## Main runs with natural answers"
 
 
 def test_the_readme_starts_with_the_stages_of_this_commit():
     text = (KIT / "README.md").read_text(encoding="utf-8")
     opening = text[:text.index("\n## ")]
     assert set(re.findall(r"`(s\d+_\w+)`", opening)) == {PILOT, ANSWERS, NATURAL, LIGHT} and "`s17-natural`" in opening
-    assert "two stages with 4 runs in 2 jobs: `s17_pilot` and `s17_answers`" in opening
+    assert "two main stages, 180 runs in\n10 jobs: `s17_natural` and `s17_light`" in opening
     assert {j.stage for j in kc.read_stages() if j.stage.startswith(("s13_", "s15_", "s17_")) and j.gate == "go"} == {PILOT, ANSWERS, NATURAL, LIGHT}
-    assert re.findall(r"^## .*$", text, re.M)[:3] == [README, "## README of the second group of `s15-full`", "## Five stages from one commit"]
+    assert re.findall(r"^## .*$", text, re.M)[:3] == [README, "## Pilot of the natural answers", "## README of the second group of `s15-full`"]
 
 
 def test_the_readme_gives_the_steps_in_order():
     env, text = "bash scripts/s8/python_env_s8.sh scripts/s8/", tk._readme_section(README)
     commands = [line.split("   #")[0].strip() for block in text.split("```")[1::2] for line in block.removeprefix("bash\n").splitlines()]
-    assert [line for line in commands if line.startswith(("bash ", "git ", "pawsey"))] == [
+    assert [line for line in commands if line.startswith(("bash ", "git "))] == [
         "git fetch origin", "git worktree add <new worktree> <commit named in the message>", "git rev-parse --short=7 HEAD", "git status --short",
-        f"{env}preflight.py --split-rows {ROWS}", f"bash scripts/s8/submit_s8.sh {PILOT} go", f"bash scripts/s8/submit_s8.sh {ANSWERS} go",
-        f'{env}check_draft_overlap.py --stage {PILOT} results/s8/{PILOT}/runs > "$P/s8_{PILOT}_overlap.txt"; echo "overlap exit=$?"',
-        f'{env}package_runs.py {PILOT} --dest "$P"', f'{env}package_runs.py {ANSWERS} --dest "$P"', "pawseyAccountBalance"]
-    minutes = max(arm.minutes for _, arm in kc.PLANNED_RUNS[PILOT].values())
-    assert f"PREFLIGHT OK (2 runs), then 1 job, about {minutes / 60:.1f} h" in text
+        f"{env}preflight.py --split-rows {ROWS}", f"bash scripts/s8/submit_s8.sh {NATURAL} go", f"bash scripts/s8/submit_s8.sh {LIGHT} go",
+        f'{env}check_draft_overlap.py --stage "$st" "results/s8/$st/runs" > "$P/s8_${{st}}_overlap.txt"; echo "overlap exit=$?"',
+        f'{env}package_runs.py "$st" --dest "$P"']
+    assert "PREFLIGHT OK (90 runs), then 5 jobs, about 3.8 h each" in text
+    assert "PREFLIGHT OK (90 runs), then 5 jobs, about 2.0 h each" in text
     assert "`natural`" in text and "`drawn`" in text
 
 
@@ -487,5 +504,4 @@ def test_the_setup_check_of_the_readme_passes():
     line, = (line for line in tk._readme_section(README).splitlines() if "preflight.py --split-rows" in line)
     command, comment = line.split("   #")
     r = tk.run_preflight(*command.split("preflight.py ")[1].split())
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0], r.stdout
-    assert [re.search(r"stage (s\d+_\w+)", line)[1] for line in r.stdout.splitlines()[:-1]] == [NATURAL, LIGHT]
+    assert r.returncode == 0 and r.stdout.splitlines() == [re.search(r"PREFLIGHT OK \(\d+ runs\)", comment)[0]], r.stdout

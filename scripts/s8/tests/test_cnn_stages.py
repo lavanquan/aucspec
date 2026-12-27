@@ -250,7 +250,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     """Such a program would run the added controller as the plain lag rule, without a word."""
     script = kit()
     r = _check(script, None)
-    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (1288 runs)", r.stdout   # 720 + 13 + 178 + 373 + 4
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "PREFLIGHT OK (1468 runs)", r.stdout   # 720 + 13 + 178 + 373 + 184
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [f"stage {stage}" for stage in tk.NOT_CHOSEN]
     _forget(script, "lag_rule_price_profile", "stall_repair")
     for stage in (SMOKE, EVAL):
@@ -263,7 +263,7 @@ def test_a_stage_with_parts_that_the_program_does_not_read_is_refused(kit):
     assert [line.split(": ")[1] for line in r.stdout.splitlines()[:-1]] == [
         f"stage {stage}" for stage in (SMOKE, EVAL, "s13_fanout_smoke", "s13_trace", "s13_rtt200", "s13_mixed", "s13_steady", "s13_stall",
                                kc.SHORTEN_SMOKE, "s15_own", "s15_mixed_own", "s15_native_trace", "s15_native_steady", "s15_steady", "s15_rtt200", "s15_trace", "s15_cnn", "s15_mixed",
-                               *tk.NOT_CHOSEN)]
+                               "s17_natural", "s17_light", *tk.NOT_CHOSEN)]
 
 
 def test_the_older_stages_do_not_need_the_added_parts(kit):

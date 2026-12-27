@@ -92,7 +92,7 @@ def test_the_contents_of_the_added_controller_stand_in_one_line(kit):  # noqa: F
     assert r.returncode == 1 and "s13_fanout_smoke" in r.stdout, r.stdout     # its lists are those of the other program
     assert script("balanced_lists.py").returncode == 0
     r = script("preflight.py", "--split-rows", ROWS)
-    assert r.returncode == 0 and "PREFLIGHT OK (1288 runs)" in r.stdout, r.stdout
+    assert r.returncode == 0 and "PREFLIGHT OK (1468 runs)" in r.stdout, r.stdout
     changed = 0
     for path in script.lists.glob("s13_*.txt"):
         for a, b in zip(old[path.name].splitlines(), path.read_text(encoding="utf-8").splitlines(), strict=True):

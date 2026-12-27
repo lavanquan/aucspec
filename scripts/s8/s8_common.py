@@ -326,10 +326,10 @@ TUNED_SCALE = {
 # fixed_depth_3, wisp and target_lift: the target rate. windowed_fairness: the scale. goodspeed: the budget in tokens. FCFS has no setting,
 # and the lag rule with and without the added parts keeps its constants. After a change, run balanced_lists.py.
 NATURAL_SETTINGS: dict[int, dict[str, float | None]] = {
-    8: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
-    16: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
-    40: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
-    64: {"fixed_depth_2": None, "fixed_depth_3": None, "wisp": None, "goodspeed": None, "target_lift": None, "windowed_fairness": None},
+    8: {"fixed_depth_2": 1, "fixed_depth_3": 1, "wisp": 10.6, "goodspeed": 100, "target_lift": 170.9, "windowed_fairness": 400000},
+    16: {"fixed_depth_2": 1, "fixed_depth_3": 1, "wisp": 15, "goodspeed": 100, "target_lift": 50.62, "windowed_fairness": 1250000},
+    40: {"fixed_depth_2": 9.7, "fixed_depth_3": 2, "wisp": 10.8, "goodspeed": 110, "target_lift": 12.6, "windowed_fairness": 800000},
+    64: {"fixed_depth_2": 5.1, "fixed_depth_3": 5.61, "wisp": 6.3, "goodspeed": 120, "target_lift": 6.885, "windowed_fairness": 700000},
 }
 
 

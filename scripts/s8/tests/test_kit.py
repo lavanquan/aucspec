@@ -65,9 +65,9 @@ S13_RUNS = {"s13_fanout_smoke": 4, "s13_cnn_smoke": 9, "s13_cnn_fanout": 50,
             "s13_trace": 20, "s13_rtt200": 20, "s13_mixed": 10, "s13_steady": 60, "s13_stall": 6, "s13_shorten_smoke": 2, "s13_light": 10}
 S15_RUNS = {"s15_own": 100, "s15_mixed_own": 20, "s15_native_trace": 10, "s15_native_steady": 20,
             "s15_steady": 115, "s15_rtt200": 30, "s15_trace": 30, "s15_cnn": 18, "s15_mixed": 30}
-# Without the two stages whose settings are not chosen yet: they have no runs, and preflight names them
-S17_RUNS = {"s17_pilot": 2, "s17_answers": 2}
-NOT_CHOSEN = ["s17_natural", "s17_light"]
+# All four s17 stages now have their settings chosen
+S17_RUNS = {"s17_pilot": 2, "s17_answers": 2, "s17_natural": 90, "s17_light": 90}
+NOT_CHOSEN: list[str] = []
 WITH_ADDED_PARTS = sum(runs for stage, runs in S13_RUNS.items() if not pf.missing_options(
     {word for _, arm in kc.PLANNED_RUNS[stage].values() for word in arm.words}))
 
@@ -85,14 +85,14 @@ def test_preflight_passes_on_every_shipped_list():
     """The stages that are only packed again are left out of the count, and so are those that the program cannot run yet."""
     r = run_preflight("--split-rows", "7473")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 373 + 4} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({720 + WITH_ADDED_PARTS + 373 + 184} runs)"
 
 
 def test_lines_of_the_stages_packed_again_still_pass(tmp_path):
     """Their lines are those that ran: with the gate go, every check passes on them as before (720 + 87 + 12 runs)."""
     r = run_preflight("--split-rows", "train=7473,test=1319,cnn_dailymail/test=11490", "--stages-file", str(_stages_all_go(tmp_path)))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 373 + 4} runs)"
+    assert r.stdout.strip().splitlines()[-1] == f"PREFLIGHT OK ({819 + WITH_ADDED_PARTS + 373 + 184} runs)"
 
 
 def test_shipped_lists_follow_the_stage_table():
@@ -122,7 +122,7 @@ def test_shipped_lists_follow_the_stage_table():
     assert sum(len(t) for s, t in tags.items() if s not in kc.PAPER_STAGES and s not in kc.LAG_STAGES and s not in kc.RA_STAGES and s not in kc.S11_STAGES) == 110 + 2   # s17_answers
     assert sum(len(t) for s, t in tags.items() if s in kc.LAG_STAGES) == 89
     assert sum(len(t) for s, t in tags.items() if s in kc.RA_STAGES) == 154
-    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 373 + 2   # s17_pilot
+    assert sum(len(t) for s, t in tags.items() if s in kc.S11_STAGES) == 172 + 54 + 191 + 373 + 182   # s17_pilot, s17_natural, s17_light
     assert sum(len(t) for s, t in tags.items() if s in kc.PAPER_STAGES) == 240
     assert tags["loadsweep"][0].endswith("_repeat")          # the repeat run opens list A
     first_b = kc.read_list(kc.LISTS_DIR / "loadsweep_1B.txt")[0]
