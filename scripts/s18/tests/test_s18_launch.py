@@ -70,6 +70,7 @@ rc=0; line=OK
 while read -r word code; do case "$*" in *"$word"*) rc=$code ;; esac; done < "$AUCSPEC_REPO/results/FAKE"
 [ "$rc" = 3 ] && line=PROBLEM
 [ "$rc" = silent ] && exit 0
+cp "$out.meta" "$out/meta_during_the_run" 2>/dev/null
 echo "$line" > "$out/check.txt"
 exit $rc
 """
@@ -142,6 +143,22 @@ def test_launcher(tmp_path):
     assert (meta["slot"], meta["devices"], meta["exit"]) == ("1", "2", "0")
     assert set(repo.text("limits.txt").splitlines()) == {"timeout 900"}
     assert not [word for word in FORBIDDEN if word in repo.output]
+
+
+def check_start(tmp_path, edit=None) -> None:
+    """A job that is stopped leaves the start of its run, and no end."""
+    repo = Repo(tmp_path, edit)
+    repo.launch("timing_32b.txt", "s18_32b")
+    during = dict(row.split("=", 1) for row in repo.text("s18/s18_32b/runs/timing_32b/meta_during_the_run").splitlines())
+    after = dict(row.split("=", 1) for row in repo.text("s18/s18_32b/runs/timing_32b.meta").splitlines())
+    assert list(during) == ["tag", "job", "slot", "devices", "node", "start"]
+    assert during["start"].isdigit() and during.items() <= after.items() and after["exit"] == "0"
+
+
+def test_the_start_is_written_before_the_run(tmp_path):
+    check_start(tmp_path / "a")
+    with pytest.raises(AssertionError):
+        check_start(tmp_path / "b", ("run_slots.sh", '"$start" > "$out.meta"', '"$start" > /dev/null'))
 
 
 def test_tags_of_the_launcher_and_limits(tmp_path):
@@ -293,7 +310,7 @@ def test_package(tmp_path):
     (repo.folder / "results/s18/s18_ordinary/jobs/s18_ordinary_2_1.out").write_text("x\n")
     done = repo.bash("scripts/s18/package_s18.sh", "s18_ordinary")
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "results/s18/packages/s18_s18_ordinary.tar.gz: 7 run folders, 7 with a meta file"
+    assert done.stdout.strip() == "results/s18/packages/s18_s18_ordinary.tar.gz: 7 run folders, 7 of them ended"
     archive = repo.folder / "results/s18/packages/s18_s18_ordinary.tar.gz"
     digest, name = archive.with_name(archive.name + ".sha256").read_text().split()
     assert (digest, name) == (hashlib.sha256(archive.read_bytes()).hexdigest(), archive.name)
@@ -306,6 +323,15 @@ def test_package(tmp_path):
     again = repo.bash("scripts/s18/package_s18.sh", "s18_ordinary")
     assert again.returncode == 1 and "not overwritten" in again.stderr and archive.read_bytes() == before
     assert repo.bash("scripts/s18/package_s18.sh", "s18_first").returncode == 1
+
+
+def test_package_counts_a_stopped_run_as_not_ended(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.launch("timing_32b.txt", "s18_32b")
+    meta = repo.folder / "results/s18/s18_32b/runs/timing_32b.meta"
+    meta.write_text("".join(row + "\n" for row in meta.read_text().splitlines() if not row.startswith(("end=", "exit="))))
+    done = repo.bash("scripts/s18/package_s18.sh", "s18_32b")
+    assert done.stdout.strip().endswith("1 run folders, 0 of them ended")
 
 
 # ---- preflight ----

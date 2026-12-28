@@ -53,6 +53,8 @@ run_slot(){ # slot
     mkdir "$out" || { echo "$tag exit=97"; continue; }
     limit=900; [ "$script" = scripts/s18/step_timing.py ] && limit=2700
     start=$(date +%s)
+    # written before the run too, so that the start is known if the job is stopped; a meta file without exit= is a run that did not end
+    printf 'tag=%s\njob=%s\nslot=%s\ndevices=%s\nnode=%s\nstart=%s\n' "$tag" "$JOB" "$slot" "$devices" "$NODE" "$start" > "$out.meta"
     ROCR_VISIBLE_DEVICES=$devices timeout "$limit" bash scripts/s8/python_env_s8.sh "$script" $arguments --out-dir "$out" \
       > "$out.log" 2>&1 < /dev/null
     rc=$?

@@ -75,6 +75,8 @@ Its output is `results/s18/<stage>/jobs/<stage>_<job>_<jobid>.out`: one line `<t
 **If the last line is absent or a run has another code than 0, please send the job output and do not submit the job again.** We answer with
 what to do.
 
+The times of a run are in `<tag>.meta`. If a job is stopped, that file has the start and no end. Please pack it as it is.
+
 ## 4. Pack and send, as soon as all jobs of a stage have ended
 
 ```bash

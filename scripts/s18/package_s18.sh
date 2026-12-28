@@ -19,6 +19,6 @@ if command -v sha256sum > /dev/null; then SUM="sha256sum"; else SUM="shasum -a 2
 runs=0; ended=0
 for d in "$STAGE"/runs/*/; do
   [ -d "$d" ] || continue
-  runs=$((runs + 1)); [ -f "${d%/}.meta" ] && ended=$((ended + 1))
+  runs=$((runs + 1)); grep -q '^exit=' "${d%/}.meta" 2>/dev/null && ended=$((ended + 1))
 done
-echo "results/s18/packages/$NAME: $runs run folders, $ended with a meta file"
+echo "results/s18/packages/$NAME: $runs run folders, $ended of them ended"
