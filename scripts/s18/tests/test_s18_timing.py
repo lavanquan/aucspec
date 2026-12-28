@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import ast
-import csv
-import gzip
 import json
 import statistics
 import sys
