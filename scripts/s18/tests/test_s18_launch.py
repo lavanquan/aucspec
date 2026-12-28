@@ -257,7 +257,7 @@ def test_submit_main_stage(tmp_path):
 
 
 @pytest.mark.parametrize("stage,gres,time,name", [("s18_first", 8, "1:00:00", "first"), ("s18_timing", 8, "1:00:00", "timing"),
-                                                  ("s18_32b", 3, "0:30:00", "timing_32b")])
+                                                  ("s18_32b", 3, "0:45:00", "timing_32b")])
 def test_submit_other_stages(tmp_path, stage, gres, time, name):
     code, jobs, err = submitted(Repo(tmp_path / "repo"), stage)
     assert code == 0, err

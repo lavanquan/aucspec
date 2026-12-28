@@ -33,7 +33,7 @@ all its stages are packed.
 |---|---|---|---|
 | 1 | `bash scripts/s18/submit_s18.sh s18_first` | 1 job, 8 GPUs | 1 h |
 | 2 | `bash scripts/s18/submit_s18.sh s18_ordinary`, when the job of step 1 has ended | 5 jobs, 8 GPUs each | 20 min each |
-| 3 | `bash scripts/s18/submit_s18.sh s18_32b`, only with complete 32B weights | 1 job, 3 GPUs | 30 min |
+| 3 | `bash scripts/s18/submit_s18.sh s18_32b`, only with complete 32B weights | 1 job, 3 GPUs | 45 min |
 
 - Step 2 checks the two test runs of step 1 itself. If it refuses, please pack `s18_first`, send it, and submit nothing else.
 - The 5 jobs of step 2 may run at the same time, in any order. `bash scripts/s18/submit_s18.sh s18_ordinary 1` submits only the first one.
@@ -50,7 +50,7 @@ If `sbatch` refuses a job with 3 GPUs, the same job with 8:
 
 ```bash
 mkdir -p results/s18/s18_32b/jobs
-sbatch --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --time=0:30:00 --job-name=s18_32b_1 \
+sbatch --partition=gpu --account=pawsey1257-gpu --gres=gpu:8 --time=0:45:00 --job-name=s18_32b_1 \
   --output=results/s18/s18_32b/jobs/s18_32b_1_%j.out \
   scripts/s18/run_slots.sh results/s18/s18_32b scripts/s18/lists/timing_32b.txt
 ```

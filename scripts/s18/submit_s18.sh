@@ -14,7 +14,7 @@ GRES=gpu:8; TIME=1:00:00; JOBS=1
 case "$STAGE" in
   s18_first|s18_timing) ;;
   s18_ordinary) TIME=0:20:00; JOBS="1 2 3 4 5" ;;
-  s18_32b) GRES=gpu:3; TIME=0:30:00 ;;
+  s18_32b) GRES=gpu:3; TIME=0:45:00 ;;
   *) usage ;;
 esac
 if [ -n "$ONLY_JOB" ]; then
