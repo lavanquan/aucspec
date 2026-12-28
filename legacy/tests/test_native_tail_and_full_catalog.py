@@ -36,7 +36,9 @@ CALL_SITES = [
     "legacy/scripts/validate_correctness.py",
     "scripts/collect_trace.py",
     "scripts/s7/native_check.py",
+    "scripts/s18/step_timing.py",
 ]
+PASSES_TAIL = {"legacy/src/edge_specsim/simulator.py", "scripts/s18/step_timing.py"}
 
 
 class _Blocks:
@@ -248,7 +250,7 @@ def test_every_call_site_binds_with_the_new_signature(tc):
         bound = sig.bind(object(), *[object()] * len(call.args), **{k.arg: object() for k in call.keywords})
         found.append(rel)
         passes_tail = "native_tail" in bound.arguments
-        assert passes_tail == rel.endswith("simulator.py"), rel
+        assert passes_tail == (rel in PASSES_TAIL), rel
     assert found == CALL_SITES
 
 
@@ -256,7 +258,7 @@ def test_call_site_list_is_complete():
     hits = []
     for path in sorted(REPO.rglob("*.py")):
         rel = path.relative_to(REPO).as_posix()
-        if rel.startswith(("legacy/tests/", "tests/", "scripts/s8/")) or "/." in "/" + rel:
+        if rel.startswith(("legacy/tests/", "tests/", "scripts/s8/", "scripts/s18/tests/")) or "/." in "/" + rel:
             continue
         if "VLLMCandidateVerifier(" in path.read_text(encoding="utf-8", errors="ignore"):
             hits.append(rel)
