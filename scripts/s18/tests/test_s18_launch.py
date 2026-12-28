@@ -352,3 +352,41 @@ def test_weights_in_the_cache(tmp_path):
     (repo / "refs" / "main").write_text("abc\n")
     assert sc.find_weights(("Org/Name",), str(tmp_path)) == ("Org/Name", repo / "snapshots" / "abc")
     assert isinstance(sc.find_weights(("Org/Other",), str(tmp_path)), list)
+
+
+# ---- download of the 32B weights ----
+
+HUB = """
+import json, os
+from pathlib import Path
+def snapshot_download(repo, *, local_dir, token, allow_patterns):
+    assert os.environ["HF_HUB_OFFLINE"] == "0" and token is False and repo == "Qwen/Qwen2.5-32B-Instruct"
+    assert allow_patterns == ["*.safetensors", "*.json", "merges.txt", "vocab.json"]
+    with open("results/downloads.txt", "a") as handle:
+        handle.write(local_dir + "\\n")
+    names = ["config.json", "tokenizer.json", "tokenizer_config.json", "a.safetensors"]
+    for name in names[:int(os.environ["FILES"])]:
+        Path(local_dir, name).write_text("x")
+    Path(local_dir, "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "a.safetensors"}}))
+"""
+
+
+def test_fetch_32b(tmp_path):
+    repo, target = Repo(tmp_path / "repo"), tmp_path / "models" / "Qwen2.5-32B-Instruct"
+    common = (KIT / "s18_common.py").read_text().replace("/scratch/pawsey1257/quanla/models/Qwen2.5-32B-Instruct", str(target))
+    (repo.folder / "scripts/s18/s18_common.py").write_text(common)
+    (repo.folder / "scripts/s18/fetch_32b.sh").write_text((KIT / "fetch_32b.sh").read_text())
+    for name in ("s8_common.py", "preflight.py"):
+        shutil.copy(KIT.parent / "s8" / name, repo.folder / "scripts/s8" / name)
+    (repo.folder / "scripts/s8/python_env_s8.sh").write_text(f'export HF_HUB_OFFLINE=1; exec "{sys.executable}" "$@"\n')
+    (repo.folder / "hub").mkdir()
+    (repo.folder / "hub/huggingface_hub.py").write_text(HUB)
+    env = {"PYTHONPATH": str(repo.folder / "hub"), "HF_HUB_CACHE": str(tmp_path / "cache")}
+    short = repo.bash("scripts/s18/fetch_32b.sh", FILES="3", **env)
+    if "80 GB needed" in short.stderr:
+        pytest.skip("less than 80 GB free here")
+    assert short.returncode == 1 and "a.safetensors missing" in short.stderr
+    done = repo.bash("scripts/s18/fetch_32b.sh", FILES="4", **env)
+    assert (done.returncode, done.stdout.strip()) == (0, f"32B complete in {target}")
+    again = repo.bash("scripts/s18/fetch_32b.sh", FILES="4", **env)
+    assert again.returncode == 0 and repo.text("downloads.txt").splitlines() == [str(target)] * 2

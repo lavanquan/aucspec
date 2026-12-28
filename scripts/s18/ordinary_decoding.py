@@ -97,9 +97,8 @@ class VllmEngine:
     @classmethod
     def load(cls, config: dict) -> "VllmEngine":
         """The engine of the earlier runs (the arguments of scripts/s8/agreement_by_position.py)."""
+        from edge_specsim.target_client import _hf_token  # first: it makes vLLM importable beside this transformers
         from vllm import LLM
-
-        from edge_specsim.target_client import _hf_token
 
         models = config["models"]
         arguments = dict(
@@ -203,6 +202,12 @@ class Streams:
         if self.process.returncode != 0:
             raise RuntimeError(f"stream_reader.py ended with exit code {self.process.returncode}")
         return json.loads(out)["clients"]
+
+    def stop(self) -> None:
+        """Ends the reader without its report, after an error."""
+        if self.process.returncode is None:
+            self.process.kill()
+            self.process.communicate()
 
 
 # ---- the loop ----
@@ -551,6 +556,14 @@ def execute(run: sc.Run, folder: Path, load_engine: Callable, prepare: Callable,
     round_trips = [client.rtt_ms for client in clients[:run.clients]]
 
     streams = Streams(run.clients)
+    try:
+        return measure(run, folder, config, prompts, tokenizer, catalog_sha256, round_trips, streams, load_engine, timer)
+    finally:
+        streams.stop()
+
+
+def measure(run: sc.Run, folder: Path, config: dict, prompts: list, tokenizer: Any, catalog_sha256: str, round_trips: list[float],
+            streams: Streams, load_engine: Callable, timer: Callable[[], float]) -> tuple[list[str], list[str]]:
     engine = load_engine(config)
     if engine.max_num_seqs < run.clients:
         raise RunProblem(f"max_num_seqs {engine.max_num_seqs} of the engine is below the {run.clients} clients")

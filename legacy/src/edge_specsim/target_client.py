@@ -195,6 +195,7 @@ class VLLMCandidateVerifier:
         seed: int = 0,
         verify_mode: str = "prompt_logprobs",
         native_tail: int = NATIVE_TAIL,
+        tensor_parallel_size: int = 1,
     ) -> None:
         # native_tail (v1_native only): prompt positions recomputed and
         # pythonized per request; a depth g needs native_tail >= g + 1.
@@ -251,7 +252,7 @@ class VLLMCandidateVerifier:
         try:
             self.llm = LLM(
                 model=model_name,
-                tensor_parallel_size=1,
+                tensor_parallel_size=tensor_parallel_size,
                 gpu_memory_utilization=gpu_memory_utilization,
                 max_model_len=max_model_len,
                 max_logprobs=requested_max_logprobs,
