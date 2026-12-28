@@ -1,0 +1,4 @@
+0	0	scripts/s19/check_timing.py	--target 7b --check today --contexts 300
+1	1	scripts/s19/check_timing.py	--target 7b --check open --contexts 300
+2	2	scripts/s19/draft_timing.py	--contexts 300,2000
+3	3	scripts/s19/check_timing.py	--target 14b --check open --contexts 300
