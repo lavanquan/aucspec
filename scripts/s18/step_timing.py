@@ -44,7 +44,8 @@ import s18_common as sc  # noqa: E402
 
 MAX_MODEL_LEN = 8192
 CONTEXTS = (300, 2000, 4000)
-REQUIRED_SIZES = (16, 64)  # measured first
+FIRST_SIZES = (16, 64)
+MAY_BE_MISSING = {("step", 128)}   # every other size of STEP_SIZES and CHECK_SIZES that is missing is a PROBLEM
 STEP_SIZES = {300: (16, 64, 8, 32, 128), 2000: (16, 64, 8, 32), 4000: (16, 64, 8, 32)}
 CHECK_SIZES = (16, 64, 1, 4, 8, 11, 32)
 FULL_STEPS = 96
@@ -364,10 +365,12 @@ class Timings:
                         for i, text in enumerate(texts)]
             self.watch.step += 1
             self.watch.billed = True
-            t0 = self.timer()
-            results = self.bench.verify(requests)
-            t1 = self.timer()
-            self.watch.billed = False
+            try:
+                t0 = self.timer()
+                results = self.bench.verify(requests)
+                t1 = self.timer()
+            finally:
+                self.watch.billed = False
             if call > 1:
                 rows.append([context, kind, size, call, 1000.0 * (t1 - t0), "", "", "", "",
                              sum(r.accepted_length for r in results), size * drafts, drafts])
@@ -390,11 +393,11 @@ class Timings:
     def run(self, contexts: list[int]) -> None:
         for place, context in enumerate(contexts):
             self.write_check(contexts[:place], context)  # stands if the job is killed in this context
-            others = [m for m in STEP_SIZES[context] if m not in REQUIRED_SIZES], [b for b in CHECK_SIZES if b not in REQUIRED_SIZES]
-            for m in REQUIRED_SIZES:
+            others = [m for m in STEP_SIZES[context] if m not in FIRST_SIZES], [b for b in CHECK_SIZES if b not in FIRST_SIZES]
+            for m in FIRST_SIZES:
                 self._measured(lambda: self.steps(context, m), f"step {m} at context {context}")
             self._measured(lambda: self.questions(context), f"question at context {context}")
-            for b in REQUIRED_SIZES:
+            for b in FIRST_SIZES:
                 self._measured(lambda: self.checks(context, b, DRAFTS, "check"), f"check {b} at context {context}")
             self.write()
             self.agreement(context)
@@ -437,9 +440,9 @@ class Timings:
 
         problems = []
         for context in contexts:
-            for size in REQUIRED_SIZES:
-                for kind, wanted in (("step", FULL_STEPS), ("check", CHECK_CALLS - 1)):
-                    if count(context, kind, size) != wanted:
+            for kind, sizes, wanted in (("step", STEP_SIZES[context], FULL_STEPS), ("check", CHECK_SIZES, CHECK_CALLS - 1)):
+                for size in sorted(sizes):
+                    if count(context, kind, size) != wanted and (kind, size) not in MAY_BE_MISSING:
                         problems.append(f"{kind} {size} at context {context} has {count(context, kind, size)} rows, {wanted} expected")
             if count(context, "question", QUESTION_ANSWERS) != QUESTIONS:
                 problems.append(f"question at context {context} has {count(context, 'question', QUESTION_ANSWERS)} rows, {QUESTIONS} expected")

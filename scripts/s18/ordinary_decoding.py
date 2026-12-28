@@ -273,16 +273,18 @@ def billed_step(engine: Any, additions: list[tuple], send: Callable, timer: Call
     """The part of a step that moves the clock: add the new requests, one engine step, write its events.
     additions: arguments of engine.add. send gets each output. Returns the outputs and the four times in s."""
     watch.billed = True
-    t0 = timer()
-    for addition in additions:
-        engine.add(*addition)
-    t1 = timer()
-    outputs = engine.step()
-    t2 = timer()
-    for output in outputs:
-        send(output)
-    t3 = timer()
-    watch.billed = False
+    try:
+        t0 = timer()
+        for addition in additions:
+            engine.add(*addition)
+        t1 = timer()
+        outputs = engine.step()
+        t2 = timer()
+        for output in outputs:
+            send(output)
+        t3 = timer()
+    finally:
+        watch.billed = False
     return outputs, t0, t1, t2, t3
 
 

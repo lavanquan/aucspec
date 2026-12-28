@@ -337,11 +337,56 @@ def test_missing_sizes(tmp_path, monkeypatch):
     assert code == 0
     assert (out / "check.txt").read_text(encoding="utf-8").splitlines() == [
         "OK", "NOTE not measured: step 128 at context 300: the memory for the contexts is too small"]
+
+
+def lost(bench, kind, size):
+    """The engine serves this size not as planned: a step with size answers leaves one out, or a check gives no time."""
+    if kind == "check":
+        verify = bench.verify
+
+        def changed(requests):
+            if (len(requests), len(requests[0][1].token_ids)) == (size, 8):
+                raise st.NotMeasured("left out")
+            return verify(requests)
+        bench.verify = changed
+    else:
+        leave_one_out(bench.engine, size)
+    return bench
+
+
+def leave_one_out(engine, size):
+    """With size timed answers in the engine, the first one gets no token. Timed answers have limits below 200."""
+    add, step, limits = engine.add, engine.step, {}
+
+    def changed(request_id, prompt, limit, *rest):
+        limits[request_id] = limit
+        return add(request_id, prompt, limit, *rest)
+
+    def shorter():
+        whole = len(engine.running) + len(engine.waiting) == size
+        outputs = step()
+        return outputs[1:] if whole and limits[outputs[0][0]] < 200 else outputs
+    engine.add, engine.step = changed, shorter
+
+
+@pytest.mark.parametrize("kind, size, wanted", [("step", m, 96) for m in (8, 16, 32, 64)] + [("check", b, 30) for b in (1, 4, 8, 11, 16, 32, 64)])
+def test_each_missing_size_is_a_problem(tmp_path, monkeypatch, kind, size, wanted):
+    line = f"{kind} {size} at context 300 has 0 rows, {wanted} expected"
+
+    def check(module):
+        monkeypatch.setattr(module, "NotMeasured", st.NotMeasured)
+        code, out, _ = run_main(module, tmp_path, monkeypatch, lost(FakeBench(Clock()), kind, size))
+        found = [x for x in lines_of(out) if not x.startswith(("NOTE", "question"))]  # 16 answers also carry the questions
+        assert (code, found) == (3, ["PROBLEM", line])
+    check(st)
+    rejects(check, mutant("step_timing", ('MAY_BE_MISSING = {("step", 128)}', f'MAY_BE_MISSING = {{("step", 128), ("{kind}", {size})}}')))
+
+
+def test_missing_questions_are_a_problem(tmp_path, monkeypatch):
     bench = FakeBench(Clock())
-    bench.engine.kv_tokens = 30 * 368  # a required size is missing
+    leave_one_out(bench.engine, 17)
     code, out, _ = run_main(st, tmp_path, monkeypatch, bench)
-    text = (out / "check.txt").read_text(encoding="utf-8")
-    assert code == 3 and "step 64 at context 300 has 0 rows, 96 expected" in text and "check 64 at context 300 has 0 rows" in text
+    assert code == 3 and "question at context 300 has 0 rows, 8 expected" in lines_of(out)
 
 
 def check_not_loading(module, tmp_path, monkeypatch) -> None:
