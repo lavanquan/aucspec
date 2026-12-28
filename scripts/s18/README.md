@@ -77,10 +77,18 @@ what to do.
 
 The times of a run are in `<tag>.meta`. If a job is stopped, that file has the start and no end. Please pack it as it is.
 
-## 4. Pack and send, as soon as all jobs of a stage have ended
+## 4. Pack and send, only after all jobs of a stage have ended
+
+First check that `squeue --me` shows no job of the stage any more. A package made earlier lacks runs. Then:
 
 ```bash
 bash scripts/s18/package_s18.sh <stage>     # s18_first, s18_ordinary or s18_32b
+```
+
+If a package was made too early, delete it and its `.sha256` file before you make the new one:
+
+```bash
+rm results/s18/packages/s18_<stage>.tar.gz results/s18/packages/s18_<stage>.tar.gz.sha256
 ```
 
 Please send for each stage:
@@ -88,7 +96,7 @@ Please send for each stage:
 - `results/s18/packages/s18_<stage>.tar.gz` and its `.sha256` file,
 - the job output files of the stage.
 
-Please pack also if some runs failed. A package is never overwritten. The run folders stay on the cluster.
+Please pack also if some runs failed. The script never overwrites a package. The run folders stay on the cluster.
 
 ## Tests (CPU)
 
