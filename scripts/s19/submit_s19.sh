@@ -2,6 +2,7 @@
 # usage: bash scripts/s19/submit_s19.sh STAGE [JOB [again]]
 #        bash scripts/s19/submit_s19.sh --dry-run STAGE     prints the sbatch commands and submits nothing
 #   s19_check     1 job with 4 devices: checks and draft model, times and correct tokens
+#   s19_check7    1 job with 1 device: today's check and repair A of the 7B target
 #   s19_check14   1 job with 1 device: today's check of the 14B target, only if we ask for it
 # "again": only if we ask for it, after a job that lost its node. Runs whose folder is there are skipped (exit 97).
 # Runs preflight.py first and submits nothing if it fails or if the worktree is changed.
@@ -9,10 +10,11 @@
 # Output: results/s19/<STAGE>/ (runs/, jobs/<stage>_<job>_<jobid>.out).
 DRY=""; [ "$1" = --dry-run ] && { DRY=1; shift; }
 STAGE=$1; ONLY_JOB=${2:-}; AGAIN=${3:-}
-usage(){ echo "usage: submit_s19.sh [--dry-run] s19_check|s19_check14 [JOB [again]]" >&2; exit 2; }
+usage(){ echo "usage: submit_s19.sh [--dry-run] s19_check|s19_check7|s19_check14 [JOB [again]]" >&2; exit 2; }
 JOBS=1; TIME=0:50:00
 case "$STAGE" in
   s19_check) GRES=gpu:4; LISTS=check.txt ;;
+  s19_check7) GRES=gpu:1; LISTS=check7.txt ;;
   s19_check14) GRES=gpu:1; LISTS=check14.txt ;;
   *) usage ;;
 esac

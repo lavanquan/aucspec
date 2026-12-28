@@ -1,0 +1,1 @@
+0	0	scripts/s19/check_timing.py	--target 7b --check today --contexts 300

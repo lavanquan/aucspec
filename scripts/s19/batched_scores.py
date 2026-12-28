@@ -3,7 +3,9 @@
 Today's check asks for the log probabilities of a prompt, i.e., of the context and the drafted tokens. For these the
 engine runs the output layer once for each request, one after the other, and copies three times to the memory of the CPU
 for each (v1/worker/gpu_model_runner.py:1638-1731). BatchedScores replaces this function: one run of the output layer
-and one search of the best tokens over the positions of all requests, and one copy. The result is the same.
+and one search of the best tokens over the positions of all requests, and one copy. Calls above MAX_POSITIONS positions
+(only the untimed first call of a large batch, where the prefix cache is empty) are split into chunks of at most
+MAX_POSITIONS so the logprob tensors fit in GPU memory. The result is the same.
 
   scores = BatchedScores(llm)
   scores.on(); ...; scores.off()
@@ -26,6 +28,18 @@ def runner_of(llm: Any) -> Any:
     if not hasattr(executor, "driver_worker"):
         raise RuntimeError("the workers of this engine are processes of their own")
     return executor.driver_worker.worker.model_runner
+
+
+MAX_POSITIONS = 4096
+
+
+def _score_chunk(runner: Any, hidden_states: torch.Tensor, rows: torch.Tensor, tokens: torch.Tensor,
+                 count: int) -> list[torch.Tensor]:
+    logits = runner.model.compute_logits(hidden_states[rows.to(hidden_states.device, non_blocking=True)], None)
+    logprobs = runner.sampler.compute_logprobs(logits)
+    del logits
+    found = runner.sampler.gather_logprobs(logprobs, count, tokens.to(hidden_states.device, non_blocking=True))
+    return [tensor.cpu() for tensor in found]  # waits for the GPU
 
 
 def prompt_scores(runner: Any, hidden_states: torch.Tensor, scheduler_output: Any) -> dict[str, Any]:
@@ -56,10 +70,12 @@ def prompt_scores(runner: Any, hidden_states: torch.Tensor, scheduler_output: An
     for count, parts in groups.items():
         rows = torch.cat([torch.arange(offset, offset + positions) for _, _, positions, offset, _ in parts])
         tokens = torch.tensor([token for part in parts for token in part[4]])
-        logits = runner.model.compute_logits(hidden_states[rows.to(hidden_states.device, non_blocking=True)], None)
-        found = runner.sampler.gather_logprobs(runner.sampler.compute_logprobs(logits), count,
-                                               tokens.to(hidden_states.device, non_blocking=True))
-        found = [tensor.cpu() for tensor in found]  # waits for the GPU
+        if len(rows) <= MAX_POSITIONS:
+            found = _score_chunk(runner, hidden_states, rows, tokens, count)
+        else:
+            chunks = [_score_chunk(runner, hidden_states, rows[i:i + MAX_POSITIONS], tokens[i:i + MAX_POSITIONS], count)
+                      for i in range(0, len(rows), MAX_POSITIONS)]
+            found = [torch.cat(tensors, dim=0) for tensors in zip(*chunks)]
         first = 0
         for kept, start, positions, _, _ in parts:
             for whole, part in zip(kept, found):

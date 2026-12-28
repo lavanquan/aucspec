@@ -31,6 +31,7 @@ stages are packed. The worktree of the s18 runs and its output are not touched.
 | Command | Jobs | Time limit |
 |---|---|---|
 | `bash scripts/s19/submit_s19.sh s19_check` | 1 job, 4 GPUs | 50 min |
+| `bash scripts/s19/submit_s19.sh s19_check7` | 1 job, 1 GPU | 50 min |
 | `bash scripts/s19/submit_s19.sh s19_check14`, only if we ask for it | 1 job, 1 GPU | 50 min |
 
 - The command runs the preflight first and submits nothing if a check fails or if the worktree is changed.

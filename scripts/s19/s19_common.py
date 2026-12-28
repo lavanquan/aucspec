@@ -124,12 +124,14 @@ class Stage:
 
 
 STAGES = {"s19_check": Stage(("check.txt",), 4, "0:50:00"),
+          "s19_check7": Stage(("check7.txt",), 1, "0:50:00"),
           "s19_check14": Stage(("check14.txt",), 1, "0:50:00")}  # only if we ask for it
 
 
 def job_lists() -> dict[str, list[Line]]:
     """Name of each list file and its lines."""
-    return {"check14.txt": [Line(0, "0", CHECK_SCRIPT, "--target 14b --check today --contexts 300")], "check.txt": [
+    return {"check7.txt": [Line(0, "0", CHECK_SCRIPT, "--target 7b --check today --contexts 300")],
+            "check14.txt": [Line(0, "0", CHECK_SCRIPT, "--target 14b --check today --contexts 300")], "check.txt": [
         Line(0, "0", CHECK_SCRIPT, "--target 7b --check today --contexts 300"),
         Line(1, "1", CHECK_SCRIPT, "--target 7b --check open --contexts 300"),
         Line(2, "2", DRAFT_SCRIPT, "--contexts 300,2000"),

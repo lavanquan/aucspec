@@ -21,15 +21,20 @@ LENGTHS = {1: [40], 3: [40, 17, 90], 11: [40, 17, 90, 2, 33, 34, 35, 64, 65, 5, 
 class Layer:
     """Sums of small multiples of 1/64 are exact in float32, so the size of a batch cannot change the last bit."""
 
-    def __init__(self) -> None:
+    def __init__(self, limit: int | None = None) -> None:
         self.calls = 0
+        self.batches: list[int] = []
+        self.limit = limit
 
     def compute_logits(self, hidden, _):
         self.calls += 1
+        self.batches.append(int(hidden.shape[0]))
+        if self.limit is not None and hidden.shape[0] > self.limit:
+            raise RuntimeError(f"out of memory: batch of {hidden.shape[0]} positions exceeds limit {self.limit}")
         return hidden @ LAYER
 
 
-def runner_with(lengths: list[int], first: list[int]) -> types.SimpleNamespace:
+def runner_with(lengths: list[int], first: list[int], limit: int | None = None) -> types.SimpleNamespace:
     """A worker that has computed first[i] tokens of each prompt already."""
     rng = np.random.default_rng(5)
     names = [f"r{i}" for i in range(len(lengths))]
@@ -38,12 +43,12 @@ def runner_with(lengths: list[int], first: list[int]) -> types.SimpleNamespace:
                                           req_id_to_index={name: i for i, name in enumerate(names)}),
         requests={name: types.SimpleNamespace(prompt_token_ids=rng.integers(0, WORDS, n).tolist(), num_computed_tokens=c)
                   for name, n, c in zip(names, lengths, first)},
-        device="cpu", model=Layer(), sampler=Sampler(), _sync_device=lambda: None)
+        device="cpu", model=Layer(limit=limit), sampler=Sampler(), _sync_device=lambda: None)
 
 
-def scores(function, lengths, steps):
+def scores(function, lengths, steps, limit: int | None = None):
     """Calls the function as the engine does: steps holds, for each step, the number of tokens of each request."""
-    runner, results = runner_with(lengths, [0] * len(lengths)), {}
+    runner, results = runner_with(lengths, [0] * len(lengths), limit=limit), {}
     generator = torch.Generator().manual_seed(2)
     for step in steps:
         runner.query_start_loc_np = np.cumsum([0, *step])
@@ -52,14 +57,14 @@ def scores(function, lengths, steps):
         for request, count in zip(runner.requests.values(), step):
             request.num_computed_tokens += count
     assert not runner.input_batch.num_prompt_logprobs and not runner.input_batch.in_progress_prompt_logprobs_cpu
-    return results, runner.model.calls
+    return results, runner.model.calls, runner.model.batches
 
 
 def check_equal(module, count):
     lengths = LENGTHS[count]
     parts = [n // 2 for n in lengths], [n - n // 2 for n in lengths]
     for steps in ([lengths], parts):  # the whole prompt at once, and in two steps
-        (one, _), (two, calls) = scores(GPUModelRunner._get_prompt_logprobs_dict, lengths, steps), scores(module.prompt_scores, lengths, steps)
+        (one, _, _), (two, calls, _) = scores(GPUModelRunner._get_prompt_logprobs_dict, lengths, steps), scores(module.prompt_scores, lengths, steps)
         assert list(one) == list(two) and len(one) == count
         for name in one:
             for a, b in zip(one[name], two[name]):
@@ -77,6 +82,41 @@ def test_another_order_of_the_requests_is_seen():
     check_equal(turned, 1)
     with pytest.raises((AssertionError, RuntimeError)):
         check_equal(turned, 3)
+
+
+def check_large_call_chunks_under_limit(module):
+    """First untimed call of 64 prompts: 50 requests x 165 tokens = 8,200 positions, split across chunks <= 4,096."""
+    lengths = [165] * 50
+    one, _, _ = scores(GPUModelRunner._get_prompt_logprobs_dict, lengths, [lengths])
+    two, calls, batches = scores(module.prompt_scores, lengths, [lengths], limit=4096)
+    assert calls == 3 and batches == [4096, 4096, 8]
+    assert list(one) == list(two)
+    for name in one:
+        for a, b in zip(one[name], two[name]):
+            assert a.dtype == b.dtype and torch.equal(a, b)
+
+
+def test_large_prompt_batch_is_chunked_and_matches_original_to_the_last_bit():
+    check_large_call_chunks_under_limit(batched_scores)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        check_large_call_chunks_under_limit(altered(batched_scores, ("if len(rows) <= MAX_POSITIONS:", "if True:")))
+
+
+@pytest.mark.parametrize("lengths,steps,expected_batches", [
+    ([18] * 128, [[18] * 128], [2176]),
+    ([129] * 32, [[129] * 32], [4096]),
+    ([129] * 31 + [130], [[129] * 31 + [130]], [4096, 1]),
+    ([165] * 40, [[120] * 40, [45] * 40], [4096, 704, 1760]),
+])
+def test_chunk_threshold_and_boundary_equivalence(lengths, steps, expected_batches):
+    """Timed calls (<= 4,096 positions) stay one batch; calls above 4,096 chunk cleanly across request boundaries."""
+    one, _, _ = scores(GPUModelRunner._get_prompt_logprobs_dict, lengths, steps)
+    two, calls, batches = scores(batched_scores.prompt_scores, lengths, steps, limit=4096)
+    assert calls == len(expected_batches) and batches == expected_batches
+    assert list(one) == list(two)
+    for name in one:
+        for a, b in zip(one[name], two[name]):
+            assert a.dtype == b.dtype and torch.equal(a, b)
 
 
 def test_scores_can_be_turned_on_and_off_in_an_engine():

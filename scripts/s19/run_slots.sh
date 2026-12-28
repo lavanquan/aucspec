@@ -11,7 +11,7 @@
 set -f  # the arguments are never globbed
 DRY=""; GOOD=OK
 if [ "$1" = --dry-run ]; then
-  case "$2" in s19_check|s19_check14) ;; *) echo "!! no stage $2" >&2; exit 2 ;; esac
+  case "$2" in s19_check|s19_check7|s19_check14) ;; *) echo "!! no stage $2" >&2; exit 2 ;; esac
   DRY=--dry-run; GOOD="DRY RUN OK"; O=results/s19/dry/$2; shift
 else
   O=$1

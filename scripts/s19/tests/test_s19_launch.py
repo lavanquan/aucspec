@@ -64,6 +64,8 @@ def test_lists():
         (1, "1", "check_7b_open", "--target 7b --check open --contexts 300"),
         (2, "2", "draft", "--contexts 300,2000"),
         (3, "3", "check_14b_open", "--target 14b --check open --contexts 300")]
+    assert [line.arguments for line in s19.stage_lines("s19_check7")] == ["--target 7b --check today --contexts 300"]
+    assert s19.STAGES["s19_check7"].gpus == 1 and s19.STAGES["s19_check7"].lists == ("check7.txt",)
     assert [line.arguments for line in s19.stage_lines("s19_check14")] == ["--target 14b --check today --contexts 300"]
     assert "matches.csv.gz" not in check[1].files
     assert "matches.csv.gz" in s19.Line(0, "0", s19.CHECK_SCRIPT, "--target 7b --check open --contexts 300,2000").files
@@ -72,7 +74,7 @@ def test_lists():
 def check_files(module):
     """What each script writes; the tests of the two scripts compare the same lists with a run."""
     both = {"timing.csv.gz", "inputs.csv", "gc.csv", "meta.json", "check.txt"}
-    files = {line.tag: set(line.files) for line in module.stage_lines("s19_check") + module.stage_lines("s19_check14")}
+    files = {line.tag: set(line.files) for line in module.stage_lines("s19_check") + module.stage_lines("s19_check7") + module.stage_lines("s19_check14")}
     trial = both | {"tokens.csv.gz", "differences.csv.gz", "places.csv"}
     assert files == {**dict.fromkeys(("check_7b_today", "check_7b_open", "check_14b_open", "check_14b_today"), trial), "draft": both | {"same.csv.gz"}}
     assert module.MAY_BE_EMPTY == ("differences.csv.gz", "gc.csv")
@@ -242,6 +244,7 @@ def test_launcher(tmp_path):
     assert (meta["slot"], meta["devices"], meta["exit"]) == ("1", "1", "0")
     assert repo.text("limits.txt").splitlines() == ["timeout 2820"] * 4  # 47 minutes, in a job of 50
     assert not [word for word in FORBIDDEN if word in repo.output]
+    assert repo.launch("check7.txt", "s19_check7") == {"check_7b_today": "0"}
     assert repo.launch("check14.txt", "s19_check14") == {"check_14b_today": "0"}
 
 
@@ -368,6 +371,7 @@ def test_dry_run_of_a_stage(tmp_path):
     assert not (repo.folder / "results/s19/s19_check").exists()
     repo.outcomes("14b 3\n")
     assert dry(repo) == (1, "DRY RUN FAILED")
+    assert dry(repo, "s19_check7", "check7.txt") == (0, "DRY RUN OK")
     assert dry(repo, "../s18")[0] == 2 and dry(repo, "s19_check", "none.txt")[0] == 2
 
 
@@ -639,6 +643,23 @@ def test_a_package_that_is_cut_or_not_there(tmp_path):
         assert cp.main(["s19_check", str(archive)]) == 1
 
 
+def test_package_of_s19_check7(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    finished(repo, "s19_check7")
+    done = repo.bash("scripts/s19/package_s19.sh", "s19_check7")
+    assert (done.returncode, done.stdout.splitlines()) == (
+        0, ["results/s19/packages/s19_s19_check7.tar.gz", "check_7b_today: OK", "PACKAGE OK"])
+    done = repo.bash("scripts/s19/package_s19.sh", "--check", "s19_check7")
+    assert done.returncode == 0 and done.stdout.splitlines()[-1] == "PACKAGE OK"
+    dry_repo = Repo(tmp_path / "dry")
+    finished(dry_repo, "s19_check7", dry_run=True)
+    (dry_repo.folder / "results/s19/dry").mkdir()
+    (dry_repo.folder / "results/s19/s19_check7").rename(dry_repo.folder / "results/s19/dry/s19_check7")
+    done = dry_repo.bash("scripts/s19/package_s19.sh", "--dry-run", "s19_check7")
+    assert (done.returncode, done.stdout.splitlines()[1:]) == (
+        1, ["check_7b_today: DAMAGED: it is a dry run", "PACKAGE FAILED"])
+
+
 def test_package_of_a_dry_run(tmp_path):
     repo = Repo(tmp_path / "repo")
     finished(repo, dry_run=True)
@@ -690,7 +711,7 @@ def test_preflight_sees_output_of_the_runs(preflight, monkeypatch, tmp_path):
     runs.mkdir(parents=True)
     (runs / "draft.meta").write_text("")
     assert pf.main(["--stage", "s19_check"]) == 1 and pf.main(["--stage", "s19_check", "--again"]) == 0
-    assert pf.main(["--stage", "s19_check14"]) == 0 and pf.main(["--stage", "s19_check", "--job", "2"]) == 1
+    assert pf.main(["--stage", "s19_check7"]) == 0 and pf.main(["--stage", "s19_check14"]) == 0 and pf.main(["--stage", "s19_check", "--job", "2"]) == 1
 
 
 def test_the_preflight_does_not_ask_for_the_32b_weights(preflight, monkeypatch):
