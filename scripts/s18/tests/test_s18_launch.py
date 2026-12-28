@@ -187,18 +187,30 @@ def test_an_existing_folder_is_not_touched(tmp_path):
                                         '    mkdir "$out"', 'mkdir -p "$out"'))
 
 
+WAIT_FOR_FAILURES = """
+# a run waits until the launcher has recorded as many failed runs of the job as the case names
+wait_for(){ for _ in $(seq 600); do [ "$(cat "$AUCSPEC_REPO"/results/s18/s18_ordinary/jobs/failed_*.txt | wc -l)" -ge "$1" ] && return; sleep 0.05; done; exit 9; }
+case "$*" in
+  *"fixed96 --clients 64"*) ;;                                      # slot 0, its only run: fails first
+  *"natural --clients 128"*) wait_for 1 ;;                          # slot 1: fails second
+  *"fixed96 --clients 128"*|*"natural --clients 64"*) wait_for 2 ;; # slots 2 and 3: under way during both failures
+esac
+"""
+
+
 def check_stop(tmp_path, edit=None) -> None:
     repo = Repo(tmp_path, edit)
-    # job 1: slots 1 and 2 begin with natural 128 and 96 tokens 128; both fail, so their second runs are not started
-    repo.outcomes("natural --clients 128 3\nfixed96 --clients 128 124\n".replace(" --clients ", "_"))
+    # job 1: the first runs of slots 0 and 1 fail, one after the other. Slots 1, 2 and 3 have a second run each. All three
+    # come to it when both failures are recorded, whatever the speed of the machine, and none is started.
+    repo.outcomes("4011 124\nnatural_128 3\n")
     (repo.folder / "scripts/s8/python_env_s8.sh").write_text(ENVIRONMENT.replace(
-        'case "$1" in *preflight', 'case "$*" in *"clients 128"*) ;; *) sleep 1 ;; esac\ncase "$1" in *preflight').replace(
+        'case "$1" in *preflight', WAIT_FOR_FAILURES + 'case "$1" in *preflight').replace(
         'while read -r word code; do case "$*"', 'while read -r word code; do word=${word/_/ --clients }; case "$*"'))
     codes = repo.launch("ordinary_1.txt")
-    assert (codes["ordinary_natural_n128_s5201"], codes["ordinary_fixed96_n128_s4021"]) == ("3", "124")
+    assert (codes["ordinary_fixed96_n64_s4011"], codes["ordinary_natural_n128_s5201"]) == ("124", "3")
     later = [codes[t] for t in ("ordinary_natural_n40_s5201", "ordinary_natural_n16_s5201", "ordinary_natural_n8_s5201")]
     assert later == ["96"] * 3
-    assert (codes["ordinary_natural_n64_s5201"], codes["ordinary_fixed96_n64_s4011"]) == ("0", "0")  # they ran already
+    assert (codes["ordinary_natural_n64_s5201"], codes["ordinary_fixed96_n128_s4021"]) == ("0", "0")  # they ran already
     assert not (repo.folder / "results/s18/s18_ordinary/runs/ordinary_natural_n8_s5201").exists()
 
 
@@ -206,6 +218,8 @@ def test_two_failures_stop_a_main_job(tmp_path):
     check_stop(tmp_path / "a")
     with pytest.raises(AssertionError):
         check_stop(tmp_path / "b", ("run_slots.sh", "ordinary_*) STOP_AFTER=2 ;;", "ordinary_*) STOP_AFTER=0 ;;"))
+    with pytest.raises(AssertionError):
+        check_stop(tmp_path / "c", ("run_slots.sh", "ordinary_*) STOP_AFTER=2 ;;", "ordinary_*) STOP_AFTER=3 ;;"))
 
 
 def test_failures_do_not_stop_the_first_job(tmp_path):
