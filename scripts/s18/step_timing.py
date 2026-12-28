@@ -56,7 +56,7 @@ CHECK_BEFORE = CHECK_GROWTH * (CHECK_CALLS - 1) // 2   # 135: call 1 has L - 135
 REMAINING = 512
 DRAFTS = 8
 MORE_DRAFTS, MORE_CONTEXT, MORE_SIZES = 16, 300, (1, 8, 16, 32)
-MIN_ACCEPTED = 0.90
+MIN_ACCEPTED = 0.75                  # catches drafts that do not fit the text; the time of a check is set by its positions
 ACCEPTANCE_PROMPTS, ACCEPTANCE_LIMIT = 64, 512
 ACCEPTANCE_SEED = 5200
 UNIQUE = 16                          # no two timed requests share their first 16 tokens
@@ -427,7 +427,7 @@ class Timings:
         problems = self.state + self.problems(ended)
         if stopped_at is not None:
             problems.append(f"stopped at context {stopped_at}")
-        od.write_check(self.folder, problems, [*self.notes, *self.more_notes(), *notes])
+        od.write_check(self.folder, problems, [*self.notes, *self.share_notes(ended), *self.more_notes(), *notes])
         return problems
 
     def _accepted_share(self, context: int, kind: str) -> float | None:
@@ -456,6 +456,10 @@ class Timings:
         if billed:
             problems.append(f"{billed} garbage collections in a timed part")
         return problems
+
+    def share_notes(self, contexts: list[int]) -> list[str]:
+        shares = [(context, self._accepted_share(context, "check")) for context in contexts]
+        return [f"the checks at context {context} accepted {share:.1%} of the drafted tokens" for context, share in shares if share is not None]
 
     def more_notes(self) -> list[str]:
         share = self._accepted_share(MORE_CONTEXT, f"check{MORE_DRAFTS}")

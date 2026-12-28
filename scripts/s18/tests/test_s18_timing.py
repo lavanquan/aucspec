@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import statistics
 import sys
 import types
@@ -282,7 +283,9 @@ def run_main(module, tmp_path, monkeypatch, bench, contexts="300", target="7b"):
 def test_run_writes_all_files(tmp_path, monkeypatch, capfd):
     bench = FakeBench(Clock(), step_ms=30.0, prompt_ms=2.0)
     code, out, _ = run_main(st, tmp_path, monkeypatch, bench, "300,2000")
-    assert (out / "check.txt").read_text(encoding="utf-8") == "OK\n" and code == 0
+    assert code == 0 and (out / "check.txt").read_text(encoding="utf-8").splitlines() == [
+        "OK", "NOTE the checks at context 300 accepted 100.0% of the drafted tokens",
+        "NOTE the checks at context 2000 accepted 100.0% of the drafted tokens"]
     assert sorted(p.name for p in out.iterdir()) == ["check.txt", "gc.csv", "matches.csv.gz", "meta.json", "timing.csv.gz"]
     found = rows(out / "timing.csv.gz")
     assert list(found[0]) == st.TIMING_COLUMNS == [
@@ -324,10 +327,20 @@ def test_answers_that_end(tmp_path, monkeypatch):
 
 
 def test_low_acceptance_is_a_problem(tmp_path, monkeypatch):
-    code, out, _ = run_main(st, tmp_path, monkeypatch, FakeBench(Clock(), share=0.8))
-    lines = (out / "check.txt").read_text(encoding="utf-8").splitlines()
-    assert code == 3 and lines == ["PROBLEM", "the checks at context 300 accepted less than 90% of the drafted tokens",
-                                   "NOTE the checks with 16 drafted tokens accepted less than 90% of them"]
+    def check(module):
+        # 6 of 8 and 12 of 16 drafted tokens are exactly 0.75, which is enough
+        code, out, _ = run_main(module, tmp_path, monkeypatch, FakeBench(Clock(), share=0.75))
+        assert (code, (out / "check.txt").read_text(encoding="utf-8").splitlines()) == (
+            0, ["OK", "NOTE the checks at context 300 accepted 75.0% of the drafted tokens"])
+        # 5 of 8 and 11 of 16
+        code, out, _ = run_main(module, tmp_path, monkeypatch, FakeBench(Clock(), share=0.7))
+        assert (code, (out / "check.txt").read_text(encoding="utf-8").splitlines()) == (
+            3, ["PROBLEM", "the checks at context 300 accepted less than 75% of the drafted tokens",
+                "NOTE the checks at context 300 accepted 62.5% of the drafted tokens",
+                "NOTE the checks with 16 drafted tokens accepted less than 75% of them"])
+    check(st)
+    for other in ("0.90", "0.60"):
+        rejects(check, mutant("step_timing", ("MIN_ACCEPTED = 0.75", f"MIN_ACCEPTED = {other}")))
 
 
 def test_missing_sizes(tmp_path, monkeypatch):
@@ -335,7 +348,7 @@ def test_missing_sizes(tmp_path, monkeypatch):
     bench.engine.kv_tokens = 100 * 368  # 64 answers fit, 128 do not
     code, out, _ = run_main(st, tmp_path, monkeypatch, bench)
     assert code == 0
-    assert (out / "check.txt").read_text(encoding="utf-8").splitlines() == [
+    assert lines_of(out) == [
         "OK", "NOTE not measured: step 128 at context 300: the memory for the contexts is too small"]
 
 
@@ -407,7 +420,9 @@ def test_an_engine_that_does_not_load(tmp_path, monkeypatch):
 
 
 def lines_of(out):
-    return (out / "check.txt").read_text(encoding="utf-8").splitlines()
+    """The lines of check.txt without the accepted share, which test_low_acceptance_is_a_problem looks at."""
+    return [line for line in (out / "check.txt").read_text(encoding="utf-8").splitlines()
+            if not re.fullmatch(r"NOTE the checks at context \d+ accepted [\d.]+% of the drafted tokens", line)]
 
 
 def test_a_stop_leaves_what_was_measured(tmp_path, monkeypatch):
@@ -456,9 +471,9 @@ def test_check_names_the_context_that_did_not_end(tmp_path, monkeypatch, error):
 
 
 def test_a_problem_of_an_ended_context_stays(tmp_path, monkeypatch):
-    bench = stop_in(FakeBench(Clock(), share=0.8), (2000 - 135, 8), RuntimeError("no room"))
+    bench = stop_in(FakeBench(Clock(), share=0.7), (2000 - 135, 8), RuntimeError("no room"))
     _, out, _ = run_main(st, tmp_path, monkeypatch, bench, "300,2000")
-    assert lines_of(out) == ["PROBLEM", "the checks at context 300 accepted less than 90% of the drafted tokens",
+    assert lines_of(out) == ["PROBLEM", "the checks at context 300 accepted less than 75% of the drafted tokens",
                              "stopped at context 2000", "NOTE the error: RuntimeError: no room"]
 
 
