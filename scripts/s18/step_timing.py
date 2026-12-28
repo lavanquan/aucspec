@@ -152,8 +152,7 @@ class Bench:
 
         self.config = od.read_config()
         models = self.config["models"]
-        self.native_tail = DRAFTS + 1
-        check_tail(self.native_tail, DRAFTS)
+        check_tail(DRAFTS + 1, DRAFTS)
         self.arguments = dict(
             model_name=self.model,
             gpu_memory_utilization=target.memory_share,
@@ -163,23 +162,43 @@ class Bench:
             enable_prefix_caching=True,
             sampling_temperature=0.0,
             verify_mode="v1_native",
-            native_tail=self.native_tail,
+            native_tail=DRAFTS + 1,
             tensor_parallel_size=target.dies,
         )
-        self.verifier = VLLMCandidateVerifier(**self.arguments)
+        words = self.arguments  # meta.json records them; each one is named here so that a call can be compared with the signature
+        self.verifier = VLLMCandidateVerifier(
+            model_name=words["model_name"],
+            gpu_memory_utilization=words["gpu_memory_utilization"],
+            max_model_len=words["max_model_len"],
+            dtype=words["dtype"],
+            enforce_eager=words["enforce_eager"],
+            enable_prefix_caching=words["enable_prefix_caching"],
+            sampling_temperature=words["sampling_temperature"],
+            verify_mode=words["verify_mode"],
+            native_tail=words["native_tail"],
+            tensor_parallel_size=words["tensor_parallel_size"],
+        )
         self.tokenizer = self.verifier.tokenizer
         self.engine = od.VllmEngine.around(self.verifier.llm, self.arguments)
         self._worker = None
 
+    @property
+    def native_tail(self) -> int:
+        """The tail in force, read from the function that the scheduler calls (v1/core/sched/scheduler.py:368), 0 without the patch."""
+        owner, name, _ = self._replaced[0]
+        return getattr(getattr(owner, name), "_native_tail", 0)
+
     def set_tail(self, tail: int) -> None:
-        """Another number of positions that a native check computes again. The patch is applied once per process, so
-        the functions of vLLM are put back first. No request may be open."""
+        """Another number of positions that a native check computes again. The patch keeps the tail inside two functions
+        that it sets on classes of vLLM, once per process. So the functions of vLLM are put back and the patch is applied
+        again. vLLM looks both up on the class at each call, so an engine that is already built uses the new ones.
+        No request may be open."""
         from edge_specsim import target_client
 
         for owner, name, function in self._replaced:
             setattr(owner, name, function)
         target_client._patch_vllm_v1_for_native_verify(tail)
-        self.verifier.native_tail = self.native_tail = tail
+        self.verifier.native_tail = tail
 
     def verify(self, requests: list) -> list:
         return self.verifier.verify_batch_sync(requests)

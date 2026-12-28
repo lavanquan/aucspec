@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import gzip
 import json
@@ -513,6 +514,22 @@ def verifier_calls(calls, change=None):
     return calls
 
 
+def test_the_call_names_every_recorded_argument():
+    def check(source):
+        tree = ast.parse(source)
+        call, = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "VLLMCandidateVerifier"]
+        recorded, = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                     and getattr(n.targets[0], "attr", "") == "arguments" and getattr(n.value.func, "id", "") == "dict"]
+        assert not call.args and all(k.arg is not None for k in call.keywords)
+        assert [(k.arg, k.value.slice.value) for k in call.keywords] == [(k.arg, k.arg) for k in recorded.keywords]
+    source = Path(st.__file__).read_text(encoding="utf-8")
+    check(source)
+    line = '            native_tail=words["native_tail"],\n'
+    assert source.count(line) == 1
+    with pytest.raises(AssertionError):
+        check(source.replace(line, ""))
+
+
 def test_two_dies_and_old_behaviour(libraries):
     def check(change=None):
         first, second = verifier_calls(libraries, change)
@@ -545,6 +562,55 @@ def test_bench_on_two_dies_and_its_tail(libraries, monkeypatch, tmp_path):
     bench.set_tail(17)
     assert manager.get_computed_blocks(request)[1] == 80     # at least 17 tokens again: 88 is cut to 80
     assert bench.verifier.native_tail == bench.native_tail == 17
+
+
+def test_another_tail_reaches_both_functions_of_the_engine(libraries, monkeypatch, tmp_path):
+    """Objects made before the change, as in an engine that is already built, must work with the new tail."""
+    monkeypatch.setattr(sc, "find_weights", lambda models, cache: (models[0], tmp_path))
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    class Row(list):
+        shape = property(lambda self: (len(self),))
+
+        def __getitem__(self, key):
+            return Row(super().__getitem__(key)) if isinstance(key, slice) else super().__getitem__(key)
+
+    class Tensors(tuple):
+        def __new__(cls, *parts):
+            return super().__new__(cls, parts)
+
+    def cached(self, request):
+        return Blocks([[1] * 19]), 304
+
+    def positions(self, tensors):
+        self.prompt_logprobs.extend(tensors[0])
+
+    def check(module):
+        monkeypatch.setattr(KVCacheManager, "get_computed_blocks", cached)
+        monkeypatch.setattr(LogprobsProcessor, "_update_prompt_logprobs", positions)
+        bench = module.Bench("7b")
+        manager, processor = KVCacheManager(), LogprobsProcessor()
+        manager.block_size = 16
+        for tail, computed_before, empty in ((9, 304, 23), (17, 288, 15)):  # 316 tokens: 307 and 299 are cut to blocks of 16
+            if tail == 17:
+                try:
+                    bench.set_tail(17)
+                except RuntimeError as error:  # the patch refuses a second tail while the first one is in place
+                    raise AssertionError(str(error)) from error
+            assert bench.native_tail == tail
+            request = SimpleNamespace(sampling_params=SimpleNamespace(prompt_logprobs=2), num_tokens=316)
+            assert manager.get_computed_blocks(request)[1] == computed_before
+            processor.prompt_logprobs = []
+            processor._update_prompt_logprobs(Tensors(*[Row(range(32))] * 3))
+            assert processor.prompt_logprobs == [None] * empty + list(range(empty, 32))
+
+    check(st)
+    restore = "            setattr(owner, name, function)\n"
+    apply = "        target_client._patch_vllm_v1_for_native_verify(tail)\n"
+    rejects(check, mutant("step_timing", (restore, "            pass\n")))
+    rejects(check, mutant("step_timing", (apply, "")))
+    rejects(check, mutant("step_timing", (restore, "            pass\n"), (apply, "")))
 
 
 class Blocks:
