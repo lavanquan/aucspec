@@ -1,0 +1,4 @@
+0	0	scripts/s18/ordinary_decoding.py	--workload natural --clients 128 --seed 5200
+0	0	scripts/s18/ordinary_decoding.py	--workload fixed96 --clients 64 --seed 4010
+1	2,3	scripts/s18/step_timing.py	--target 7b --contexts 300,2000,4000
+2	4,5	scripts/s18/step_timing.py	--target 14b --contexts 300

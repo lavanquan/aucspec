@@ -1,0 +1,2 @@
+1	2,3	scripts/s18/step_timing.py	--target 7b --contexts 300,2000,4000
+2	4,5	scripts/s18/step_timing.py	--target 14b --contexts 300

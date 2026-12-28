@@ -1,0 +1,7 @@
+1	2	scripts/s18/ordinary_decoding.py	--workload natural --clients 128 --seed 5205
+2	4	scripts/s18/ordinary_decoding.py	--workload fixed96 --clients 128 --seed 4025
+3	6	scripts/s18/ordinary_decoding.py	--workload natural --clients 64 --seed 5205
+0	0	scripts/s18/ordinary_decoding.py	--workload fixed96 --clients 64 --seed 4015
+1	2	scripts/s18/ordinary_decoding.py	--workload natural --clients 40 --seed 5205
+2	4	scripts/s18/ordinary_decoding.py	--workload natural --clients 16 --seed 5205
+3	6	scripts/s18/ordinary_decoding.py	--workload natural --clients 8 --seed 5205
