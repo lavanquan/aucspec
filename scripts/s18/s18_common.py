@@ -186,22 +186,21 @@ TARGETS = {
 DRAFT_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 
 
-def _weights_problem(model: str, cache: str | None) -> str | None:
-    """scripts/s8/preflight.py has the same file name as the one of this kit, so it is loaded by its path."""
-    path = REPO_ROOT / "scripts" / "s8" / "preflight.py"
+def s8_preflight():
+    """scripts/s8/preflight.py, loaded by its path because the preflight of this kit has the same file name."""
     if "s8_preflight" not in sys.modules:
-        spec = importlib.util.spec_from_file_location("s8_preflight", path)
+        spec = importlib.util.spec_from_file_location("s8_preflight", REPO_ROOT / "scripts" / "s8" / "preflight.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sys.modules["s8_preflight"] = module
-    return sys.modules["s8_preflight"].weights_problem(model, cache)
+    return sys.modules["s8_preflight"]
 
 
 def find_weights(models: tuple[str, ...], cache: str | None) -> tuple[str, Path] | list[str]:
     """The first of the models whose files are all there, with their folder; else what is missing for each one."""
     problems = []
     for model in models:
-        problem = _weights_problem(model, cache)
+        problem = s8_preflight().weights_problem(model, cache)
         if problem is None:
             folder = REPO_ROOT / model  # an absolute path stays as it is
             if not folder.is_dir():
