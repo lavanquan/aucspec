@@ -38,12 +38,13 @@ stages are packed. The worktree of the s18 runs and its output are not touched.
 | `bash scripts/s19/submit_s19.sh s19_loop` | 5 jobs, 8 GPUs each | 55 min |
 | `bash scripts/s19/submit_s19.sh s19_today` | 2 jobs, 5 GPUs each | 30 min |
 | `bash scripts/s19/submit_s19.sh s19_ordinary` | 1 job, 5 GPUs | 50 min |
-| `bash scripts/s19/submit_s19.sh s19_context` | 2 jobs, 3 GPUs each | 45 min (job 1), 50 min (job 2) |
+| `bash scripts/s19/submit_s19.sh s19_context` | 2 jobs, 2 GPUs (job 1) and 3 GPUs (job 2) | 45 min (job 1), 50 min (job 2) |
 | `bash scripts/s19/submit_s19.sh s19_32b_pilot`, only if D0 says yes | 1 job, 2 GPUs | 55 min |
 | `bash scripts/s19/submit_s19.sh s19_32b`, only if D0 says yes | 5 jobs, 8 GPUs each | 55 min |
 
 - The command runs the preflight first and submits nothing if a check fails or if the worktree is changed.
 - Loop stages require a committed `scripts/s19/accepted_check.txt`; `s19_loop` also requires `s19_pilot` to be OK, K5 for 14B in `accepted_check.txt`, and a committed `scripts/s19/prediction.txt`.
+- If `s19_check` (or `s19_check7` / `s19_check14`) ran in an earlier worktree, set `export S19_CHECK_RESULTS=<earlier_wt>/results/s19` (colon-separated if split across two worktrees) so preflight can verify those runs without copying them.
 - `bash scripts/s19/submit_s19.sh --dry-run STAGE` prints the `sbatch` commands and submits nothing.
 - If a target does not load, its `check.txt` says so. That is a result: please pack it, and do not try again.
 

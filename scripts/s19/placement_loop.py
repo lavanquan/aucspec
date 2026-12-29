@@ -278,6 +278,12 @@ class TodayTargetAdapter:
         out: dict[int, tuple[list[int], str, bool, str | None, int]] = {}
         for idx, ((req_key, _, _, remaining, _), res) in enumerate(zip(items, results, strict=True)):
             tokens = list(res.committed_token_ids)
+            hit_eos = bool(res.reached_eos)
+            for pos, tok in enumerate(tokens):
+                if tok in self.end_token_ids:
+                    tokens = tokens[:pos + 1]
+                    hit_eos = True
+                    break
             hist = self._histories.setdefault(req_key, [])
             hist.extend(tokens)
             prev_text = self._sent_texts.get(req_key, "")
@@ -285,8 +291,8 @@ class TodayTargetAdapter:
             delta = full_text[len(prev_text):] if full_text.startswith(prev_text) else res.committed_text
             self._sent_texts[req_key] = full_text
             hit_limit = len(tokens) >= remaining
-            finished = bool(res.reached_eos or hit_limit)
-            reason = ("stop" if res.reached_eos else "length") if finished else None
+            finished = bool(hit_eos or hit_limit)
+            reason = ("stop" if hit_eos else "length") if finished else None
             if finished:
                 self._histories.pop(req_key, None)
                 self._sent_texts.pop(req_key, None)
@@ -298,6 +304,80 @@ class TodayTargetAdapter:
         for req_key in req_keys:
             self._histories.pop(req_key, None)
             self._sent_texts.pop(req_key, None)
+
+
+class PlainTargetAdapter:
+    """Minimal target adapter for an untouched plain vLLM engine (used by K3 own_process --only-none, including 32B)."""
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+        self.scheduler = engine._scheduler
+        self.end_token_ids = engine.end_token_ids
+        self._preemptions = 0
+        self._install_preemption_counter()
+
+    def _install_preemption_counter(self) -> None:
+        if hasattr(self.scheduler, "preempted"):
+            return
+        from vllm.v1.request import RequestStatus
+
+        orig = self.scheduler.schedule
+
+        def counted_schedule() -> Any:
+            before = list(self.scheduler.running)
+            out = orig()
+            for req in before:
+                if req.status == RequestStatus.PREEMPTED:
+                    self._preemptions += 1
+            return out
+
+        self.scheduler.schedule = counted_schedule
+
+    def reset_prefix_cache(self) -> bool:
+        return bool(self.scheduler.reset_prefix_cache())  # v1/core/sched/scheduler.py:936
+
+    def preempted(self) -> int:
+        if hasattr(self.scheduler, "preempted"):
+            return int(self.scheduler.preempted)
+        return self._preemptions
+
+    def unfinished(self) -> int:
+        return int(self.scheduler.get_num_unfinished_requests())
+
+
+def _step_draft_round(answers: Any, keys: list[int], drafts: int,
+                      timer: Callable[[], float]) -> tuple[dict[int, list[int]], float, float, int]:
+    """Runs prefill (possibly across chunked-prefill engine steps) + remaining decode steps for one draft round.
+
+    All prefill-chunk steps are billed into draft_first_ms (t1 -> t2). Keys that already reached `drafts` tokens are not
+    released in subsequent steps so multi-chunk prefill never overshoots `drafts`. Returns
+    (drafts_by_key, draft_first_ms, draft_rest_ms, draft_steps) where draft_steps = 1 + decode_steps_after_prefill
+    when every key emitted `drafts` tokens.
+    """
+    found: dict[int, list[int]] = {key: [] for key in keys}
+    t1 = timer()
+    while not all(len(found[k]) >= 1 for k in keys):
+        need = {k: () for k in keys if len(found[k]) < drafts}
+        if not need:
+            break
+        step_out = answers.step(need)
+        for key, (toks, _, _) in step_out.items():
+            if key in found:
+                found[key].extend(toks)
+    t2 = timer()
+
+    decode_steps = 0
+    while any(len(found[k]) < drafts for k in keys):
+        need = {k: () for k in keys if len(found[k]) < drafts}
+        step_out = answers.step(need)
+        decode_steps += 1
+        for key, (toks, _, _) in step_out.items():
+            if key in found:
+                found[key].extend(toks)
+    t3 = timer()
+
+    draft_steps = (1 + decode_steps) if all(len(found[k]) >= drafts for k in keys) else min(len(found[k]) for k in keys)
+    return {k: found[k][:drafts] for k in keys}, 1000.0 * (t2 - t1), 1000.0 * (t3 - t2), draft_steps
 
 
 class OpenDraftAdapter:
@@ -319,8 +399,6 @@ class OpenDraftAdapter:
         if not items or drafts <= 0:
             return {key: [] for key, _ in items}, 0.0, 0.0, 0.0, 0
         keys = [key for key, _ in items]
-        everyone = dict.fromkeys(keys, ())
-        found: dict[int, list[int]] = {key: [] for key in keys}
 
         t0 = timer()
         for key, context in items:
@@ -328,35 +406,10 @@ class OpenDraftAdapter:
                 self.answers.follow(key, context)
             else:
                 self.answers.ask(key, context, self.limit, ignore_eos=True, text=False)
-        t1 = timer()
+        follow_ms = 1000.0 * (timer() - t0)
 
-        steps_run = 0
-        while True:
-            step_out = self.answers.step(everyone)
-            steps_run += 1
-            for key, (toks, _, _) in step_out.items():
-                if key in found:
-                    found[key].extend(toks)
-            if all(len(found[k]) >= 1 for k in keys):
-                break
-        t2 = timer()
-
-        while any(len(found[k]) < drafts for k in keys):
-            need = {k: () for k in keys if len(found[k]) < drafts}
-            step_out = self.answers.step(need)
-            steps_run += 1
-            for key, (toks, _, _) in step_out.items():
-                if key in found:
-                    found[key].extend(toks)
-        t3 = timer()
-
-        return (
-            {k: found[k][:drafts] for k in keys},
-            1000.0 * (t1 - t0),
-            1000.0 * (t2 - t1),
-            1000.0 * (t3 - t2),
-            steps_run,
-        )
+        out, first_ms, rest_ms, draft_steps = _step_draft_round(self.answers, keys, drafts, timer)
+        return out, follow_ms, first_ms, rest_ms, draft_steps
 
     def close(self, req_keys: list[int]) -> None:
         for req_key in list(req_keys):
@@ -382,45 +435,20 @@ class NewRequestsDraftAdapter:
         if not items or drafts <= 0:
             return {key: [] for key, _ in items}, 0.0, 0.0, 0.0, 0
         keys = [key for key, _ in items]
-        everyone = dict.fromkeys(keys, ())
-        found: dict[int, list[int]] = {key: [] for key in keys}
 
         t0 = timer()
         for key, context in items:
-            self.answers.ask(key, context, drafts + 2, ignore_eos=True, text=False)
-        t1 = timer()
+            self.answers.ask(key, context, drafts + 32, ignore_eos=True, text=False)
+        follow_ms = 1000.0 * (timer() - t0)
 
-        steps_run = 0
         try:
-            while True:
-                step_out = self.answers.step(everyone)
-                steps_run += 1
-                for key, (toks, _, _) in step_out.items():
-                    if key in found:
-                        found[key].extend(toks)
-                if all(len(found[k]) >= 1 for k in keys):
-                    break
-            t2 = timer()
-            while any(len(found[k]) < drafts for k in keys):
-                need = {k: () for k in keys if len(found[k]) < drafts}
-                step_out = self.answers.step(need)
-                steps_run += 1
-                for key, (toks, _, _) in step_out.items():
-                    if key in found:
-                        found[key].extend(toks)
-            t3 = timer()
+            out, first_ms, rest_ms, draft_steps = _step_draft_round(self.answers, keys, drafts, timer)
         finally:
             for key in keys:
                 if key in self.answers.ids:
                     self.answers.close(key)
 
-        return (
-            {k: found[k][:drafts] for k in keys},
-            1000.0 * (t1 - t0),
-            1000.0 * (t2 - t1),
-            1000.0 * (t3 - t2),
-            steps_run,
-        )
+        return out, follow_ms, first_ms, rest_ms, draft_steps
 
     def close(self, req_keys: list[int]) -> None:
         for req_key in list(req_keys):
@@ -1078,7 +1106,30 @@ class LoopBench:
             self.target_engine = bench.engine
             self.target_adapter = TodayTargetAdapter(bench, batched=self.check == "a")
 
+    def load_plain_target(self) -> None:
+        """Loads a clean untouched vLLM engine (no open_answer, no verifier patches; works on 7B, 14B, and 2-GPU 32B)."""
+        from edge_specsim.target_client import _hf_token
+        from vllm import LLM
+
+        self.target_model, self.target_folder = self.found(self.target_spec.models)
+        models = self.config["models"]
+        self.target_arguments = dict(
+            model=self.target_model,
+            tensor_parallel_size=self.target_spec.dies,
+            gpu_memory_utilization=self.target_share,
+            max_model_len=st.MAX_MODEL_LEN,
+            dtype=str(models.get("target_dtype", "auto")),
+            enforce_eager=bool(models.get("target_enforce_eager", False)),
+            generation_config="vllm",
+            enable_prefix_caching=True,
+        )
+        self.target_llm = LLM(**self.target_arguments, hf_token=_hf_token())
+        self.tokenizer = self.target_llm.get_tokenizer()
+        self.target_engine = od.VllmEngine.around(self.target_llm, self.target_arguments)
+        self.target_adapter = PlainTargetAdapter(self.target_engine)
+
     def load_draft(self) -> None:
+        from edge_specsim.target_client import _hf_token
         import open_answer
         from vllm import LLM
 
@@ -1093,7 +1144,7 @@ class LoopBench:
             enforce_eager=bool(models.get("target_enforce_eager", False)),
             generation_config="vllm",
         ), compare=False)
-        self.draft_llm = LLM(**self.draft_arguments)
+        self.draft_llm = LLM(**self.draft_arguments, hf_token=_hf_token())
         self.draft_engine = od.VllmEngine.around(self.draft_llm, self.draft_arguments)
         draft_answers = open_answer.OpenAnswers(self.draft_llm)
         if self.draft_mode == "open_answers":
@@ -1346,12 +1397,39 @@ def resolve_accepted(args: argparse.Namespace) -> s19.AcceptedCheck:
     return spec
 
 
+def _shutdown_engine(llm: Any) -> None:
+    """Shuts down a vLLM engine (including MultiprocExecutor workers on 32B), distributed groups, and CUDA cache."""
+    if llm is None:
+        return
+    try:
+        core = getattr(getattr(llm, "llm_engine", None), "engine_core", None)
+        if core is not None and hasattr(core, "shutdown"):
+            core.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from vllm.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _run_own_process_none(args: argparse.Namespace, folder: Path) -> tuple[list[str], list[str], dict[str, list[int]]]:
-    """Runs arm `none` in a subprocess with an untouched engine (K3: own_process) and reads its results."""
+    """Runs arm `none` in a subprocess with an untouched plain engine (K3: own_process) and reads its results."""
     cmd = [
         sys.executable, str(Path(__file__).resolve()),
         "--target", args.target, "--clients", str(args.clients), "--seed", str(args.seed),
-        "--client", args.client, "--check", "today", "--out-dir", str(folder / "_none_proc"),
+        "--client", args.client, "--check", args.check, "--out-dir", str(folder / "_none_proc"),
         "--only-none", "--accepted-check", str(args.accepted_check),
     ]
     if args.dry_run:
@@ -1452,10 +1530,14 @@ def run_placement_loop(
         arm_times["none"] = {"start_s": a_start - start_s, "end_s": a_end - start_s, "wall_s": a_end - a_start}
         arm_durations.append(a_end - a_start)
 
-    # 2. Load target engine
+    # 2. Load target engine (plain untouched engine when --only-none, else checked engine)
     before_rss = od.resident_mb()
+    only_none = bool(getattr(args, "only_none", False))
     try:
-        bench.load_target()
+        if only_none:
+            bench.load_plain_target()
+        else:
+            bench.load_target()
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
         s19.write_check(folder, ["did not load target", od.last_line(exc)], [], args.dry_run)
@@ -1472,6 +1554,21 @@ def run_placement_loop(
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             bench.draft_load_error = od.last_line(exc)
+
+    # Snapshot engine metadata BEFORE any K3 own_process teardown can clear engine references
+    engine_meta = {
+        "target_model": s19.without_path(bench.target_model),
+        "target_model_folder": bench.target_folder.name,
+        "target_engine_arguments": s19.without_paths(bench.target_arguments),
+        "target_max_num_seqs": bench.target_engine.max_num_seqs if bench.target_engine else None,
+        "target_max_num_batched_tokens": bench.target_engine.max_num_batched_tokens if bench.target_engine else None,
+        "target_kv_tokens": bench.target_engine.kv_tokens if bench.target_engine else None,
+        "draft_model": s19.without_path(bench.draft_model) if bench.draft_model else None,
+        "draft_model_folder": bench.draft_folder.name if bench.draft_model else None,
+        "draft_engine_arguments": s19.without_paths(bench.draft_arguments) if bench.draft_arguments else None,
+        "draft_kv_tokens": bench.draft_engine.kv_tokens if bench.draft_engine else None,
+        "draft_load_error": bench.draft_load_error,
+    }
 
     meta_none_extra = {
         "target": args.target, "seed": args.seed, "part_seed": s19.part_seed(args.seed),
@@ -1540,10 +1637,20 @@ def run_placement_loop(
                 f"missing arm none: time guard ({elapsed / 60:.1f} + 1.3 * {longest / 60:.1f} > {args.minutes:.1f} min)"
             )
         else:
-            # Release in-process engines before spawning clean subprocess for none
+            # Explicitly shut down both in-process engines (and any 32B worker processes) and release GPU memory
+            _shutdown_engine(getattr(bench, "draft_llm", None))
+            _shutdown_engine(getattr(bench, "target_llm", None))
             bench.target_llm = bench.draft_llm = bench.target_engine = bench.draft_engine = None
-            bench.target_adapter = bench.draft_adapter = None
+            bench.target_adapter = bench.draft_adapter = bench._today_bench = None
             gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
             a_start = wall_clock()
             probs, notes, none_completed = _run_own_process_none(args, folder)
             a_end = wall_clock()
@@ -1578,17 +1685,8 @@ def run_placement_loop(
         "k4_draft": bench.draft_mode,
         "limit": s19.LOOP_LIMIT,
         "minutes": args.minutes,
-        "target_model": s19.without_path(bench.target_model),
-        "target_model_folder": bench.target_folder.name,
-        "target_engine_arguments": s19.without_paths(bench.target_arguments),
-        "target_max_num_seqs": bench.target_engine.max_num_seqs if bench.target_engine else None,
-        "target_max_num_batched_tokens": bench.target_engine.max_num_batched_tokens if bench.target_engine else None,
-        "target_kv_tokens": bench.target_engine.kv_tokens if bench.target_engine else None,
-        "draft_model": s19.without_path(bench.draft_model) if bench.draft_model else None,
-        "draft_model_folder": bench.draft_folder.name if bench.draft_model else None,
-        "draft_engine_arguments": s19.without_paths(bench.draft_arguments) if bench.draft_arguments else None,
-        "draft_kv_tokens": bench.draft_engine.kv_tokens if bench.draft_engine else None,
-        "draft_load_error": bench.draft_load_error,
+        "second_share": second_share,
+        **engine_meta,
         "rss_before_mb": before_rss,
         "rss_after_mb": after_rss,
         "arms": arms,
@@ -1622,6 +1720,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--arms", choices=("pair", "all"), default="pair",
                     help="only for --check today: pair runs none and clients8 (s19_today); all runs all arms")
     ap.add_argument("--accepted-check", default=str(s19.ACCEPTED_CHECK_FILE))
+    ap.add_argument("--second-share", type=float, default=0.0,
+                    help="K0 second-reference answer difference share for cross-arm answer comparison")
     ap.add_argument("--only-none", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="with stand-ins for the GPU, the models and the clock")
     return ap
@@ -1645,7 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
         bench = stand_in.load_loop(args)
     else:
         bench = LoopBench(args.target, args.check, args.draft_mode, args.none_mode)
-    code = run_placement_loop(args, folder, bench, timer, process_start_s=s19.STARTED)
+    code = run_placement_loop(args, folder, bench, timer, process_start_s=s19.STARTED, second_share=args.second_share)
     tag = (f"loop_{args.target}_n{args.clients}_s{args.seed}_{args.client}_{args.check}")
     print(f"{tag}: {'PROBLEM' if code else 'OK'}")
     return code

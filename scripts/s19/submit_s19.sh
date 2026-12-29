@@ -8,7 +8,7 @@
 #   s19_loop       5 jobs, 8 GPUs each: main closed loop (7B and 14B, 8/16/32/64, seeds 5201 to 5205)
 #   s19_today      2 jobs, 5 GPUs each: today's check at 7B (16 and 64 clients, seeds 5201 to 5205)
 #   s19_ordinary   1 job, 5 GPUs: ordinary client at 14B, 64 clients, seeds 5201 to 5205
-#   s19_context    2 jobs, 3 GPUs each: long contexts (14B at 2000 and 300; 32B at 300 and 2000)
+#   s19_context    2 jobs, 2 GPUs (job 1) and 3 GPUs (job 2): long contexts (14B and 32B at 300 and 2000)
 #   s19_32b_pilot  1 job, 2 GPUs: 32B pilot closed loop (64 clients, seed 5200), only if D0 says yes
 #   s19_32b        5 jobs, 8 GPUs each: 32B closed loop (8/16/32/64, seeds 5201 to 5205), only if D0 says yes
 # "again": only if we ask for it, after a job that lost its node. Runs whose folder is there are skipped (exit 97).
@@ -27,7 +27,7 @@ case "$STAGE" in
   s19_loop)      JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="0:55:00"; LISTS="loop_1.txt loop_2.txt loop_3.txt loop_4.txt loop_5.txt" ;;
   s19_today)     JOBS="1 2";       GRES="gpu:5"; TIME="0:30:00"; LISTS="today_16.txt today_64.txt" ;;
   s19_ordinary)  JOBS="1";         GRES="gpu:5"; TIME="0:50:00"; LISTS="ordinary.txt" ;;
-  s19_context)   JOBS="1 2";       GRES="gpu:3"; TIME="0:45:00"; LISTS="context_14b.txt context_32b.txt" ;;
+  s19_context)   JOBS="1 2";       GRES="gpu:2"; TIME="0:45:00"; LISTS="context_14b.txt context_32b.txt" ;;
   s19_32b_pilot) JOBS="1";         GRES="gpu:2"; TIME="0:55:00"; LISTS="pilot_32b.txt" ;;
   s19_32b)       JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="0:55:00"; LISTS="loop_32b_1.txt loop_32b_2.txt loop_32b_3.txt loop_32b_4.txt loop_32b_5.txt" ;;
   *) usage ;;

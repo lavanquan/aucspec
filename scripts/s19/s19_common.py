@@ -9,6 +9,7 @@ the state of the code are those of the s18 kit, which is imported from its folde
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import subprocess
 import sys
@@ -273,9 +274,7 @@ class Line:
     @property
     def tag(self) -> str:
         if self.script == CHECK_SCRIPT:
-            base = f"check_{self.value('--target')}_{self.value('--check')}"
-            contexts = self.value("--contexts")
-            return f"{base}_c2000" if contexts == "2000" else base
+            return f"check_{self.value('--target')}_{self.value('--check')}"
         if self.script == DRAFT_SCRIPT:
             return "draft"
         if self.script == LOOP_SCRIPT:
@@ -334,8 +333,8 @@ STAGES = {
                        line_timeouts=(1620, 1620), needs_accepted=("7b",)),
     "s19_ordinary": Stage(("ordinary.txt",), 5, "0:50:00", needs=("s19_pilot",),
                           line_timeouts=(2820,), needs_accepted=("14b",)),
-    "s19_context": Stage(("context_14b.txt", "context_32b.txt"), 3, "0:45:00", needs=("s19_check",),
-                         job_gpus=(3, 3), job_times=("0:45:00", "0:50:00"), line_timeouts=(2520, 2820),
+    "s19_context": Stage(("context_14b.txt", "context_32b.txt"), 2, "0:45:00", needs=("s19_check",),
+                         job_gpus=(2, 3), job_times=("0:45:00", "0:50:00"), line_timeouts=(2520, 2820),
                          needs_accepted=("14b",)),
     "s19_32b_pilot": Stage(("pilot_32b.txt",), 2, "0:55:00", needs=("s19_context:2",),
                            line_timeouts=(3120,), needs_accepted=("32b",)),
@@ -392,8 +391,7 @@ def job_lists(accepted: Path = ACCEPTED_CHECK_FILE) -> dict[str, list[Line]]:
             for j in range(1, 6)
         ],
         "context_14b.txt": [
-            Line(0, "0,1", CHECK_SCRIPT, f"--target 14b --check {_check_timing_mode(c14)} --contexts 2000"),
-            Line(1, "2", CHECK_SCRIPT, f"--target 14b --check {_check_timing_mode(c14)} --contexts 300"),
+            Line(0, "0,1", CHECK_SCRIPT, f"--target 14b --check {_check_timing_mode(c14)} --contexts 300,2000"),
         ],
         "context_32b.txt": [
             Line(0, "0,1,2", CHECK_SCRIPT, f"--target 32b --check {_check_timing_mode(c32)} --contexts 300,2000"),
@@ -458,6 +456,22 @@ def _prediction_committed(prediction: Path, repo: Path) -> bool:
     return dirty.returncode == 0 and dirty.stdout.strip() == ""
 
 
+def _check_run_candidates(needed_stage: str, tag: str, results: Path) -> list[Path]:
+    """Candidate check.txt paths for a required run. For s19_check, also searches S19_CHECK_RESULTS (colon-separated
+    results/s19 folders from earlier worktrees) and allows s19_check7/s19_check14 to satisfy their re-run tags."""
+    roots = [results]
+    if needed_stage in ("s19_check", "s19_check7", "s19_check14"):
+        extra = os.environ.get("S19_CHECK_RESULTS", "")
+        roots.extend(Path(entry) for entry in extra.split(os.pathsep) if entry)
+    fallback_stages = {"check_7b_today": "s19_check7", "check_14b_today": "s19_check14"}
+    paths: list[Path] = []
+    for root in roots:
+        paths.append(root / needed_stage / "runs" / tag / "check.txt")
+        if needed_stage == "s19_check" and tag in fallback_stages:
+            paths.append(root / fallback_stages[tag] / "runs" / tag / "check.txt")
+    return paths
+
+
 def needed_problems(stage: str, results: Path = REPO_ROOT / RESULTS_DIR, accepted: Path = ACCEPTED_CHECK_FILE,
                     prediction: Path = PREDICTION_FILE, repo: Path = REPO_ROOT) -> list[str]:
     """Runs of earlier stages and committed files that must be good before this stage. A check that failed the trial of its
@@ -495,13 +509,26 @@ def needed_problems(stage: str, results: Path = REPO_ROOT / RESULTS_DIR, accepte
             needed_stage = needed
             lines = stage_lines(needed_stage, None, accepted)
         for line in lines:
-            path = results / needed_stage / "runs" / line.tag / "check.txt"
-            words = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-            wrong = wrong_checks(words[0]) if words else None
-            if wrong is None:
-                problems.append(f"{path} does not begin with {OK}")
-            elif (used := chosen.get(line.value("--target"))) in wrong:
-                problems.append(f"{path} says that the check {used} is wrong, and accepted_check.txt names it")
+            candidates = _check_run_candidates(needed_stage, line.tag, results)
+            primary = candidates[0]
+            used = chosen.get(line.value("--target"))
+            satisfied = False
+            named_wrong = None
+            for path in candidates:
+                words = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+                wrong = wrong_checks(words[0]) if words else None
+                if wrong is None:
+                    continue
+                if used in wrong:
+                    named_wrong = path
+                    continue
+                satisfied = True
+                break
+            if not satisfied:
+                if named_wrong is not None:
+                    problems.append(f"{named_wrong} says that the check {used} is wrong, and accepted_check.txt names it")
+                else:
+                    problems.append(f"{primary} does not begin with {OK}")
     return problems
 
 

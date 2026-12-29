@@ -148,7 +148,7 @@ def check_needed(module, tmp_path):
 
 def test_a_later_stage_needs_good_runs_and_a_check_that_is_not_wrong(tmp_path):
     check_needed(s19, tmp_path)
-    rejects(check_needed, altered("s19_common", ("            if wrong is None:", "            if wrong is None and False:"),
+    rejects(check_needed, altered("s19_common", ("                if wrong is None:", "                if wrong is None and False:"),
                                   ("in wrong:\n", "in (wrong or []):\n")), tmp_path)
     rejects(check_needed, altered("s19_common", ("in wrong:\n", "in []:\n")), tmp_path)
 
@@ -775,10 +775,11 @@ def check_loop_lists(module):
         for ln in lines:
             gpus_of[ln.value("--target"), ln.value("--clients")].add(ln.devices)
     assert all(len(gs) > 1 for gs in gpus_of.values()), gpus_of
-    # s19_context includes both --contexts 2000 and --contexts 300 for 14B on distinct tags
+    # s19_context job 1 runs 14B in one line with --contexts 300,2000 under tag check_14b_open on GPUs 0,1 (gpu:2)
     c14 = lists["context_14b.txt"]
-    assert {ln.value("--contexts") for ln in c14} == {"2000", "300"}
-    assert len({ln.tag for ln in c14}) == 2
+    assert len(c14) == 1
+    assert (c14[0].devices, c14[0].tag, c14[0].value("--contexts")) == ("0,1", "check_14b_open", "300,2000")
+    assert module.STAGES["s19_context"].gpus_of(1) == 2 and module.STAGES["s19_context"].gpus_of(2) == 3
 
 
 def test_loop_lists_and_gpu_rotation():
@@ -819,7 +820,7 @@ GOOD_ACCEPTED = "target\tcheck\tnone\tdraft\n7b\topen\tsame_engine\topen_answers
 
 
 @pytest.mark.parametrize("case,edit", [
-    ("pilot_problem", ("s19_common", ('            if wrong is None:\n', '            if False:\n'),
+    ("pilot_problem", ("s19_common", ("                if wrong is None:\n", "                if False:\n"),
                        ("in wrong:\n", "in (wrong or []):\n"))),
     ("no_accepted", ("s19_common", ("if spec.needs_accepted:", "if False:"))),
     ("no_14b_k5", ("s19_common", ("if target not in parsed:", "if False:"))),
@@ -901,4 +902,35 @@ def test_package_of_loop_stage(tmp_path):
         fh.write("round,clock_start_ms\n")
     done2 = repo2.bash("scripts/s19/package_s19.sh", "s19_pilot")
     assert done2.returncode == 1 and "rounds.csv.gz has no row" in done2.stdout
+
+
+def test_needed_problems_check7_fallback_and_fresh_worktree(tmp_path, monkeypatch):
+    """s19_check7 satisfies check_7b_today when s19_check's run failed, and S19_CHECK_RESULTS supports fresh worktrees."""
+    old_wt = tmp_path / "wt_old/results/s19"
+    old_wt_b = tmp_path / "wt_old_b/results/s19"
+    new_wt = tmp_path / "wt_new"
+    new_res = new_wt / "results/s19"
+    # s19_check ran in wt_old with check_7b_today PROBLEM; s19_check7 re-ran check_7b_today in wt_old_b with OK
+    for tag, first in (("check_7b_today", "PROBLEM"), ("check_7b_open", "OK"), ("draft", "OK"), ("check_14b_open", "OK")):
+        d = old_wt / "s19_check/runs" / tag
+        d.mkdir(parents=True)
+        (d / "check.txt").write_text(f"{first}\n")
+    d7 = old_wt_b / "s19_check7/runs/check_7b_today"
+    d7.mkdir(parents=True)
+    (d7 / "check.txt").write_text("OK\n")
+    acc = new_wt / "scripts/s19/accepted_check.txt"
+    acc.parent.mkdir(parents=True)
+    acc.write_text(GOOD_ACCEPTED)
+    pred = new_wt / "scripts/s19/prediction.txt"
+    pred.write_text("S1batch=1.05\n")
+
+    # Without S19_CHECK_RESULTS: fresh worktree refuses s19_pilot
+    monkeypatch.delenv("S19_CHECK_RESULTS", raising=False)
+    assert s19.needed_problems("s19_pilot", new_res, acc, pred, new_wt)
+
+    # With S19_CHECK_RESULTS pointing to both earlier worktrees: s19_pilot passes (s19_check7 satisfies check_7b_today!)
+    monkeypatch.setenv("S19_CHECK_RESULTS", f"{old_wt_b}{os.pathsep}{old_wt}")
+    assert s19.needed_problems("s19_pilot", new_res, acc, pred, new_wt) == []
+    # s19_loop still requires s19_pilot in the current worktree (S19_CHECK_RESULTS does not bypass s19_pilot)
+    assert s19.needed_problems("s19_loop", new_res, acc, pred, new_wt)
 

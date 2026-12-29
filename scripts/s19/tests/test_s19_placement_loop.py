@@ -1174,3 +1174,240 @@ def test_expected_value_whole_dry_run_and_read_sensitivity(tmp_path: Path, monke
     assert with_read["none"][0] == no_read["none"][0]
     assert with_read["server8"][0] == no_read["server8"][0]
     assert with_read["clients8"][0] < no_read["clients8"][0]
+
+
+# ---- 26. B2: K3 own_process plain engine (including 32B TP=2), engine shutdown, and non-null meta.json ----
+
+def test_k3_own_process_plain_engine_shutdown_and_meta(tmp_path: Path, monkeypatch: Any) -> None:
+    """--only-none uses a plain untouched LLM (works on 32B TP=2 without batched_scores.runner_of),
+    deferred_own_none calls _shutdown_engine on both draft and target before spawning subprocess,
+    and meta.json preserves non-null engine fields."""
+    # Part 1: --only-none calls load_plain_target (not load_target) and works with tensor_parallel_size=2 (32B)
+    llm_calls = []
+
+    class FakePlainLLM:
+        def __init__(self, **kwargs):
+            llm_calls.append(kwargs)
+            self.llm_engine = types.SimpleNamespace(
+                vllm_config=types.SimpleNamespace(
+                    scheduler_config=types.SimpleNamespace(max_num_seqs=256, max_num_batched_tokens=8192),
+                    cache_config=types.SimpleNamespace(num_gpu_blocks=1000, block_size=16),
+                ),
+                processor=types.SimpleNamespace(generation_config_fields={"eos_token_id": [2, 3]}),
+                engine_core=types.SimpleNamespace(
+                    engine_core=types.SimpleNamespace(
+                        scheduler=types.SimpleNamespace(
+                            running=[], waiting=[],
+                            reset_prefix_cache=lambda: True,
+                            get_num_unfinished_requests=lambda: 0,
+                            schedule=lambda: None,
+                        )
+                    )
+                ),
+            )
+
+        def get_tokenizer(self):
+            return types.SimpleNamespace(eos_token_id=2)
+
+    import vllm
+
+    monkeypatch.setattr(vllm, "LLM", FakePlainLLM)
+    bench32 = pl.LoopBench("32b", "open", "open_answers", "own_process")
+    bench32.target_spec = s19.sc.Target(("fake/32b",), 2, 0.80)
+    monkeypatch.setattr(bench32, "found", lambda models: ("fake/32b", Path("fake-32b")))
+    bench32.load_plain_target()
+    assert len(llm_calls) == 1
+    assert llm_calls[0]["tensor_parallel_size"] == 2
+    assert "scheduler_cls" not in llm_calls[0] and "speculative_config" not in llm_calls[0]
+    assert isinstance(bench32.target_adapter, pl.PlainTargetAdapter)
+    assert bench32.target_adapter.end_token_ids == frozenset({2, 3})
+
+    # Part 2: deferred_own_none shuts down draft + target BEFORE spawning _run_own_process_none and preserves engine_meta
+    events: list[str] = []
+    shutdown_targets: list[str] = []
+
+    def spy_shutdown(llm):
+        if llm is not None:
+            shutdown_targets.append(llm)
+            events.append(f"shutdown:{llm}")
+
+    def fake_own_proc(args, folder):
+        events.append("spawn_none")
+        (folder / "none").mkdir(parents=True, exist_ok=True)
+        s19.write_check(folder / "none", [], [], True)
+        return [], [], {}
+
+    def fake_drafted(arm_dir, arm, *a, **kw):
+        events.append(f"arm:{arm}")
+        arm_dir.mkdir(parents=True, exist_ok=True)
+        s19.write_check(arm_dir, [], [], True)
+        return [], [], {}
+
+    class OwnProcBench(pl.LoopBench):
+        def __init__(self):
+            self.target_name = "32b"
+            self.check = "open"
+            self.draft_mode = "open_answers"
+            self.none_mode = "own_process"
+            self.target_model = "32b-model"
+            self.target_folder = Path("32b-folder")
+            self.target_arguments = {"tensor_parallel_size": 2}
+            self.draft_model = "1.5b-model"
+            self.draft_folder = Path("1.5b-folder")
+            self.draft_arguments = {"tensor_parallel_size": 1}
+            self.target_llm = "TARGET_LLM"
+            self.draft_llm = "DRAFT_LLM"
+            self._today_bench = None
+            self.target_engine = types.SimpleNamespace(max_num_seqs=256, max_num_batched_tokens=8192, kv_tokens=64000, end_token_ids={2})
+            self.draft_engine = types.SimpleNamespace(kv_tokens=32000)
+            self.target_adapter = object()
+            self.draft_adapter = object()
+            self.tokenizer = object()
+            self.draft_load_error = None
+
+        def load_raw_splits(self):
+            return stand_in.loop_pool_splits()
+
+        def verify_part_sha256(self, seed, part):
+            pass
+
+        def build(self, prompt):
+            return [10, 11]
+
+        def load_target(self):
+            pass
+
+        def load_draft(self):
+            pass
+
+    monkeypatch.setattr(pl, "_shutdown_engine", spy_shutdown)
+    monkeypatch.setattr(pl, "_run_own_process_none", fake_own_proc)
+    monkeypatch.setattr(pl, "run_drafted_arm", fake_drafted)
+
+    out_dir = tmp_path / "own_proc_run"
+    out_dir.mkdir()
+    # Seed 5201 -> arms[0] == "server4" != "none", so deferred_own_none triggers!
+    args = pl.build_parser().parse_args([
+        "--target", "32b", "--clients", "16", "--seed", "5201", "--client", "kind", "--check", "open",
+        "--out-dir", str(out_dir), "--dry-run",
+    ])
+    args.arms = "all"
+    code = pl.run_placement_loop(args, out_dir, OwnProcBench(), FakeClock())
+    assert code == 0
+    assert shutdown_targets == ["DRAFT_LLM", "TARGET_LLM"]
+    assert events.index("shutdown:DRAFT_LLM") < events.index("spawn_none")
+    assert events.index("shutdown:TARGET_LLM") < events.index("spawn_none")
+    meta = json.loads((out_dir / "meta.json").read_text())
+    assert meta["target_max_num_seqs"] == 256
+    assert meta["target_max_num_batched_tokens"] == 8192
+    assert meta["target_kv_tokens"] == 64000
+    assert meta["draft_kv_tokens"] == 32000
+
+
+# ---- 27. B3: Chunked prefill in OpenDraftAdapter and NewRequestsDraftAdapter ----
+
+def test_chunked_prefill_in_draft_adapters() -> None:
+    """Chunked prefill across multiple engine steps must NOT trigger draft_steps != drafts or overshoot limit."""
+    # Part 1: Deterministic 3-chunk prefill mock (first 2 steps emit tokens for subset only; step 3 finishes last chunk)
+    clock = FakeClock()
+
+    class ChunkedAnswers:
+        def __init__(self) -> None:
+            self.ids: dict[int, str] = {}
+            self.limits: dict[int, int] = {}
+            self.emitted: dict[int, int] = {}
+            self.prefill_done: dict[int, int] = {}  # key -> step number at which prefill finishes
+            self.step_num = 0
+            self.preempted = 0
+            self.scheduler = types.SimpleNamespace(get_num_unfinished_requests=lambda: len(self.ids))
+
+        @property
+        def open(self) -> list[int]:
+            return list(self.ids)
+
+        def ask(self, key: int, context: list[int], limit: int, **kwargs: Any) -> None:
+            self.ids[key] = f"r-{key}"
+            self.limits[key] = limit
+            self.emitted[key] = 0
+            # Keys 0..1 finish prefill at step 1, keys 2..3 at step 2, keys 4..5 at step 3 (3 prefill chunks!)
+            self.prefill_done[key] = 1 + (key // 2)
+
+        def follow(self, key: int, context: list[int]) -> None:
+            self.emitted[key] = 0
+            self.prefill_done[key] = 1 + (key // 2)
+
+        def step(self, released: dict[int, Any]) -> dict[int, tuple[list[int], bool, str | None]]:
+            self.step_num += 1
+            clock.advance(10.0)
+            out = {}
+            for key in list(released):
+                if self.step_num >= self.prefill_done[key]:
+                    self.emitted[key] += 1
+                    assert self.emitted[key] <= self.limits[key], f"key {key} exceeded limit {self.limits[key]}"
+                    out[key] = ([100 + key * 10 + self.emitted[key]], False, None)
+            return out
+
+        def close(self, key: int) -> None:
+            self.ids.pop(key, None)
+
+    for adapter_cls in (pl.OpenDraftAdapter, pl.NewRequestsDraftAdapter):
+        clock.now = 0.0
+        ans = ChunkedAnswers()
+        adapter = adapter_cls(ans)
+        items = [(k, list(range(10, 150))) for k in range(6)]
+        drafts_out, follow_ms, first_ms, rest_ms, draft_steps = adapter.draft_round(items, 4, clock)
+        assert draft_steps == 4, f"{adapter_cls.__name__}: got draft_steps={draft_steps}, expected 4"
+        assert all(len(drafts_out[k]) == 4 for k in range(6))
+        # All 3 prefill steps (30 ms) billed in draft_first_ms, remaining 3 decode steps (30 ms) in draft_rest_ms!
+        assert first_ms == pytest.approx(30.0)
+        assert rest_ms == pytest.approx(30.0)
+
+    # Part 2: Live vLLM 0.9.1 reproduction: 64 contexts of 140 tokens = 8,960 > max_num_batched_tokens (8,192)
+    untouched_vllm()
+    draft_ans = open_answers_engine(open_answer, compare=False, enable_prefix_caching=False, max_model_len=4096)
+    items64 = [(k, [stand_in.FIRST_WORD + (k + j) % 500 for j in range(140)]) for k in range(64)]
+    for adapter_cls in (pl.OpenDraftAdapter, pl.NewRequestsDraftAdapter):
+        adapter = adapter_cls(draft_ans)
+        drafts_out, _, first_ms, rest_ms, draft_steps = adapter.draft_round(items64, 8, stand_in.CLOCK)
+        assert draft_steps == 8, f"{adapter_cls.__name__} real vLLM chunked prefill: draft_steps={draft_steps}"
+        assert all(len(drafts_out[k]) == 8 for k in range(64))
+        adapter.close(list(range(64)))
+        assert adapter.unfinished() == 0
+
+
+# ---- 28. Non-blocking: TodayTargetAdapter honors all end_token_ids (including generation_config.eos_token_id) ----
+
+def test_today_target_adapter_stops_on_all_end_token_ids() -> None:
+    """TodayTargetAdapter truncates and marks finished when any token in engine.end_token_ids appears."""
+    from edge_specsim.models import VerificationResult
+
+    class StubTok:
+        def decode(self, toks, skip_special_tokens=True):
+            return " ".join(f"t{t}" for t in toks if t not in (151645, 151643))
+
+    stub_llm = types.SimpleNamespace(generate=lambda *a, **kw: [])
+    stub_verifier = types.SimpleNamespace(
+        llm=stub_llm,
+        verify_batch_sync=lambda reqs: [
+            VerificationResult(
+                accepted_length=2, committed_token_ids=[10, 151643, 20], committed_text="t10 t20",
+                target_latency_ms=1.0, target_logprobs=[], acceptance_probabilities=[],
+                target_greedy_token_ids=[], reached_eos=False, finish_reason=None,
+                correction_token_id=None, bonus_token_id=None,
+            )
+        ],
+    )
+    stub_sched = types.SimpleNamespace(running=[], waiting=[], reset_prefix_cache=lambda: True,
+                                       get_num_unfinished_requests=lambda: 0, schedule=lambda: None)
+    stub_bench = types.SimpleNamespace(
+        verifier=stub_verifier,
+        engine=types.SimpleNamespace(_scheduler=stub_sched, end_token_ids=frozenset({151645, 151643})),
+        tokenizer=StubTok(),
+        scores=types.SimpleNamespace(on=lambda: None, off=lambda: None),
+        set_tail=lambda t: None,
+    )
+    adapter = pl.TodayTargetAdapter(stub_bench, batched=False)
+    out = adapter.step_all([], [(0, [1, 2], [10, 151643], 50)])
+    tokens, _, finished, reason, _ = out[0]
+    assert tokens == [10, 151643] and finished is True and reason == "stop"
+

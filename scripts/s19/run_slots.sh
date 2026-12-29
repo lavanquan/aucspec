@@ -45,13 +45,11 @@ value_of(){ # option arguments: the word behind the option
 }
 
 tag_of(){ # script arguments: the tag of a line, as s19_common.py gives it
-  local target check contexts clients seed client
+  local target check clients seed client
   case "$1" in
     scripts/s19/check_timing.py)
-      target=$(value_of --target "$2"); check=$(value_of --check "$2"); contexts=$(value_of --contexts "$2")
-      if [ -n "$target" ] && [ -n "$check" ]; then
-        if [ "$contexts" = 2000 ]; then echo "check_${target}_${check}_c2000"; else echo "check_${target}_$check"; fi
-      fi ;;
+      target=$(value_of --target "$2"); check=$(value_of --check "$2")
+      [ -n "$target" ] && [ -n "$check" ] && echo "check_${target}_$check" ;;
     scripts/s19/draft_timing.py) echo draft ;;
     scripts/s19/placement_loop.py)
       target=$(value_of --target "$2"); clients=$(value_of --clients "$2"); seed=$(value_of --seed "$2")
