@@ -63,7 +63,7 @@ timeout_of(){ # stage list_file: line timeout in seconds
   local list_base
   list_base=$(basename "$2")
   case "$1" in
-    s19_pilot|s19_loop|s19_32b_pilot|s19_32b) echo 3120 ;;
+    s19_pilot|s19_loop|s19_32b_pilot|s19_32b) echo 4320 ;;
     s19_today) echo 1620 ;;
     s19_context)
       if [ "$list_base" = context_14b.txt ]; then echo 2520; else echo 2820; fi ;;

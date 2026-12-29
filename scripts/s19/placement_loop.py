@@ -2,7 +2,7 @@
 
   placement_loop.py --target 7b|14b|32b --clients 8|16|32|64 --seed 5200..5205
                     --client kind|ordinary --check open|today|a --out-dir DIR
-                    [--minutes 50] [--arms all|pair] [--accepted-check FILE] [--dry-run]
+                    [--minutes 70] [--arms all|pair] [--accepted-check FILE] [--dry-run]
 
 All arms of a run share the same 1,728-prompt part of GSM8K (test + train, shuffled once with seed 5200) and the same
 virtual clock rules. Before each arm, no answer is open in either engine, the target prefix cache is emptied through the

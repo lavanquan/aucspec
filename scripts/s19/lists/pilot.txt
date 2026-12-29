@@ -1,2 +1,2 @@
-0	0	scripts/s19/placement_loop.py	--target 7b --clients 8 --seed 5200 --client kind --check open
-1	1	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5200 --client kind --check open
+0	0	scripts/s19/placement_loop.py	--target 7b --clients 8 --seed 5200 --client kind --check open --minutes 70
+1	1	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5200 --client kind --check open --minutes 70

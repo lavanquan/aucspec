@@ -23,13 +23,13 @@ case "$STAGE" in
   s19_check)     JOBS="1";         GRES="gpu:4"; TIME="0:50:00"; LISTS="check.txt" ;;
   s19_check7)    JOBS="1";         GRES="gpu:1"; TIME="0:50:00"; LISTS="check7.txt" ;;
   s19_check14)   JOBS="1";         GRES="gpu:1"; TIME="0:50:00"; LISTS="check14.txt" ;;
-  s19_pilot)     JOBS="1";         GRES="gpu:2"; TIME="0:55:00"; LISTS="pilot.txt" ;;
-  s19_loop)      JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="0:55:00"; LISTS="loop_1.txt loop_2.txt loop_3.txt loop_4.txt loop_5.txt" ;;
+  s19_pilot)     JOBS="1";         GRES="gpu:2"; TIME="1:15:00"; LISTS="pilot.txt" ;;
+  s19_loop)      JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="1:15:00"; LISTS="loop_1.txt loop_2.txt loop_3.txt loop_4.txt loop_5.txt" ;;
   s19_today)     JOBS="1 2";       GRES="gpu:5"; TIME="0:30:00"; LISTS="today_16.txt today_64.txt" ;;
   s19_ordinary)  JOBS="1";         GRES="gpu:5"; TIME="0:50:00"; LISTS="ordinary.txt" ;;
   s19_context)   JOBS="1 2";       GRES="gpu:2"; TIME="0:45:00"; LISTS="context_14b.txt context_32b.txt" ;;
-  s19_32b_pilot) JOBS="1";         GRES="gpu:2"; TIME="0:55:00"; LISTS="pilot_32b.txt" ;;
-  s19_32b)       JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="0:55:00"; LISTS="loop_32b_1.txt loop_32b_2.txt loop_32b_3.txt loop_32b_4.txt loop_32b_5.txt" ;;
+  s19_32b_pilot) JOBS="1";         GRES="gpu:2"; TIME="1:15:00"; LISTS="pilot_32b.txt" ;;
+  s19_32b)       JOBS="1 2 3 4 5"; GRES="gpu:8"; TIME="1:15:00"; LISTS="loop_32b_1.txt loop_32b_2.txt loop_32b_3.txt loop_32b_4.txt loop_32b_5.txt" ;;
   *) usage ;;
 esac
 if [ -n "$ONLY_JOB" ]; then

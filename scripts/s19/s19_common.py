@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -72,7 +73,7 @@ LOOP_SEEDS = (PILOT_SEED, *MAIN_SEEDS)
 LOOP_LIMIT = 512
 LOOP_END_MS = 150_000.0
 LOOP_WINDOW_MS = (30_000.0, 150_000.0)
-LOOP_DEFAULT_MINUTES = 50.0
+LOOP_DEFAULT_MINUTES = 70.0
 MAX_CACHED_NEW_PROMPT = 48  # chat template shared by all prompts is 46 tokens
 PHI_7B_8_CENTER = 7.20
 PHI_7B_8_TOLERANCE = 0.08   # +/- 8% in one run (rule D6 asks for 5% over five seeds)
@@ -215,6 +216,18 @@ def wrong_checks(first_line: str) -> list[str] | None:
     return names.split(", ") if names != first_line and names else None
 
 
+# Section 8 memory exception: 64 answers at context 2000 did not fit into memory on 32B
+MOST_AT_2000 = re.compile(r"\w+ 64 with \d+ drafts at context 2000 has 0 rows, \d+ expected")
+
+
+def only_most_at_2000(lines: Sequence[str]) -> bool:
+    """Whether check.txt is a PROBLEM caused solely by the allowed Section 8 64-at-2000 memory exception."""
+    if not lines or lines[0] != PROBLEM:
+        return False
+    reasons = [line for line in lines[1:] if line.strip() and not line.startswith("NOTE ")]
+    return bool(reasons) and all(MOST_AT_2000.fullmatch(reason) for reason in reasons)
+
+
 # ---- accepted_check.txt ----
 
 @dataclass(frozen=True)
@@ -324,10 +337,10 @@ STAGES = {
     "s19_check": Stage(("check.txt",), 4, "0:50:00", line_timeouts=(2820,)),
     "s19_check7": Stage(("check7.txt",), 1, "0:50:00", line_timeouts=(2820,)),
     "s19_check14": Stage(("check14.txt",), 1, "0:50:00", line_timeouts=(2820,)),  # only if we ask for it
-    "s19_pilot": Stage(("pilot.txt",), 2, "0:55:00", needs=("s19_check",), line_timeouts=(3120,),
+    "s19_pilot": Stage(("pilot.txt",), 2, "1:15:00", needs=("s19_check",), line_timeouts=(4320,),
                        needs_accepted=("7b", "14b")),
-    "s19_loop": Stage(tuple(f"loop_{j}.txt" for j in range(1, 6)), 8, "0:55:00",
-                      needs=("s19_check", "s19_pilot"), line_timeouts=(3120,) * 5,
+    "s19_loop": Stage(tuple(f"loop_{j}.txt" for j in range(1, 6)), 8, "1:15:00",
+                      needs=("s19_check", "s19_pilot"), line_timeouts=(4320,) * 5,
                       needs_accepted=("7b", "14b"), needs_prediction=True),
     "s19_today": Stage(("today_16.txt", "today_64.txt"), 5, "0:30:00", needs=("s19_pilot",),
                        line_timeouts=(1620, 1620), needs_accepted=("7b",)),
@@ -336,10 +349,10 @@ STAGES = {
     "s19_context": Stage(("context_14b.txt", "context_32b.txt"), 2, "0:45:00", needs=("s19_check",),
                          job_gpus=(2, 3), job_times=("0:45:00", "0:50:00"), line_timeouts=(2520, 2820),
                          needs_accepted=("14b",)),
-    "s19_32b_pilot": Stage(("pilot_32b.txt",), 2, "0:55:00", needs=("s19_context:2",),
-                           line_timeouts=(3120,), needs_accepted=("32b",)),
-    "s19_32b": Stage(tuple(f"loop_32b_{j}.txt" for j in range(1, 6)), 8, "0:55:00",
-                     needs=("s19_32b_pilot",), line_timeouts=(3120,) * 5, needs_accepted=("32b",)),
+    "s19_32b_pilot": Stage(("pilot_32b.txt",), 2, "1:15:00", needs=("s19_context:2",),
+                           line_timeouts=(4320,), needs_accepted=("32b",)),
+    "s19_32b": Stage(tuple(f"loop_32b_{j}.txt" for j in range(1, 6)), 8, "1:15:00",
+                     needs=("s19_32b_pilot",), line_timeouts=(4320,) * 5, needs_accepted=("32b",)),
 }
 
 
@@ -375,8 +388,8 @@ def job_lists(accepted: Path = ACCEPTED_CHECK_FILE) -> dict[str, list[Line]]:
             Line(3, "3", CHECK_SCRIPT, "--target 14b --check open --contexts 300"),
         ],
         "pilot.txt": [
-            Line(0, "0", LOOP_SCRIPT, _loop_args("7b", 8, PILOT_SEED, "kind", c7, all_arms=True)),
-            Line(1, "1", LOOP_SCRIPT, _loop_args("14b", 64, PILOT_SEED, "kind", c14, all_arms=True)),
+            Line(0, "0", LOOP_SCRIPT, _loop_args("7b", 8, PILOT_SEED, "kind", c7, minutes=70, all_arms=True)),
+            Line(1, "1", LOOP_SCRIPT, _loop_args("14b", 64, PILOT_SEED, "kind", c14, minutes=70, all_arms=True)),
         ],
         "today_16.txt": [
             Line(j - 1, str(j - 1), LOOP_SCRIPT, _loop_args("7b", 16, PILOT_SEED + j, "kind", "today", minutes=25))
@@ -397,7 +410,7 @@ def job_lists(accepted: Path = ACCEPTED_CHECK_FILE) -> dict[str, list[Line]]:
             Line(0, "0,1,2", CHECK_SCRIPT, f"--target 32b --check {_check_timing_mode(c32)} --contexts 300,2000"),
         ],
         "pilot_32b.txt": [
-            Line(0, "0,1", LOOP_SCRIPT, _loop_args("32b", 64, PILOT_SEED, "kind", c32, all_arms=True)),
+            Line(0, "0,1", LOOP_SCRIPT, _loop_args("32b", 64, PILOT_SEED, "kind", c32, minutes=70, all_arms=True)),
         ],
     }
 
@@ -408,7 +421,7 @@ def job_lists(accepted: Path = ACCEPTED_CHECK_FILE) -> dict[str, list[Line]]:
         for place, (target, clients) in enumerate(cells):
             gpu = (place + j) % 8
             lines.append(Line(gpu, str(gpu), LOOP_SCRIPT,
-                              _loop_args(target, clients, seed, "kind", c7 if target == "7b" else c14, all_arms=True)))
+                              _loop_args(target, clients, seed, "kind", c7 if target == "7b" else c14, minutes=70, all_arms=True)))
         lists[f"loop_{j}.txt"] = sorted(lines, key=lambda line: line.slot)
 
     pairs = ("0,1", "2,3", "4,5", "6,7")
@@ -417,7 +430,8 @@ def job_lists(accepted: Path = ACCEPTED_CHECK_FILE) -> dict[str, list[Line]]:
         lines = []
         for place, clients in enumerate(LOOP_CLIENTS):
             slot = (place + j) % 4
-            lines.append(Line(slot, pairs[slot], LOOP_SCRIPT, _loop_args("32b", clients, seed, "kind", c32, all_arms=True)))
+            lines.append(Line(slot, pairs[slot], LOOP_SCRIPT,
+                              _loop_args("32b", clients, seed, "kind", c32, minutes=70, all_arms=True)))
         lists[f"loop_32b_{j}.txt"] = sorted(lines, key=lambda line: line.slot)
 
     return lists
@@ -457,10 +471,11 @@ def _prediction_committed(prediction: Path, repo: Path) -> bool:
 
 
 def _check_run_candidates(needed_stage: str, tag: str, results: Path) -> list[Path]:
-    """Candidate check.txt paths for a required run. For s19_check, also searches S19_CHECK_RESULTS (colon-separated
-    results/s19 folders from earlier worktrees) and allows s19_check7/s19_check14 to satisfy their re-run tags."""
+    """Candidate check.txt paths for a required run. For check stages (including s19_context), also searches
+    S19_CHECK_RESULTS (colon-separated results/s19 folders from earlier worktrees) and allows s19_check7/s19_check14
+    to satisfy their re-run tags."""
     roots = [results]
-    if needed_stage in ("s19_check", "s19_check7", "s19_check14"):
+    if needed_stage in ("s19_check", "s19_check7", "s19_check14", "s19_context"):
         extra = os.environ.get("S19_CHECK_RESULTS", "")
         roots.extend(Path(entry) for entry in extra.split(os.pathsep) if entry)
     fallback_stages = {"check_7b_today": "s19_check7", "check_14b_today": "s19_check14"}
@@ -518,6 +533,9 @@ def needed_problems(stage: str, results: Path = REPO_ROOT / RESULTS_DIR, accepte
                 words = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
                 wrong = wrong_checks(words[0]) if words else None
                 if wrong is None:
+                    if needed_stage == "s19_context" and line.value("--target") == "32b" and only_most_at_2000(words):
+                        satisfied = True
+                        break
                     continue
                 if used in wrong:
                     named_wrong = path

@@ -934,3 +934,143 @@ def test_needed_problems_check7_fallback_and_fresh_worktree(tmp_path, monkeypatc
     # s19_loop still requires s19_pilot in the current worktree (S19_CHECK_RESULTS does not bypass s19_pilot)
     assert s19.needed_problems("s19_loop", new_res, acc, pred, new_wt)
 
+
+def test_loop_wall_clock_and_minutes_limits(tmp_path):
+    """s19_pilot, s19_loop, s19_32b_pilot, and s19_32b use 1:15:00 Slurm time, 4320 s line timeout, and --minutes 70."""
+    assert s19.LOOP_DEFAULT_MINUTES == 70.0
+    pl = kit_module("placement_loop")
+    parsed = pl.build_parser().parse_args([
+        "--target", "7b", "--clients", "8", "--seed", "5200", "--client", "kind", "--check", "open", "--out-dir", "out",
+    ])
+    assert parsed.minutes == 70.0
+
+    repo = Repo(tmp_path / "repo")
+    for stage in ("s19_pilot", "s19_loop", "s19_32b_pilot", "s19_32b"):
+        spec = s19.STAGES[stage]
+        for j in range(1, len(spec.lists) + 1):
+            assert spec.time_of(j) == "1:15:00", (stage, j)
+            assert spec.timeout_of(j) == 4320, (stage, j)
+        for line in s19.stage_lines(stage):
+            assert line.value("--minutes") == "70", (stage, line.tag)
+
+    # Verify run_slots.sh enforces 4320 s timeout for the raised loop stages
+    assert repo.launch("pilot.txt", "s19_pilot") == {line.tag: "0" for line in s19.stage_lines("s19_pilot")}
+    assert repo.text("limits.txt").splitlines() == ["timeout 4320"] * 2
+
+    # Committed accepted_check.txt lists all three targets including 32b own_process
+    specs = s19.accepted_specs()
+    assert set(specs) == {"7b", "14b", "32b"}
+    assert (specs["7b"].check, specs["7b"].none, specs["7b"].draft) == ("open", "same_engine", "open_answers")
+    assert (specs["14b"].check, specs["14b"].none, specs["14b"].draft) == ("open", "same_engine", "open_answers")
+    assert (specs["32b"].check, specs["32b"].none, specs["32b"].draft) == ("open", "own_process", "open_answers")
+
+
+MOST_AT_2000_CHECK = (
+    "PROBLEM\n"
+    "open 64 with 8 drafts at context 2000 has 0 rows, 30 expected\n"
+    "open 64 with 12 drafts at context 2000 has 0 rows, 30 expected\n"
+    "NOTE not measured: open 64 at context 2000: out of memory\n"
+)
+
+GOOD_ACCEPTED_32B = GOOD_ACCEPTED + "32b\topen\town_process\topen_answers\n"
+
+
+def check_needed_most_at_2000(module, folder: Path) -> None:
+    acc = folder / "accepted_check.txt"
+    acc.write_text(GOOD_ACCEPTED_32B)
+    res = folder / "results/s19"
+    c32 = res / "s19_context/runs/check_32b_open"
+    c32.mkdir(parents=True, exist_ok=True)
+
+    # Allowed Section 8 exception on check_32b_open lets s19_32b_pilot proceed
+    (c32 / "check.txt").write_text(MOST_AT_2000_CHECK)
+    assert module.needed_problems("s19_32b_pilot", res, acc, folder / "pred.txt", folder) == []
+
+    # Any other problem line (alone or alongside MOST_AT_2000) must still block s19_32b_pilot
+    bad_cases = [
+        MOST_AT_2000_CHECK + "1 garbage collections in a timed part\n",
+        MOST_AT_2000_CHECK + "3 of 3000 inputs of the open check are wrong\n",
+        "PROBLEM\nopen 32 with 8 drafts at context 2000 has 0 rows, 30 expected\n",
+        "PROBLEM\nopen 64 with 8 drafts at context 300 has 0 rows, 30 expected\n",
+        "PROBLEM\nstopped at context 2000\n",
+        "PROBLEM\n",
+        "DRY RUN " + MOST_AT_2000_CHECK,
+    ]
+    for content in bad_cases:
+        (c32 / "check.txt").write_text(content)
+        probs = module.needed_problems("s19_32b_pilot", res, acc, folder / "pred.txt", folder)
+        assert probs, f"must block s19_32b_pilot for check.txt:\n{content}"
+
+
+def test_most_at_2000_in_needed_problems_and_s19_check_results(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    check_needed_most_at_2000(s19, tmp_path / "a")
+    (tmp_path / "b").mkdir()
+    rejects(check_needed_most_at_2000, altered(
+        "s19_common",
+        ("if needed_stage == \"s19_context\" and line.value(\"--target\") == \"32b\" and only_most_at_2000(words):",
+         "if False:"),
+    ), tmp_path / "b")
+    (tmp_path / "c").mkdir()
+    rejects(check_needed_most_at_2000, altered(
+        "s19_common",
+        ("return bool(reasons) and all(MOST_AT_2000.fullmatch(reason) for reason in reasons)",
+         "return bool(reasons) and any(MOST_AT_2000.fullmatch(reason) for reason in reasons)"),
+    ), tmp_path / "c")
+
+    # S19_CHECK_RESULTS also resolves s19_context from an earlier worktree
+    old_res = tmp_path / "earlier/results/s19"
+    c32 = old_res / "s19_context/runs/check_32b_open"
+    c32.mkdir(parents=True)
+    (c32 / "check.txt").write_text(MOST_AT_2000_CHECK)
+    new_wt = tmp_path / "fresh"
+    new_wt.mkdir()
+    acc = new_wt / "accepted_check.txt"
+    acc.write_text(GOOD_ACCEPTED_32B)
+    monkeypatch.delenv("S19_CHECK_RESULTS", raising=False)
+    assert s19.needed_problems("s19_32b_pilot", new_wt / "results/s19", acc, new_wt / "pred.txt", new_wt)
+    monkeypatch.setenv("S19_CHECK_RESULTS", str(old_res))
+    assert s19.needed_problems("s19_32b_pilot", new_wt / "results/s19", acc, new_wt / "pred.txt", new_wt) == []
+
+
+def check_context_package_most_at_2000(folder: Path, edit=None) -> None:
+    repo = Repo(folder, edit)
+    runs = finished(repo, "s19_context")
+    (runs / "check_32b_open/check.txt").write_text(MOST_AT_2000_CHECK)
+    (runs / "check_32b_open.meta").write_text("tag=check_32b_open\nstart=1\nend=2\nexit=3\n")
+    done = repo.bash("scripts/s19/package_s19.sh", "s19_context")
+    lines = done.stdout.splitlines()
+    assert done.returncode == 0 and lines[-1] == "PACKAGE OK", lines
+    assert "check_32b_open: OK, but 64 answers at context 2000 did not fit into memory" in lines, lines
+
+
+def test_package_of_s19_context_most_at_2000(tmp_path):
+    check_context_package_most_at_2000(tmp_path / "a")
+    rejects(check_context_package_most_at_2000, tmp_path / "b",
+            ("check_package.py", 'if stage == "s19_context" and line.value("--target") == "32b" and s19.only_most_at_2000(lines):',
+             "if False:"))
+
+    # Another problem line alongside MOST_AT_2000 must still yield PROBLEM / PACKAGE FAILED (exit 3)
+    repo = Repo(tmp_path / "mixed")
+    runs = finished(repo, "s19_context")
+    (runs / "check_32b_open/check.txt").write_text(MOST_AT_2000_CHECK + "stopped at context 2000\n")
+    (runs / "check_32b_open.meta").write_text("tag=check_32b_open\nstart=1\nend=2\nexit=3\n")
+    done = repo.bash("scripts/s19/package_s19.sh", "s19_context")
+    assert done.returncode == 3 and "check_32b_open: PROBLEM:" in done.stdout and done.stdout.splitlines()[-1] == "PACKAGE FAILED"
+
+    # MOST_AT_2000 on 14B must NOT be exempted
+    repo14 = Repo(tmp_path / "c14")
+    runs14 = finished(repo14, "s19_context")
+    (runs14 / "check_14b_open/check.txt").write_text(MOST_AT_2000_CHECK)
+    (runs14 / "check_14b_open.meta").write_text("tag=check_14b_open\nstart=1\nend=2\nexit=3\n")
+    done14 = repo14.bash("scripts/s19/package_s19.sh", "s19_context")
+    assert done14.returncode == 3 and "check_14b_open: PROBLEM:" in done14.stdout
+
+    # Wrong exit code with MOST_AT_2000 must be DAMAGED (exit 1)
+    repo_code = Repo(tmp_path / "bad_code")
+    runs_code = finished(repo_code, "s19_context")
+    (runs_code / "check_32b_open/check.txt").write_text(MOST_AT_2000_CHECK)
+    (runs_code / "check_32b_open.meta").write_text("tag=check_32b_open\nstart=1\nend=2\nexit=124\n")
+    done_code = repo_code.bash("scripts/s19/package_s19.sh", "s19_context")
+    assert done_code.returncode == 1 and "check_32b_open: DAMAGED: exit code 124" in done_code.stdout
+

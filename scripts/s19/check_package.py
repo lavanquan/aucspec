@@ -70,6 +70,15 @@ def _judged(line: s19.Line, stage: str, content: dict[str, bytes], commit: str |
     if damage:
         return DAMAGED, damage
     if first == s19.PROBLEM:
+        if stage == "s19_context" and line.value("--target") == "32b" and s19.only_most_at_2000(lines):
+            if code != "3":
+                damage.append(f"exit code {code}")
+            damage += absent
+            damage += [f"{name} has no row" for name in line.files
+                       if name in found and name.endswith(TABLES) and Path(name).name not in s19.MAY_BE_EMPTY and not rows_of(name, found[name])]
+            if damage:
+                return DAMAGED, damage
+            return GOOD, ["64 answers at context 2000 did not fit into memory"]
         return PROBLEM, [reason for reason in lines[1:] if not reason.startswith("NOTE ")][:2] + absent
     if "check.txt" not in found and code != "0":
         return PROBLEM, [f"the script stopped with exit code {code} before it wrote check.txt"]
