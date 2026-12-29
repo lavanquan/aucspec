@@ -80,7 +80,7 @@ def _judged(line: s19.Line, stage: str, content: dict[str, bytes], commit: str |
         damage.append(f"exit code {code}")
     damage += absent
     damage += [f"{name} has no row" for name in line.files
-               if name in found and name.endswith(TABLES) and name not in s19.MAY_BE_EMPTY and not rows_of(name, found[name])]
+               if name in found and name.endswith(TABLES) and Path(name).name not in s19.MAY_BE_EMPTY and not rows_of(name, found[name])]
     if damage:
         return DAMAGED, damage
     return GOOD, [f"the check {name} did not pass the trial of its tokens" for name in wrong]

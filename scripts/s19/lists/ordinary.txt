@@ -1,0 +1,5 @@
+0	0	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5201 --client ordinary --check open --minutes 45
+1	1	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5202 --client ordinary --check open --minutes 45
+2	2	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5203 --client ordinary --check open --minutes 45
+3	3	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5204 --client ordinary --check open --minutes 45
+4	4	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5205 --client ordinary --check open --minutes 45

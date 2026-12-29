@@ -1,0 +1,2 @@
+0	0,1	scripts/s19/check_timing.py	--target 14b --check open --contexts 2000
+1	2	scripts/s19/check_timing.py	--target 14b --check open --contexts 300

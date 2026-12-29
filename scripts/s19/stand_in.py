@@ -94,6 +94,7 @@ class Clock:
         self.now = 0.0
         self.cost: Callable[[int, int], float] = lambda positions, requests: 23.0 + 0.115 * positions
         self.draft_cost: Callable[[int, int], float] = lambda positions, requests: 10.0
+        self.step_cost: Callable[[Any, bool], float] | None = None
         self.layer_ms = 0.9
 
     def __call__(self) -> float:
@@ -144,8 +145,9 @@ def mixed(values: np.ndarray) -> np.ndarray:
 class StandInModel:
     """differs: this model gives another token than the target at about one position in `differs`; 0 for the target."""
 
-    def __init__(self, differs: int, clock: Clock) -> None:
+    def __init__(self, differs: int, clock: Clock, is_draft: bool | None = None) -> None:
         self.differs, self.clock = differs, clock
+        self.is_draft = bool(differs) if is_draft is None else is_draft
         self.cells = np.zeros((0, 3), dtype=np.uint64)  # token, place, sum over the cells up to this one
         self.positions_seen: list[int] = []
 
@@ -173,8 +175,11 @@ class StandInModel:
                 token[other] = FIRST_WORD + (token[other] + np.uint64(1)) % np.uint64(VOCABULARY - FIRST_WORD)
             hidden[first:end, 0] = torch.from_numpy(token.astype(np.float32))
         self.positions_seen.append(total)
-        cost = self.clock.draft_cost if self.differs else self.clock.cost
-        self.clock.advance(cost(total, len(batch.lengths)))
+        if self.clock.step_cost is not None:
+            self.clock.advance(self.clock.step_cost(batch, self.is_draft))
+        else:
+            cost = self.clock.draft_cost if self.is_draft else self.clock.cost
+            self.clock.advance(cost(total, len(batch.lengths)))
         return hidden
 
     def compute_logits(self, hidden: torch.Tensor, _: Any) -> torch.Tensor:
@@ -222,7 +227,10 @@ class StandInWorker(Worker):
         self.model_runner._sync_device = lambda: None
 
     def load_model(self) -> None:
-        self.model_runner.model = StandInModel(int(getattr(self.model_config.hf_config, "stand_in_differs", 0)), CLOCK)
+        cfg = self.model_config.hf_config
+        differs = int(getattr(cfg, "stand_in_differs", 0))
+        is_draft = getattr(cfg, "stand_in_is_draft", None)
+        self.model_runner.model = StandInModel(differs, CLOCK, None if is_draft is None else bool(is_draft))
 
     def get_kv_cache_spec(self) -> dict:
         return {"layer": FullAttentionSpec(BLOCK, 4, 64, torch.bfloat16, False)}
@@ -234,7 +242,7 @@ class StandInWorker(Worker):
         page = self.get_kv_cache_spec()["layer"].page_size_bytes
         if self.cache_config.num_gpu_blocks_override is not None:
             return self.cache_config.num_gpu_blocks_override * page
-        heads, rest = (2, 5) if self.model_runner.model.differs else (4, 16)
+        heads, rest = (2, 5) if self.model_runner.model.is_draft else (4, 16)
         memory = self.cache_config.gpu_memory_utilization * DIE_MEMORY - rest * 2**30
         blocks = int(memory // (28 * 2 * heads * 128 * 2 * BLOCK))
         return max(blocks, 4096) * page
@@ -258,21 +266,27 @@ CHAT_TEMPLATE = ("{% for message in messages %}{{ 'role ' + message['role'] + ' 
                  "{% if add_generation_prompt %}{{ 'role assistant ' }}{% endif %}")
 
 
-def model_folder(place: Path, differs: int = 0) -> Path:
+def model_folder(place: Path, differs: int = 0, is_draft: bool | None = None) -> Path:
     """Writes the settings and the tokenizer of a stand-in model, without weights. One word is one token."""
-    folder = place / ("stand-in-draft" if differs else "stand-in-target")
+    draft_flag = bool(differs) if is_draft is None else is_draft
+    tag = f"stand-in-draft-{differs}" if draft_flag else "stand-in-target"
+    folder = place / tag
     folder.mkdir(parents=True, exist_ok=True)
     config = {"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "vocab_size": VOCABULARY, "hidden_size": 64,
               "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 4,
               "max_position_embeddings": 32768, "torch_dtype": "bfloat16", "eos_token_id": END_TOKEN, "bos_token_id": 1,
-              "tie_word_embeddings": False, "stand_in_differs": differs}
+              "tie_word_embeddings": False, "stand_in_differs": differs, "stand_in_is_draft": draft_flag}
     words = ["<unk>", "<s>", "</s>", "role", "system", "user", "assistant", "Summary:", "<a>", "<b>"]
     words += [f"w{i}" for i in range(VOCABULARY - len(words))]
     special = [{"id": i, "content": words[i], "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
                 "special": True} for i in range(3)]
     tokenizer = {"version": "1.0", "truncation": None, "padding": None, "added_tokens": special, "normalizer": None,
-                 "pre_tokenizer": {"type": "WhitespaceSplit"}, "post_processor": None, "decoder": None,
-                 "model": {"type": "WordLevel", "vocab": {word: i for i, word in enumerate(words)}, "unk_token": "<unk>"}}
+                 "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
+                 "post_processor": None,
+                 "decoder": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "never"},
+                 "model": {"type": "WordLevel",
+                           "vocab": {(word if i < 3 else "\u2581" + word): i for i, word in enumerate(words)},
+                           "unk_token": "<unk>"}}
     settings = {"tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "</s>", "bos_token": "<s>", "unk_token": "<unk>",
                 "pad_token": "</s>", "model_max_length": 32768, "chat_template": CHAT_TEMPLATE,
                 "clean_up_tokenization_spaces": False}
@@ -301,8 +315,50 @@ def _place() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="s19-stand-in-")  # it goes when the process ends
 
 
-def _folder(differs: int = 0) -> str:
-    return str(model_folder(Path(_place().name), differs))
+def _folder(differs: int = 0, is_draft: bool | None = None) -> str:
+    return str(model_folder(Path(_place().name), differs, is_draft))
+
+
+def loop_pool_splits() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Synthetic GSM8K-sized splits (1,319 test + 7,473 train) for dry runs without reading HF datasets."""
+    import s19_common as s19
+
+    rng = np.random.default_rng(5200)
+    def make(split: str, count: int) -> list[tuple[str, str]]:
+        out = []
+        for idx in range(count):
+            length = int(rng.integers(80, 145))
+            words = " ".join(f"w{i}" for i in rng.integers(0, VOCABULARY - FIRST_WORD, length))
+            out.append((f"gsm8k-{split}-{idx}", words))
+        return out
+    return make("test", s19.POOL_TEST), make("train", s19.POOL_TRAIN)
+
+
+def load_loop(args: Any, draft_differs: int = 18, *, set_clock: bool = True) -> Any:
+    """Bench for placement_loop.py --dry-run. draft_differs=18 gives mean check tokens near 7.20 at g=8."""
+    import placement_loop
+
+    _one_process()
+    if set_clock:
+        scale = {"7b": 1.3, "14b": 2.0, "32b": 3.5}.get(getattr(args, "target", "7b"), 1.3)
+        CLOCK.cost = lambda positions, requests, s=scale: s * (23.0 + 0.16 * positions)
+        CLOCK.layer_ms = 0.9 * scale
+
+    class StandInLoopBench(placement_loop.LoopBench):
+        @staticmethod
+        def found(models: Any) -> tuple[str, Path]:
+            return _folder(0, False), Path(_folder(0, False))
+
+        def draft_found(self) -> tuple[str, Path]:
+            return _folder(draft_differs, True), Path(_folder(draft_differs, True))
+
+        def load_raw_splits(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+            return loop_pool_splits()
+
+        def verify_part_sha256(self, seed: int, part: list[tuple[str, str]]) -> None:
+            pass  # synthetic dry-run prompts do not have the real GSM8K sha256
+
+    return StandInLoopBench(args.target, args.check, args.draft_mode, args.none_mode)
 
 
 class Parts:

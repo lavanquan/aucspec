@@ -1,0 +1,1 @@
+0	0,1	scripts/s19/placement_loop.py	--target 32b --clients 64 --seed 5200 --client kind --check open

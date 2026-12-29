@@ -392,15 +392,19 @@ def submitted(repo: Repo, *words, **env):
 @pytest.mark.parametrize("stage", list(s19.STAGES))
 def test_submit(tmp_path, stage):
     repo, wanted = Repo(tmp_path / "repo"), s19.STAGES[stage]
-    words = ["--parsable", "--partition=gpu", "--account=pawsey1257-gpu", f"--gres=gpu:{wanted.gpus}", "--dependency=singleton",
-             f"--time={wanted.time}", f"--job-name={stage}_1", f"--output=results/s19/{stage}/jobs/{stage}_1_%j.out",
-             "scripts/s19/run_slots.sh", f"results/s19/{stage}", f"scripts/s19/lists/{wanted.lists[0]}"]
+    expected_jobs = [
+        ["--parsable", "--partition=gpu", "--account=pawsey1257-gpu", f"--gres=gpu:{wanted.gpus_of(j)}", "--dependency=singleton",
+         f"--time={wanted.time_of(j)}", f"--job-name={stage}_{j}", f"--output=results/s19/{stage}/jobs/{stage}_{j}_%j.out",
+         "scripts/s19/run_slots.sh", f"results/s19/{stage}", f"scripts/s19/lists/{wanted.lists[j - 1]}"]
+        for j in range(1, len(wanted.lists) + 1)
+    ]
     done = repo.bash("scripts/s19/submit_s19.sh", "--dry-run", stage)
-    assert done.stdout.split() == ["sbatch", *words] and not repo.text("sbatch.txt") and not repo.text("calls.txt")
+    assert [line.split() for line in done.stdout.splitlines()] == [["sbatch", *w] for w in expected_jobs]
+    assert not repo.text("sbatch.txt") and not repo.text("calls.txt")
     code, jobs, err = submitted(repo, stage)
-    assert code == 0 and [job.split() for job in jobs] == [words], err
+    assert code == 0 and [job.split() for job in jobs] == expected_jobs, err
     code, jobs, _ = submitted(repo, stage, "1", "again")
-    assert (code, len(jobs)) == (0, 2) and repo.text("calls.txt").splitlines()[-1].endswith(f"preflight.py --stage {stage} --job 1 --again")
+    assert (code, len(jobs)) == (0, len(expected_jobs) + 1) and repo.text("calls.txt").splitlines()[-1].endswith(f"preflight.py --stage {stage} --job 1 --again")
 
 
 def check_output_folder(folder, edit=None) -> None:
@@ -456,8 +460,9 @@ def finished(repo: Repo, stage: str = "s19_check", **meta) -> Path:
         folder = runs / line.tag
         folder.mkdir(parents=True)
         for name in line.files:
-            table = "a,b\n" if name in s19.MAY_BE_EMPTY else "a,b\n1,2\n"
-            content = {"meta.json": json.dumps({"commit": repo.commit, "dry_run": False, **meta}), "check.txt": "OK\nNOTE 3.14 ms\n"}.get(name, table)
+            table = "a,b\n" if Path(name).name in s19.MAY_BE_EMPTY else "a,b\n1,2\n"
+            content = {"meta.json": json.dumps({"commit": repo.commit, "dry_run": False, **meta}), "check.txt": "OK\nNOTE 3.14 ms\n"}.get(Path(name).name, table)
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
             opened = gzip.open if name.endswith(".gz") else open
             with opened(folder / name, "wt") as handle:
                 handle.write(content)
@@ -748,5 +753,152 @@ def test_words_and_signs():
 def test_readme_names_what_there_is():
     text = (KIT / "README.md").read_text()
     for name in re.findall(r"scripts/s\d+/[\w./]+\.(?:sh|py|txt)", text):
+        if Path(name).name in ("accepted_check.txt", "prediction.txt"):
+            continue  # written and committed after s19_check before submitting the loop
         assert (KIT.parents[1] / name).exists(), name
     assert all(stage in text for stage in s19.STAGES)
+
+
+# ---- phase 3 lists, GPU rotation, submit refusals, and loop packaging ----
+
+def check_loop_lists(module):
+    lists = module.job_lists()
+    want_cells = {(t, str(n)) for t in ("7b", "14b") for n in (8, 16, 32, 64)}
+    gpus_of = {cell: set() for cell in want_cells}
+    for j in range(1, 6):
+        lines = lists[f"loop_{j}.txt"]
+        assert len(lines) == 8
+        cells = [(ln.value("--target"), ln.value("--clients")) for ln in lines]
+        assert set(cells) == want_cells
+        assert {ln.devices for ln in lines} == {str(i) for i in range(8)}
+        assert {ln.value("--seed") for ln in lines} == {str(5200 + j)}
+        for ln in lines:
+            gpus_of[ln.value("--target"), ln.value("--clients")].add(ln.devices)
+    assert all(len(gs) > 1 for gs in gpus_of.values()), gpus_of
+    # s19_context includes both --contexts 2000 and --contexts 300 for 14B on distinct tags
+    c14 = lists["context_14b.txt"]
+    assert {ln.value("--contexts") for ln in c14} == {"2000", "300"}
+    assert len({ln.tag for ln in c14}) == 2
+
+
+def test_loop_lists_and_gpu_rotation():
+    assert s19.lists_problems() == []
+    check_loop_lists(s19)
+    rejects(check_loop_lists, altered("s19_common", ("gpu = (place + j) % 8", "gpu = place % 8")))
+
+
+def _setup_good_prereqs(folder: Path, *, pilot_ok: bool = True, accepted: str | None = None,
+                        prediction: str | None = "S1batch=1.05\n", commit_pred: bool = True):
+    results = folder / "results/s19"
+    for line in s19.stage_lines("s19_check"):
+        d = results / "s19_check/runs" / line.tag
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "check.txt").write_text("OK\n")
+    for idx, line in enumerate(s19.stage_lines("s19_pilot")):
+        d = results / "s19_pilot/runs" / line.tag
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "check.txt").write_text("OK\n" if (pilot_ok or idx > 0) else "PROBLEM\nfailed\n")
+    acc_path = folder / "scripts/s19/accepted_check.txt"
+    acc_path.parent.mkdir(parents=True, exist_ok=True)
+    if accepted is not None:
+        acc_path.write_text(accepted)
+    elif acc_path.exists():
+        acc_path.unlink()
+    pred_path = folder / "scripts/s19/prediction.txt"
+    if prediction is not None:
+        pred_path.write_text(prediction)
+    elif pred_path.exists():
+        pred_path.unlink()
+    if commit_pred and pred_path.exists() and (folder / ".git").exists():
+        subprocess.run(["git", "add", "scripts/s19/prediction.txt"], cwd=folder, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "-m", "pred"], cwd=folder, check=True)
+    return results, acc_path, pred_path
+
+
+GOOD_ACCEPTED = "target\tcheck\tnone\tdraft\n7b\topen\tsame_engine\topen_answers\n14b\topen\tsame_engine\topen_answers\n"
+
+
+@pytest.mark.parametrize("case,edit", [
+    ("pilot_problem", ("s19_common", ('            if wrong is None:\n', '            if False:\n'),
+                       ("in wrong:\n", "in (wrong or []):\n"))),
+    ("no_accepted", ("s19_common", ("if spec.needs_accepted:", "if False:"))),
+    ("no_14b_k5", ("s19_common", ("if target not in parsed:", "if False:"))),
+    ("no_prediction", ("s19_common", ("if spec.needs_prediction:", "if False:"))),
+])
+def test_submit_refuses_loop_conditions(tmp_path, case, edit):
+    def check(module, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        if case == "pilot_problem":
+            res, acc, pred = _setup_good_prereqs(folder, pilot_ok=False, accepted=GOOD_ACCEPTED)
+            probs = module.needed_problems("s19_loop", res, acc, pred, folder)
+            assert probs, "must refuse s19_loop with a PROBLEM in s19_pilot"
+        elif case == "no_accepted":
+            res, acc, pred = _setup_good_prereqs(folder, accepted=None)
+            for st in ("s19_pilot", "s19_loop", "s19_today", "s19_ordinary", "s19_32b_pilot", "s19_32b"):
+                assert module.needed_problems(st, res, acc, pred, folder), f"must refuse {st} without accepted_check.txt"
+        elif case == "no_14b_k5":
+            only_7b = "target\tcheck\tnone\tdraft\n7b\topen\tsame_engine\topen_answers\n"
+            res, acc, pred = _setup_good_prereqs(folder, accepted=only_7b)
+            probs = module.needed_problems("s19_loop", res, acc, pred, folder)
+            assert any("14b" in p for p in probs), probs
+        elif case == "no_prediction":
+            res, acc, pred = _setup_good_prereqs(folder, accepted=GOOD_ACCEPTED, prediction=None)
+            probs = module.needed_problems("s19_loop", res, acc, pred, folder)
+            assert any("prediction.txt" in p for p in probs), probs
+
+    # Verify good case passes all checks
+    good_dir = tmp_path / "all_good"
+    res, acc, pred = _setup_good_prereqs(good_dir, accepted=GOOD_ACCEPTED)
+    assert s19.needed_problems("s19_loop", res, acc, pred, good_dir) == []
+
+    check(s19, tmp_path / "a")
+    rejects(check, altered(*edit), tmp_path / "b")
+
+
+def test_submit_s19_loop_end_to_end_refuses_and_allows(tmp_path):
+    """End-to-end submit_s19.sh calling real s19_common.needed_problems."""
+    repo = Repo(tmp_path / "repo")
+    # Wire python_env_s8.sh to actually run s19_common.needed_problems when preflight.py is called
+    real_pf = (
+        '#!/bin/bash\n'
+        'case "$1" in\n'
+        '  *preflight.py)\n'
+        '    shift\n'
+        '    STAGE=""\n'
+        '    while [ $# -gt 0 ]; do [ "$1" = --stage ] && STAGE=$2; shift; done\n'
+        '    python3 -c "import sys; sys.path.insert(0, \'scripts/s19\'); import s19_common as s19; '
+        'p = s19.needed_problems(\'$STAGE\'); [print(\'!! \'+x) for x in p]; sys.exit(1 if p else 0)"\n'
+        '    exit $? ;;\n'
+        '  *check_package.py) exec python3 "$@" ;;\n'
+        'esac\n'
+    )
+    (repo.folder / "scripts/s8/python_env_s8.sh").write_text(real_pf)
+    repo.git("add", "scripts/s8/python_env_s8.sh")
+    repo.git("-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "-m", "wire preflight")
+
+    # Without accepted_check.txt or prediction.txt -> refused
+    assert submitted(repo, "s19_loop")[0] == 1
+
+    # Add accepted_check.txt, prediction.txt, and OK results for s19_check + s19_pilot -> succeeds!
+    _setup_good_prereqs(repo.folder, accepted=GOOD_ACCEPTED, prediction="S1batch=1.05\n", commit_pred=False)
+    repo.git("add", "scripts/s19/accepted_check.txt", "scripts/s19/prediction.txt")
+    repo.git("-c", "user.name=t", "-c", "user.email=t", "commit", "-q", "-m", "accept and predict")
+    code, jobs, err = submitted(repo, "s19_loop")
+    assert code == 0 and len(jobs) == 5, err
+
+
+def test_package_of_loop_stage(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    runs = finished(repo, "s19_pilot")
+    done = repo.bash("scripts/s19/package_s19.sh", "s19_pilot")
+    assert done.returncode == 0 and done.stdout.splitlines()[-1] == "PACKAGE OK", done.stdout
+
+    # Empty rounds.csv.gz in an arm must be DAMAGED
+    repo2 = Repo(tmp_path / "repo2")
+    runs2 = finished(repo2, "s19_pilot")
+    tag = s19.stage_lines("s19_pilot")[0].tag
+    with gzip.open(runs2 / tag / "server4/rounds.csv.gz", "wt") as fh:
+        fh.write("round,clock_start_ms\n")
+    done2 = repo2.bash("scripts/s19/package_s19.sh", "s19_pilot")
+    assert done2.returncode == 1 and "rounds.csv.gz has no row" in done2.stdout
+

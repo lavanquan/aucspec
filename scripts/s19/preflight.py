@@ -70,7 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     problems = before.code_problems() + s19.lists_problems() + engine_problems()
     with contextlib.redirect_stdout(io.StringIO()):  # the dataset library prints there
         problems += before.catalog_problems(config["dataset"]) + before.article_problems()
-    problems += before.weights_problems(needs_32b=False)
+    needs_32b = args.stage in ("s19_32b_pilot", "s19_32b") or (args.stage == "s19_context" and args.job != 1)
+    problems += before.weights_problems(needs_32b=needs_32b)
     free = shutil.disk_usage(sc.REPO_ROOT).free
     if free < before.FREE_BYTES:
         problems.append(f"{free / 1e9:.0f} GB free in {sc.REPO_ROOT}, {before.FREE_BYTES / 1e9:.0f} GB needed")

@@ -10,7 +10,11 @@ BASE=results/s19; ONLY_CHECK=""
 [ "$1" = --dry-run ] && { BASE=results/s19/dry; shift; }
 [ "$1" = --check ] && { ONLY_CHECK=1; shift; }
 STAGE=$1
-case "$STAGE" in s19_check|s19_check7|s19_check14) ;; *) echo "usage: package_s19.sh [--dry-run] [--check] s19_check|s19_check7|s19_check14" >&2; exit 2 ;; esac
+ALL="s19_check|s19_check7|s19_check14|s19_pilot|s19_loop|s19_today|s19_ordinary|s19_context|s19_32b_pilot|s19_32b"
+case "$STAGE" in
+  s19_check|s19_check7|s19_check14|s19_pilot|s19_loop|s19_today|s19_ordinary|s19_context|s19_32b_pilot|s19_32b) ;;
+  *) echo "usage: package_s19.sh [--dry-run] [--check] $ALL" >&2; exit 2 ;;
+esac
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 NAME=s19_$STAGE.tar.gz
 if [ -z "$ONLY_CHECK" ]; then
