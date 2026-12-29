@@ -1,0 +1,99 @@
+rules sha256 7b33714378b5f5c4a8ffd2124a301a55130a166536cb2927fb51b4469ef253f7, script sha256 ebb78051ea01eee805e6e059e706fc142d2d3f9b24389ca551e4796e0707a881
+THREE PLACEMENTS OF THE DRAFT MODEL: PREDICTION BEFORE THE LOOP
+commits 7b725b71df8147027e1e5fc621c53f998aca30a3, 7689dea77a16c1c839c47378d81f437889853ec1, 25122d29b45b7f3575e057a9a20bdef126a5424d
+REMOVED: the run check_7b_today of s19_check: stopped at context 300. No time of it is printed
+s18_s18_32b.tar.gz, stage s18_32b, sha256 a9bb4595cbb222eafe09202285e7e4bc59d2703f60f23e17e868402cea3e8aeb
+s18_s18_first.tar.gz, stage s18_first, sha256 d85d786753df1a896572a1adb22d27a1547ed1c107a12245c9b92cb099ed9435
+s19_s19_check.tar.gz, stage s19_check, sha256 c582b053205f2875484215b684124b690d7e5685ed837b3ce668d47ff0d4feec, commit 7689dea77a16c1c839c47378d81f437889853ec1
+s19_s19_check7.tar.gz, stage s19_check7, sha256 aa7a1a3d6c36cf09a032335721c2f989a2168fd67014bfafa33d91bc20102296, commit 25122d29b45b7f3575e057a9a20bdef126a5424d
+
+== PREDICTION BEFORE THE LOOP (closed forms and event loop with measured s19_check times)
+32b: no result yet (no result yet: the open check of 32b was not run)
+
+== D8 PREDICTION (S1batch and deterministic event loop with device prompt reading, 5 sets of answers)
+7b (open): S1batch = 1.1983; event-loop S = 0.9335 [0.9224, 0.9446] -> RISES WITH LOAD (it does not carry over: with overlapping rounds the best length moves the other way)
+14b (open): S1batch = 1.3230; event-loop S = 1.2525 [1.0801, 1.4249] -> FALLS WITH LOAD (the direction carries over to overlapping rounds)
+
+== CLOSED FORMS: KIND CLIENT (v = 147.0 tokens/s, R = 3.8 ms, fix = 12.5 ms, read = 221.6 ms)
+  target  N   x_none (E0)  x_S (S1)      x_C (S2)       x_S0(T_d)     x_S0(T_f)     x_S/x_none  x_C/rival
+  7b      8   45.493       59.188 (g=4)  65.408 (g=12)  63.533 (g=4)  65.637 (g=4)  1.3010      1.1051
+  7b      16  43.066       57.393 (g=4)  63.903 (g=12)  59.596 (g=4)  61.073 (g=4)  1.3327      1.1134
+  7b      32  39.591       50.843 (g=4)  59.481 (g=12)  52.024 (g=4)  53.895 (g=4)  1.2842      1.1699
+  7b      64  33.849       36.962 (g=4)  47.546 (g=8)   38.754 (g=2)  39.777 (g=3)  1.0920      1.2864
+  14b     8   24.559       44.853 (g=4)  49.667 (g=12)  48.021 (g=5)  49.348 (g=5)  1.8264      1.1073
+  14b     16  23.493       40.828 (g=8)  46.765 (g=12)  42.542 (g=6)  43.435 (g=6)  1.7379      1.1454
+  14b     32  21.619       34.912 (g=4)  41.029 (g=12)  35.468 (g=4)  36.354 (g=4)  1.6149      1.1752
+  14b     64  17.948       23.687 (g=4)  28.158 (g=8)   24.199 (g=3)  24.652 (g=4)  1.3197      1.1888
+
+== CLOSED FORMS: ORDINARY CLIENT (v = 78.9 tokens/s, R = 34.6 ms, fix = 12.5 ms, read = 412.8 ms)
+  target  N   x_none (E0)  x_S (S1)      x_C (S2)       x_S0(T_d)     x_S0(T_f)     x_S/x_none  x_C/rival
+  7b      8   45.282       58.831 (g=4)  37.658 (g=12)  63.122 (g=4)  65.198 (g=4)  1.2992      0.6401
+  7b      16  42.877       57.057 (g=4)  37.045 (g=12)  59.234 (g=4)  60.694 (g=4)  1.3307      0.6493
+  7b      32  39.431       50.579 (g=4)  36.463 (g=12)  51.748 (g=4)  53.599 (g=4)  1.2827      0.7209
+  7b      64  33.732       36.822 (g=4)  34.479 (g=12)  38.601 (g=2)  39.615 (g=3)  1.0916      0.9364
+  14b     8   24.498       44.652 (g=4)  31.116 (g=12)  47.790 (g=5)  49.104 (g=5)  1.8227      0.6969
+  14b     16  23.437       40.661 (g=8)  30.382 (g=12)  42.361 (g=6)  43.246 (g=6)  1.7349      0.7472
+  14b     32  21.572       34.790 (g=4)  29.059 (g=12)  35.342 (g=4)  36.221 (g=4)  1.6127      0.8353
+  14b     64  17.916       23.630 (g=4)  24.225 (g=8)   24.140 (g=3)  24.591 (g=4)  1.3189      1.0252
+
+== SENSITIVITY CLOSED FORMS (kind client: fix in {0, 5, 20} ms and reading at 40x drafting speed)
+  target  N   fix=0 (x_C/rival)  fix=5 (x_C/rival)  fix=20 (x_C/rival)  read=40x (x_C/rival)
+  7b      8   1.2155             1.1659             1.0502              1.1547
+  7b      16  1.2132             1.1714             1.0607              1.1607
+  7b      32  1.2515             1.2180             1.1244              1.2093
+  7b      64  1.3281             1.3119             1.2594              1.3029
+  14b     8   1.1878             1.1544             1.0637              1.1424
+  14b     16  1.2206             1.1895             1.1041              1.1783
+  14b     32  1.2122             1.1990             1.1492              1.1940
+  14b     64  1.2275             1.2119             1.1659              1.2026
+
+== LEVEL-POINT DRAFT STEP T_d (where kind client draws level with server)
+  target  N   measured T_d  level-point T_d
+  7b      8   10.393 ms     8.642 ms
+  7b      16  10.392 ms     8.458 ms
+  7b      32  10.737 ms     7.625 ms
+  7b      64  11.448 ms     4.884 ms
+  14b     8   10.393 ms     8.221 ms
+  14b     16  10.392 ms     7.836 ms
+  14b     32  10.737 ms     6.212 ms
+  14b     64  11.448 ms     4.343 ms
+
+== SECOND GPU FOR THE DRAFT MODEL (closed form only; no rule uses it)
+  target  N   x_2GPU         over x_none(N) on 1 GPU  over x_none(N/2) on 2 GPUs
+  7b      8   55.381 (g=12)  1.2173                   not timed (N/2=4)
+  7b      16  55.380 (g=8)   1.2859                   1.2173
+  7b      32  52.445 (g=8)   1.3247                   1.2178
+  7b      64  44.208 (g=8)   1.3060                   1.1166
+  14b     8   43.350 (g=12)  1.7651                   not timed (N/2=4)
+  14b     16  41.046 (g=12)  1.7472                   1.6713
+  14b     32  37.251 (g=8)   1.7231                   1.5857
+  14b     64  26.873 (g=8)   1.4972                   1.2430
+
+== ALL CHECKS (today's, repair A, open, bound O(b, g)) WITH ALL THREE PLACEMENTS
+7b open check bound: "within 8.7% of the cheapest possible check in this engine"
+14b open check bound: "within 5.8% of the cheapest possible check in this engine"
+  target  check  N   none    server  clients  source
+  7b      today  8   45.661  46.571  62.067   closed form
+  7b      today  16  43.398  38.187  55.444   closed form
+  7b      today  32  39.060  26.765  40.285   closed form
+  7b      today  64  32.397  16.437  23.419   closed form
+  7b      a      8   45.696  50.672  62.985   closed form
+  7b      a      16  43.463  44.316  59.182   closed form
+  7b      a      32  39.164  33.204  48.409   closed form
+  7b      a      64  32.541  21.567  31.023   closed form
+  7b      open   8   45.493  59.188  65.408   closed form
+  7b      open   16  43.066  57.393  63.903   closed form
+  7b      open   32  39.591  50.843  59.481   closed form
+  7b      open   64  33.849  36.962  47.546   closed form
+  7b      bound  8   45.493  59.956  66.187   closed form
+  7b      bound  16  43.066  57.945  64.624   closed form
+  7b      bound  32  39.591  51.727  60.393   closed form
+  7b      bound  64  33.849  38.108  49.175   closed form
+  14b     open   8   24.559  44.853  49.667   closed form
+  14b     open   16  23.493  40.828  46.765   closed form
+  14b     open   32  21.619  34.912  41.029   closed form
+  14b     open   64  17.948  23.687  28.158   closed form
+  14b     bound  8   24.559  45.342  50.322   closed form
+  14b     bound  16  23.493  41.385  47.547   closed form
+  14b     bound  32  21.619  35.506  41.635   closed form
+  14b     bound  64  17.948  24.311  29.373   closed form
