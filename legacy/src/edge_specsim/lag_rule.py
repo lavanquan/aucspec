@@ -1043,6 +1043,7 @@ class LagRuleState:
         price_profile: PriceProfile | None = None,
         shared_acceptance: bool = False,
         shorten_to_fit: bool = False,
+        adaptive_t_out: bool = False,
     ) -> None:
         if hold_back_mode not in VALID_HOLD_BACK_MODES:
             raise ValueError(
@@ -1089,6 +1090,7 @@ class LagRuleState:
         if shorten_to_fit and price_profile is None:
             raise ValueError("shorten_to_fit needs a price_profile")
         self.shorten_to_fit = bool(shorten_to_fit)
+        self.adaptive_t_out = bool(adaptive_t_out)
         self.shortened_batches = 0
         self.dropped_tokens = 0
         self.client_draft_profiles = {
@@ -1160,6 +1162,7 @@ class LagRuleState:
             "m_guard_cw": C_W,
             "rate_window_ms": RATE_WINDOW_MS,
             "t_out_ms": T_OUT_MS,
+            "adaptive_t_out": self.adaptive_t_out,
             "hold_back_mode": self.hold_back_mode,
             "aging_only": self.aging_only,
             "target_rate_x": self.target_rate_x,
@@ -1215,27 +1218,45 @@ class LagRuleState:
             return 0.0
         return math.fsum(s_map[c] for c in sorted(act)) / len(act)
 
+    def effective_t_out_ms(self) -> float:
+        """Idle/stall eviction threshold (ms). When adaptive_t_out is True,
+        scales above T_OUT_MS as max(T_OUT_MS, 4 * tbar + 2 * max_client_own_ms)
+        so live clients under heavy batch congestion are never falsely evicted."""
+        if not self.adaptive_t_out:
+            return T_OUT_MS
+        tbar = float(self.tbar) if self.tbar is not None else 0.0
+        max_own = 0.0
+        for c in self.active:
+            f_i, tau_i = self.client_draft_profiles.get(c, (0.0, 0.0))
+            n_i_val = float(self.n_i[c]) if self.n_i.get(c) is not None else 0.0
+            own_i = n_i_val + f_i + self.gmax * tau_i
+            if own_i > max_own:
+                max_own = own_i
+        return max(T_OUT_MS, 4.0 * tbar + 2.0 * max_own)
+
     def _find_expired(self, now: float) -> list[int]:
+        t_out = self.effective_t_out_ms()
         expired: list[int] = []
         for c in sorted(self.active):
             if not self.in_flight.get(c, False):
                 idle_t = self.idle_since.get(c)
-                if idle_t is not None and float(now) - float(idle_t) >= T_OUT_MS:
+                if idle_t is not None and float(now) - float(idle_t) >= t_out:
                     expired.append(c)
         return expired
 
     def _find_stalled(self, eligible: Sequence[Any], now: float, expired: Sequence[int]) -> list[int]:
         """controller.stall_repair: active clients, not already in `expired`, of
         which the server holds no request at time now and whose last receipt is
-        at least T_OUT_MS old. `eligible` holds the requests that have arrived
+        at least effective_t_out_ms() old. `eligible` holds the requests that have arrived
         by now, so time that a request waits at the server never counts."""
         if not self.stall_repair:
             return []
+        t_out = self.effective_t_out_ms()
         at_server = {int(req.client_id) for req in eligible}
         return [
             c
             for c in sorted(self.active - at_server - set(expired))
-            if float(now) - self.last_receipt_time[c] >= T_OUT_MS
+            if float(now) - self.last_receipt_time[c] >= t_out
         ]
 
     def expire_idle(self, now: float) -> list[int]:

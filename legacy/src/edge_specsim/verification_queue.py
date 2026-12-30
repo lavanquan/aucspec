@@ -662,12 +662,28 @@ class VerificationQueue:
         smaller one wins. The empty selection loses against every other."""
         capped_budget = max(1, verify_token_budget)
         max_items = max(1, max_batch_size)
+        values = [value_fn(request) for request in eligible]
+        margin = 1e-9 * sum(abs(value) for value in values)
+        # O(|P| log |P|) exact fast path when every waiting request has the same
+        # verifier token cost, all values are strictly above `margin`, and the
+        # cutoff gap exceeds `margin` so IEEE-754 addition order cannot alter the
+        # exact DP winner.
+        if eligible:
+            first_cost = eligible[0].verifier_token_cost
+            if first_cost > 0 and all(req.verifier_token_cost == first_cost for req in eligible):
+                cap = min(max_items, capped_budget // first_cost)
+                if cap <= 0:
+                    return []
+                if all(v > margin and isfinite(v) for v in values):
+                    order = sorted(range(len(eligible)), key=lambda i: (-values[i], i))
+                    if len(eligible) <= cap or (values[order[cap - 1]] - values[order[cap]] > margin):
+                        chosen = sorted(order[:cap])
+                        return [eligible[i] for i in chosen]
         unreached: tuple[float, tuple[int, ...]] = (-inf, ())
         # states[n][used]: best (value, indices) of n requests with `used`
         # verifier tokens. Only the pairs that some selection reaches are
         # there: few, when most requests have the same cost.
         states: list[dict[int, tuple[float, tuple[int, ...]]]] = [{0: (0.0, ())}]
-        values = [value_fn(request) for request in eligible]
         # A request is left out if so many earlier ones of the same cost are
         # worth more that no selection can hold them all beside it. Putting a
         # missing one in its place keeps the number and the tokens and gives a
@@ -675,7 +691,6 @@ class VerificationQueue:
         # out changes no state. The margin is far above the rounding error of
         # a sum. It is inf or nan if a value is not finite; then only requests
         # above the budget are left out.
-        margin = 1e-9 * sum(abs(value) for value in values)
         kept_values: dict[int, list[float]] = {}  # by cost, ascending
         for index, (request, value) in enumerate(zip(eligible, values)):
             cost = request.verifier_token_cost

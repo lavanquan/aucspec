@@ -1491,7 +1491,7 @@ def run_placement_loop(
     profile = s19.CLIENT_PROFILES[args.client]
     all_arms = args.arms == "all"
     arms = ["none"] if getattr(args, "only_none", False) else s19.arms_for(
-        args.check, args.clients, args.client, args.seed, all_arms=all_arms
+        args.check, args.clients, args.client, args.seed, all_arms=all_arms, arms_mode=args.arms
     )
     today_protocol = args.check == "today" and not all_arms
 
@@ -1717,8 +1717,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--check", required=True, choices=("open", "today", "a"))
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--minutes", type=float, default=s19.LOOP_DEFAULT_MINUTES)
-    ap.add_argument("--arms", choices=("pair", "all"), default="pair",
-                    help="only for --check today: pair runs none and clients8 (s19_today); all runs all arms")
+    ap.add_argument("--arms", choices=("pair", "all", "server_grid"), default="pair",
+                    help="pair runs none and clients8 (s19_today); all runs all arms; server_grid runs server2 and server12")
     ap.add_argument("--accepted-check", default=str(s19.ACCEPTED_CHECK_FILE))
     ap.add_argument("--second-share", type=float, default=0.0,
                     help="K0 second-reference answer difference share for cross-arm answer comparison")
@@ -1732,7 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = resolve_accepted(args)
     args.draft_mode = spec.draft
     args.none_mode = spec.none
-    if args.check != "today":
+    if args.check != "today" and args.arms != "server_grid":
         args.arms = "all"
     folder = od.checked_folder(args.out_dir)
     od.check_environment()

@@ -1,0 +1,6 @@
+0	0	scripts/s20/opencheck_controller_loop.py	--target 7b --clients 32 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92
+1	1	scripts/s20/opencheck_controller_loop.py	--target 7b --clients 64 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92
+2	2	scripts/s20/opencheck_controller_loop.py	--target 7b --clients 128 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92
+3	3	scripts/s20/opencheck_controller_loop.py	--target 14b --clients 32 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92
+4	4	scripts/s20/opencheck_controller_loop.py	--target 14b --clients 64 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92
+5	5	scripts/s20/opencheck_controller_loop.py	--target 14b --clients 128 --seed 5204 --arms all --bmax 32 --budget 100 --gmax 8 --bill-work --isolate-gc --adaptive-t-out --minutes 92

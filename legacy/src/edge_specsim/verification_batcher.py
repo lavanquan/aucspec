@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import gc
 import math
+from typing import TYPE_CHECKING
 
 import asyncio
 
 from .models import DraftResult, VerificationResult
 from .roofline_budget import RooflineBudgetModel
-from .target_client import VLLMCandidateVerifier
+if TYPE_CHECKING:
+    from .target_client import VLLMCandidateVerifier
 from .verification_queue import (
     VerificationBatchMetadata,
     VerificationQueue,
@@ -71,8 +74,12 @@ class VerificationBatcher:
         #                            run up to commit 6e0e7e7 (V1). Kept only
         #                            to reproduce those runs.
         service_time_model: str = "per_request_average",
+        bill_controller_work: bool = False,
+        isolate_gc: bool = False,
     ) -> None:
         self.target = target
+        self.bill_controller_work = bool(bill_controller_work)
+        self.isolate_gc = bool(isolate_gc)
         self.max_batch_size = max_batch_size
         self.batch_wait_ms = batch_wait_ms
         self.verify_token_budget = max(1, verify_token_budget)
@@ -456,6 +463,8 @@ class VerificationBatcher:
         forced_service = self.server_queue.last_batch_forced_service
         sum_capacity_value = sum(request.capacity_dpp_value for request in batch)
         batch_start_ms = max(batch_ready_ms, self.server_available_at_ms)
+        if self.bill_controller_work:
+            batch_start_ms += batch_work.elapsed_ms
         backlog_token_cost = sum(
             request.verifier_token_cost
             for request in self.server_queue.waiting
@@ -479,7 +488,7 @@ class VerificationBatcher:
             compute_bound_batch_service_ms=0.0,
             theta_f_ms_per_token=0.0,
             batch_ready_ms=batch_ready_ms,
-            batch_start_ms=max(batch_ready_ms, self.server_available_at_ms),
+            batch_start_ms=batch_start_ms,
             verify_finish_ms=0.0,
             forced_service=forced_service,
             sum_capacity_value=sum_capacity_value,
@@ -508,6 +517,8 @@ class VerificationBatcher:
         measured_batch_service_ms = (
             asyncio.get_running_loop().time() - batch_service_start
         ) * 1000.0
+        if self.isolate_gc and self.batch_counter % 200 == 0:
+            gc.collect()
 
         if self.roofline_budget_model is None:
             modeled_batch_service_ms = batch_service_time_ms(
@@ -587,7 +598,9 @@ class VerificationBatcher:
             work_batch_update_ms=update_work.elapsed_ms,
             work_batch_update_cpu_ms=update_work.cpu_ms,
         )
-        self.server_available_at_ms = batch_metadata.verify_finish_ms
+        self.server_available_at_ms = batch_metadata.verify_finish_ms + (
+            update_work.elapsed_ms if self.bill_controller_work else 0.0
+        )
         if self.scheduler_name == "wisp":
             # the selection that produced `batch`: no pop between the two (see _loop)
             self.wisp_decisions.extend(

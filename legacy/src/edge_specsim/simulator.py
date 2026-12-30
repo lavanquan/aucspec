@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gc
 import json
 import math
 import platform
@@ -377,7 +378,12 @@ class EdgeSpecSimulator:
             roofline_budget_model=roofline_budget_model,
             target_replication_factor=target_replication_factor,
             service_time_model=str(batching.get("service_time_model", "per_request_average")),
+            bill_controller_work=bool(
+                batching.get("bill_controller_work", sim.get("bill_controller_work", False))
+            ),
+            isolate_gc=bool(sim.get("isolate_gc", False)),
         )
+        self._isolate_gc = bool(sim.get("isolate_gc", False))
         self.verifier.server_queue.wisp = wisp_settings
         self.verifier.theta_f_signal = str(batching.get("theta_f_signal", "none")).lower()
         if self.verifier.theta_f_signal not in {"none", "measured", "fixed"}:
@@ -609,6 +615,7 @@ class EdgeSpecSimulator:
                     price_profile=lag_price_profile,
                     shared_acceptance=lag_shared_acceptance,
                     shorten_to_fit=lag_shorten_to_fit,
+                    adaptive_t_out=bool(controller_cfg.get("lag_rule_adaptive_t_out", False)),
                 )
                 if lag_shared_acceptance:
                     self.controller.shared_acceptance_bounds = lambda client, gamma: client.shared_acceptance_bounds(
@@ -1132,11 +1139,18 @@ class EdgeSpecSimulator:
     async def run(self) -> None:
         if getattr(self, "_pending_joiners", None):
             self._join_events = {cid: asyncio.Event() for cid in self._pending_joiners}
+        gc_was_enabled = gc.isenabled()
+        if getattr(self, "_isolate_gc", False):
+            gc.collect()
+            gc.freeze()
+            gc.disable()
         await self.verifier.start()
         try:
             await asyncio.gather(*(self._run_client(client) for client in self.clients))
         finally:
             await self.verifier.close()
+            if getattr(self, "_isolate_gc", False) and gc_was_enabled:
+                gc.enable()
         self._write_results()
 
     def _past_measurement_end(self, client: ClientProfile) -> bool:

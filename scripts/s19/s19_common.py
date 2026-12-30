@@ -155,9 +155,11 @@ def pool_part(test_items: Sequence, train_items: Sequence, seed: int) -> list:
     return shuffled_pool(test_items, train_items)[part_slice(seed)]
 
 
-def arms_for(check: str, clients: int, client_kind: str, seed: int, all_arms: bool = False) -> list[str]:
+def arms_for(check: str, clients: int, client_kind: str, seed: int, all_arms: bool = False, *, arms_mode: str | None = None) -> list[str]:
     """Arms of a placement_loop.py run in their rotated order: seed 5200 + j starts at j mod len(arms)."""
-    if check == "today" and not all_arms:
+    if arms_mode == "server_grid":
+        base = ["server2", "server12"]
+    elif check == "today" and not all_arms:
         base = ["none", "clients8"]
     else:
         base = ["none", "server4", "server8", "clients8", "clients12"]
@@ -299,7 +301,8 @@ class Line:
     def files(self) -> tuple[str, ...]:
         if self.script == LOOP_SCRIPT:
             arms = arms_for(self.value("--check"), int(self.value("--clients")), self.value("--client"),
-                            int(self.value("--seed")), all_arms=self.value("--arms") == "all")
+                            int(self.value("--seed")), all_arms=self.value("--arms") == "all",
+                            arms_mode=self.value("--arms") or None)
             expected = ["meta.json", "check.txt"]
             for arm in arms:
                 expected.extend(f"{arm}/{name}" for name in (NONE_FILES if arm == "none" else ARM_FILES))
