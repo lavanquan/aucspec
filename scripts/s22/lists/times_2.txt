@@ -1,0 +1,3 @@
+0	0,1	scripts/s22/time_heads.py	--target 32b --job 2
+2	2	scripts/s22/time_heads.py	--target 7b --job 2
+3	3	scripts/s22/time_heads.py	--target 14b --job 2

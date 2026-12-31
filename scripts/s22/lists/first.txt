@@ -1,0 +1,5 @@
+0	0	scripts/s22/replay_heads.py	--target 7b
+1	1	scripts/s22/replay_heads.py	--target 14b
+2	2	scripts/s22/replay_heads.py	--target 32b
+3	3	scripts/s22/time_heads.py	--target 7b --pilot
+4	4,5	scripts/s22/time_heads.py	--target 32b --pilot
