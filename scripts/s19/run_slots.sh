@@ -1,21 +1,23 @@
 #!/bin/bash
 # usage: run_slots.sh OUTDIR LIST
 #        run_slots.sh --dry-run STAGE LIST [LIST ...]   with stand-ins for GPU, models and clock, into results/s19/dry/STAGE
+#                                                       (results/s21/dry/STAGE for the stages s21_*)
 # Runs the lines of a list. A line is `slot devices script arguments`, separated by tabs. The slots run side by side,
 # the lines of one slot one after the other. OUTDIR and LIST are relative to the repository (AUCSPEC_REPO).
 # A run writes into OUTDIR/runs/<tag>/, its stdout and stderr go to OUTDIR/runs/<tag>.log, its times and its exit code
 # to OUTDIR/runs/<tag>.meta. The job output gets one line per run, "<tag> exit=<code>".
-# Exit codes besides those of the script (0 OK, 3 PROBLEM in check.txt): 124 time limit reached, 97 the folder of the
-# run is there already (nothing is touched), 99 the line cannot be read.
+# Exit codes besides those of the script (0 OK, 3 PROBLEM in check.txt): 124 time limit reached (137 if it had to be
+# killed), 97 the folder of the run is there already (nothing is touched), 99 the line cannot be read.
 # A dry run replaces the output of an earlier dry run. Its last line is DRY RUN OK or DRY RUN FAILED.
 set -f  # the arguments are never globbed
 DRY=""; GOOD=OK; STAGE=""
 if [ "$1" = --dry-run ]; then
   case "$2" in
-    s19_check|s19_check7|s19_check14|s19_pilot|s19_loop|s19_today|s19_ordinary|s19_context|s19_32b_pilot|s19_32b) ;;
+    s19_check|s19_check7|s19_check14|s19_pilot|s19_loop|s19_today|s19_ordinary|s19_context|s19_32b_pilot|s19_32b) KIT=s19 ;;
+    s21_first|s21_steps|s21_loop|s21_ordinary) KIT=s21 ;;
     *) echo "!! no stage $2" >&2; exit 2 ;;
   esac
-  DRY=--dry-run; GOOD="DRY RUN OK"; STAGE=$2; O=results/s19/dry/$2; shift 2
+  DRY=--dry-run; GOOD="DRY RUN OK"; STAGE=$2; O=results/$KIT/dry/$2; shift 2
   [ $# -ge 1 ] || { echo "usage: run_slots.sh OUTDIR LIST | --dry-run STAGE LIST [LIST ...]" >&2; exit 2; }
   LISTS=("$@")
 else
@@ -45,12 +47,12 @@ value_of(){ # option arguments: the word behind the option
 }
 
 tag_of(){ # script arguments: the tag of a line, as s19_common.py gives it
-  local target check clients seed client
+  local target check clients seed client name
   case "$1" in
     scripts/s19/check_timing.py)
       target=$(value_of --target "$2"); check=$(value_of --check "$2")
       [ -n "$target" ] && [ -n "$check" ] && echo "check_${target}_$check" ;;
-    scripts/s19/draft_timing.py) echo draft ;;
+    scripts/s19/draft_timing.py) name=$(value_of --name "$2"); echo "draft${name:+_$name}" ;;
     scripts/s19/placement_loop.py)
       target=$(value_of --target "$2"); clients=$(value_of --clients "$2"); seed=$(value_of --seed "$2")
       client=$(value_of --client "$2"); check=$(value_of --check "$2")
@@ -65,14 +67,21 @@ timeout_of(){ # stage list_file: line timeout in seconds
   case "$1" in
     s19_pilot|s19_loop|s19_32b_pilot|s19_32b) echo 4320 ;;
     s19_today) echo 1620 ;;
+    s21_first|s21_loop) echo 4320 ;;
+    s21_steps) echo 2160 ;;
+    s21_ordinary) echo 2820 ;;
     s19_context)
       if [ "$list_base" = context_14b.txt ]; then echo 2520; else echo 2820; fi ;;
     *) echo 2820 ;;
   esac
 }
 
+kill_of(){ # stage: words for timeout. A line of an s21 stage that does not end at its limit is killed 10 seconds later
+  case "$1" in s21_*) echo "-k 10" ;; esac
+}
+
 run_slot(){ # slot (uses globals LIST and LINE_TIMEOUT)
-  local slot devices script arguments tag out rc start end
+  local slot devices script arguments tag out rc start end threads
   while IFS=$'\t' read -r slot devices script arguments; do
     [ "$slot" = "$1" ] || continue
     tag=$(tag_of "$script" "$arguments")
@@ -83,7 +92,8 @@ run_slot(){ # slot (uses globals LIST and LINE_TIMEOUT)
     start=$(date +%s)
     # written before the run too, so that the start is known if the job is stopped; a meta file without exit= is a run that did not end
     printf 'tag=%s\njob=%s\nslot=%s\ndevices=%s\nnode=%s\nstart=%s\n' "$tag" "$JOB" "$slot" "$devices" "$NODE" "$start" > "$out.meta"
-    ROCR_VISIBLE_DEVICES=$devices timeout "$LINE_TIMEOUT" bash scripts/s8/python_env_s8.sh "$script" $arguments $DRY --out-dir "$out" \
+    threads=""; case " $arguments " in *" --one-thread "*) threads="env OMP_NUM_THREADS=1" ;; esac
+    ROCR_VISIBLE_DEVICES=$devices $threads timeout $(kill_of "$STAGE") "$LINE_TIMEOUT" bash scripts/s8/python_env_s8.sh "$script" $arguments $DRY --out-dir "$out" \
       > "$out.log" 2>&1 < /dev/null
     rc=$?
     # a run counts as good only with OK in its check.txt

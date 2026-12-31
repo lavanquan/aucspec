@@ -54,6 +54,7 @@ FIRST_WORD = 10                # the token ids below are special
 END_ONE_IN = 300
 DIE_MEMORY = 64 * 2**30
 _engines = itertools.count()
+START_WORKERS = False          # a test sets it, to see a worker process with the stand-in model
 
 
 class StandInPlatform(RocmPlatform):
@@ -62,6 +63,10 @@ class StandInPlatform(RocmPlatform):
     @classmethod
     def check_and_update_config(cls, vllm_config: Any) -> None:
         super().check_and_update_config(vllm_config)
+        if vllm_config.parallel_config.distributed_executor_backend == "mp" and not START_WORKERS:
+            # the model and the clock of this module live in one process; the arguments in meta.json keep what was asked
+            print("stand-in: a worker process was asked for; the model runs in the main program instead", flush=True)
+            vllm_config.parallel_config.distributed_executor_backend = "uni"
         if vllm_config.parallel_config.worker_cls == REAL_WORKER:
             # a class of its own for each engine, since vLLM adds the extension of an engine to the class
             name = f"StandInWorker{next(_engines)}"
@@ -221,8 +226,8 @@ class StandInWorker(Worker):
 
     def init_device(self) -> None:
         self.device = torch.device("cpu")
-        parallel_state._PP = types.SimpleNamespace(is_first_rank=True, is_last_rank=True, ranks=[0], world_size=1)
-        parallel_state._TP = types.SimpleNamespace(is_first_rank=self.rank == 0, is_last_rank=True, ranks=[0], world_size=1)
+        parallel_state._PP = types.SimpleNamespace(is_first_rank=True, is_last_rank=True, ranks=[0], world_size=1, destroy=lambda: None)
+        parallel_state._TP = types.SimpleNamespace(is_first_rank=self.rank == 0, is_last_rank=True, ranks=[0], world_size=1, destroy=lambda: None)
         self.model_runner = GPUModelRunner(self.vllm_config, self.device)
         self.model_runner._sync_device = lambda: None
 
@@ -358,7 +363,7 @@ def load_loop(args: Any, draft_differs: int = 18, *, set_clock: bool = True) -> 
         def verify_part_sha256(self, seed: int, part: list[tuple[str, str]]) -> None:
             pass  # synthetic dry-run prompts do not have the real GSM8K sha256
 
-    return StandInLoopBench(args.target, args.check, args.draft_mode, args.none_mode)
+    return StandInLoopBench(args.target, args.check, args.draft_mode, args.none_mode, getattr(args, "target_process", "same"))
 
 
 class Parts:
@@ -391,8 +396,10 @@ def load_check(args: Any) -> Any:
     import check_timing
 
     _one_process()
-    base = check_timing.OpenBench if args.check == "open" else check_timing.TodayBench
-    return type("StandInBench", (Parts, base), {})(args.target, args.contexts)
+    if args.check == "open":
+        return type("StandInBench", (Parts, check_timing.OpenBench), {})(args.target, args.contexts,
+                                                                         getattr(args, "target_process", "same"))
+    return type("StandInBench", (Parts, check_timing.TodayBench), {})(args.target, args.contexts)
 
 
 def load_draft(args: Any) -> Any:
@@ -404,4 +411,4 @@ def load_draft(args: Any) -> Any:
             return _folder(9), Path(_folder(9))
 
     _one_process()
-    return StandInBench(args.contexts)
+    return StandInBench(*draft_timing.bench_arguments(args))

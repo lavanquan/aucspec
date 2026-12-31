@@ -1,8 +1,12 @@
 """Times of the draft model on the GPU that holds the target.
 
-  draft_timing.py --contexts 300,2000 --out-dir DIR [--dry-run]
+  draft_timing.py --contexts 300,2000 --out-dir DIR [--target 7b|14b] [--own-process none|target|draft] [--eager-target]
+                  [--one-thread] [--draft-share 0.20] [--more-until 38] [--name NAME] [--dry-run]
 
-The process loads the 7B target with the open check and then the draft model beside it, both on one GPU.
+The process loads the target with the open check and then the draft model beside it, both on one GPU.
+--own-process: this model runs in a worker process of its own. With `draft`, step_split is left out, since it reads the parts of
+a step inside the main program. --eager-target: the target runs without compiled graphs. --one-thread: the launcher sets
+OMP_NUM_THREADS=1, and the run is a PROBLEM if the main program has more threads.
 The answers of the draft model stay open too (open_answer.py); its engine has no prefix cache and gets no drafts.
 
 For each context length L, with m answers:
@@ -14,7 +18,8 @@ For each context length L, with m answers:
   step          each answer gets one token and no prompt is read. Prompts of L - 48 tokens, blocks of 96 steps, each block
                 with other prompts: 8 blocks, and at 16, 32 and 64 answers up to 24, until the half-width of the 95% t
                 interval over the medians of the blocks is at most 0.5 ms. The blocks after the eighth come at the end of
-                the run, and none of them begins later than 38 minutes after the start
+                the run, and none of them begins later than --more-until minutes after the
+                start
   step_beside   the same at 16 and 32 answers, but before every 8 steps the target makes one check of as many answers with
                 8 drafts. As many blocks as `step`, and more by the same rule if the two differ by more than 0.5 ms
   step_split    the same as `step` in two blocks at 8, 16, 32 and 64 answers. forward_ms: the forward pass and the output
@@ -38,6 +43,7 @@ import argparse
 import gc
 import math
 import random
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -98,12 +104,16 @@ def price_of_following(rounds: list[float], drafts: int, step: float) -> float:
 # ---- the measurements ----
 
 class DraftTimings:
+    split = True  # whether step_split is measured
+
     def __init__(self, bench: Any, folder: Path, streams: Any, timer: Any, watch: od.CollectionLog, dry_run: bool) -> None:
         """bench: a target with the open check, with draft_answers (OpenAnswers) and draft_engine for the draft model"""
         self.bench, self.folder, self.timer, self.watch, self.dry_run = bench, folder, timer, watch, dry_run
         self.target = ch.CheckTimings(bench, "open", folder, streams, timer, watch, dry_run)
         self.pieces = self.target.pieces
         self.answers, self.engine = bench.draft_answers, bench.draft_engine
+        # the parts of a step are read in the runner of the engine, which another process holds with a worker of its own
+        self.split = getattr(bench, "own_process", "none") != "draft"
         self.rows: list[list] = []
         self.same_rows: list[list] = []
         self.inputs: dict[int, tuple[int, int]] = {}  # drafts -> compared, wrong
@@ -206,7 +216,7 @@ class DraftTimings:
                 if texts:
                     self._block(context, "step_beside", size, block, texts)
             self.target._close()
-        for size in SPLIT_SIZES:
+        for size in SPLIT_SIZES if self.split else ():
             for block in range(SPLIT_BLOCKS):
                 self._block(context, "step_split", size, block)
 
@@ -379,7 +389,7 @@ class DraftTimings:
     def missing(self, contexts: list[int]) -> list[str]:
         problems = []
         for context in contexts:
-            wanted = {("step_split", size, 0): SPLIT_BLOCKS * STEPS for size in SPLIT_SIZES}
+            wanted = {("step_split", size, 0): SPLIT_BLOCKS * STEPS for size in SPLIT_SIZES if self.split}
             if not self._wrong_inputs():
                 wanted |= {("round", size, g): ROUNDS - 1 for size in ROUND_SIZES[context] for g in ROUND_DRAFTS}
                 wanted["fresh", FRESH_ANSWERS, FRESH_DRAFTS] = FRESH_ROUNDS // FRESH_EVERY
@@ -436,10 +446,12 @@ class DraftTimings:
 # ---- the two models ----
 
 class DraftBench(ch.OpenBench):
-    """The 7B target with the open check, and the draft model beside it on the same GPU."""
+    """The target with the open check, and the draft model beside it on the same GPU."""
 
-    def __init__(self, contexts: list[int]) -> None:
-        super().__init__("7b", contexts)
+    def __init__(self, contexts: list[int], target: str = "7b", own_process: str = "none", eager_target: bool = False,
+                 draft_share: float = s19.DRAFT_SHARE) -> None:
+        super().__init__(target, contexts, "own" if own_process == "target" else "same", eager_target)
+        self.own_process = own_process
         import batched_scores
         import open_answer
         from vllm import LLM
@@ -448,33 +460,72 @@ class DraftBench(ch.OpenBench):
         models = self.config["models"]
         self.draft_arguments = open_answer.engine_arguments(dict(
             model=self.draft_model,
-            gpu_memory_utilization=s19.DRAFT_SHARE,
+            gpu_memory_utilization=draft_share,
             max_model_len=st.MAX_MODEL_LEN,
             dtype=str(models.get("target_dtype", "auto")),
             enforce_eager=bool(models.get("target_enforce_eager", False)),
             generation_config="vllm",
+            **(ch.OWN_PROCESS if own_process == "draft" else {}),
         ), compare=False)
         self.draft_llm = LLM(**self.draft_arguments)
         self.draft_engine = od.VllmEngine.around(self.draft_llm, self.draft_arguments)
         self.draft_answers = open_answer.OpenAnswers(self.draft_llm)
         self.part_timer = batched_scores.PartTimer
 
+    def processes(self) -> dict[str, Any]:
+        return ch.processes_of(self.own_process, self.llm, self.draft_llm)
+
     def draft_found(self) -> tuple[str, Path]:
         return self.found((s19.sc.DRAFT_MODEL,))
+
+
+def bench_arguments(args: argparse.Namespace) -> tuple:
+    return args.contexts, args.target, args.own_process, args.eager_target, args.draft_share
+
+
+def share(text: str) -> float:
+    value = float(text)
+    if not 0.0 < value < 1.0:
+        raise argparse.ArgumentTypeError(f"expected a share between 0 and 1, got {text!r}")
+    return value
+
+
+def run_name(text: str) -> str:
+    """The word behind `draft_` in the folder of the run, e.g. line4_job2: line 4 of the list, in job 2."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", text):
+        raise argparse.ArgumentTypeError(f"expected a word for the name of a folder, got {text!r}")
+    return text
+
+
+def line_of(name: str | None) -> int | None:
+    found = re.fullmatch(r"line(\d+)_job\d+", name or "")
+    return int(found[1]) if found else None
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--contexts", required=True, type=ch.parse_contexts)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--target", choices=("7b", "14b"), default="7b")
+    ap.add_argument("--own-process", choices=("none", "target", "draft"), default="none")
+    ap.add_argument("--eager-target", action="store_true")
+    ap.add_argument("--one-thread", action="store_true")
+    ap.add_argument("--draft-share", type=share, default=s19.DRAFT_SHARE)
+    ap.add_argument("--more-until", type=float, default=s19.MORE_UNTIL_S / 60, metavar="MINUTES",
+                    help="no further block begins later than this after the start")
+    ap.add_argument("--name", type=run_name)
     ap.add_argument("--dry-run", action="store_true", help="with stand-ins for the GPU, the models and the clock")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return ch.execute(args, "draft", lambda: DraftBench(args.contexts), "load_draft",
-                      lambda bench: {"contexts": args.contexts, "draft_model": s19.without_path(bench.draft_model),
+    s19.MORE_UNTIL_S = 60 * args.more_until
+    return ch.execute(args, "draft", lambda: DraftBench(*bench_arguments(args)), "load_draft",
+                      lambda bench: {"line": line_of(args.name), "name": args.name, "target": args.target,
+                                     "own_process": args.own_process, "eager_target": args.eager_target,
+                                     "one_thread": args.one_thread, "draft_share": args.draft_share,
+                                     "contexts": args.contexts, "draft_model": s19.without_path(bench.draft_model),
                                      "draft_model_folder": bench.draft_folder.name,
                                      "draft_engine_arguments": s19.without_paths(bench.draft_arguments),
                                      "draft_kv_tokens": bench.draft_engine.kv_tokens},

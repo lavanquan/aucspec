@@ -30,6 +30,7 @@ File and line are those of the tag v0.9.1, below the folder vllm/.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Hashable, Iterable, Mapping, Sequence
 
 from vllm import SamplingParams
@@ -223,6 +224,12 @@ class OpenWorker:
 
     def open_answers_inputs(self) -> list[dict[str, tuple[int, list[int], bool]]]:
         return self.model_runner.open_answers.recorder.take()
+
+    def open_answers_process(self) -> tuple[int, int]:
+        """The number of the process that this worker runs in, and its threads."""
+        import torch
+
+        return os.getpid(), torch.get_num_threads()
 
 
 def engine_arguments(arguments: Mapping[str, Any], compare: bool = True) -> dict[str, Any]:

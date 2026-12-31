@@ -1,0 +1,8 @@
+0	0	scripts/s19/draft_timing.py	--contexts 300 --target 7b --own-process none --more-until 27 --name line1_job1
+1	1	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process none --more-until 27 --name line2_job1
+2	2	scripts/s19/draft_timing.py	--contexts 300 --target 7b --own-process target --more-until 27 --name line3_job1
+3	3	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process target --more-until 27 --name line4_job1
+4	4	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process draft --more-until 27 --name line5_job1
+5	5	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process none --one-thread --more-until 27 --name line6_job1
+6	6	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process none --eager-target --more-until 27 --name line7_job1
+7	7	scripts/s19/draft_timing.py	--contexts 300 --target 14b --own-process target --draft-share 0.15 --more-until 27 --name line8_job1

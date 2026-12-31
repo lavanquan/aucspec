@@ -2,7 +2,9 @@
 
   placement_loop.py --target 7b|14b|32b --clients 8|16|32|64 --seed 5200..5205
                     --client kind|ordinary --check open|today|a --out-dir DIR
-                    [--minutes 70] [--arms all|pair] [--accepted-check FILE] [--dry-run]
+                    [--minutes 70] [--arms all|pair] [--accepted-check FILE] [--target-process same|own] [--dry-run]
+
+--target-process own: the target runs in one worker process, in all arms. Scheduler and draft model stay in the main program.
 
 All arms of a run share the same 1,728-prompt part of GSM8K (test + train, shuffled once with seed 5200) and the same
 virtual clock rules. Before each arm, no answer is open in either engine, the target prefix cache is emptied through the
@@ -1021,11 +1023,16 @@ def write_drafted_arm(
 class LoopBench:
     """Loads target and draft engines for placement_loop.py."""
 
-    def __init__(self, target_name: str, check: str, draft_mode: str, none_mode: str) -> None:
+    target_process = "same"
+    target_llm: Any = None
+    draft_llm: Any = None
+
+    def __init__(self, target_name: str, check: str, draft_mode: str, none_mode: str, target_process: str = "same") -> None:
         self.target_name = target_name
         self.check = check
         self.draft_mode = draft_mode
         self.none_mode = none_mode
+        self.target_process = target_process
         self.target_spec = sc.TARGETS[target_name]
         self.target_share, self.draft_share = s19.LOOP_SHARES[target_name]
         self.config = od.read_config()
@@ -1085,6 +1092,7 @@ class LoopBench:
                 enforce_eager=bool(models.get("target_enforce_eager", False)),
                 generation_config="vllm",
                 enable_prefix_caching=True,
+                **(ch.OWN_PROCESS if self.target_process == "own" else {}),
             ))
             recorded = json.loads(json.dumps(self.target_arguments))
             self.target_llm = LLM(**self.target_arguments, hf_token=_hf_token())
@@ -1127,6 +1135,12 @@ class LoopBench:
         self.tokenizer = self.target_llm.get_tokenizer()
         self.target_engine = od.VllmEngine.around(self.target_llm, self.target_arguments)
         self.target_adapter = PlainTargetAdapter(self.target_engine)
+
+    def processes(self) -> dict[str, Any]:
+        """Which process holds which model. Only the workers of the engines with open answers name theirs."""
+        target = self.target_llm if isinstance(self.target_adapter, OpenTargetAdapter) else None
+        draft = self.draft_llm if isinstance(self.draft_adapter, (OpenDraftAdapter, NewRequestsDraftAdapter)) else None
+        return ch.processes_of(ch.ASKED[self.target_process], target, draft)
 
     def load_draft(self) -> None:
         from edge_specsim.target_client import _hf_token
@@ -1568,7 +1582,12 @@ def run_placement_loop(
         "draft_engine_arguments": s19.without_paths(bench.draft_arguments) if bench.draft_arguments else None,
         "draft_kv_tokens": bench.draft_engine.kv_tokens if bench.draft_engine else None,
         "draft_load_error": bench.draft_load_error,
+        "target_process": bench.target_process,
+        "processes": bench.processes(),
     }
+    for place, found in zip((top_problems, top_notes), ch.sort_process_problems(
+            ch.process_problems(engine_meta["processes"], sc.TARGETS[args.target].dies), args.dry_run)):
+        place.extend(found)
 
     meta_none_extra = {
         "target": args.target, "seed": args.seed, "part_seed": s19.part_seed(args.seed),
@@ -1722,14 +1741,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--accepted-check", default=str(s19.ACCEPTED_CHECK_FILE))
     ap.add_argument("--second-share", type=float, default=0.0,
                     help="K0 second-reference answer difference share for cross-arm answer comparison")
+    ap.add_argument("--target-process", choices=("same", "own"), default="same",
+                    help="own: the target runs in one worker process; only for --check open")
     ap.add_argument("--only-none", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="with stand-ins for the GPU, the models and the clock")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.target_process == "own" and args.check != "open":
+        parser.error("--target-process own needs --check open")
     spec = resolve_accepted(args)
+    if args.target_process == "own" and spec.none == "own_process":
+        parser.error("--target-process own needs arm none in the engine of the other arms (same_engine)")
     args.draft_mode = spec.draft
     args.none_mode = spec.none
     if args.check != "today":
@@ -1744,7 +1770,7 @@ def main(argv: list[str] | None = None) -> int:
         timer = stand_in.CLOCK
         bench = stand_in.load_loop(args)
     else:
-        bench = LoopBench(args.target, args.check, args.draft_mode, args.none_mode)
+        bench = LoopBench(args.target, args.check, args.draft_mode, args.none_mode, args.target_process)
     code = run_placement_loop(args, folder, bench, timer, process_start_s=s19.STARTED, second_share=args.second_share)
     tag = (f"loop_{args.target}_n{args.clients}_s{args.seed}_{args.client}_{args.check}")
     print(f"{tag}: {'PROBLEM' if code else 'OK'}")

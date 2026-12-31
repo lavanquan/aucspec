@@ -1,0 +1,8 @@
+0	0	scripts/s19/placement_loop.py	--target 14b --clients 32 --seed 5202 --client kind --check open --minutes 70 --target-process own
+1	1	scripts/s19/placement_loop.py	--target 14b --clients 64 --seed 5202 --client kind --check open --minutes 70 --target-process own
+2	2	scripts/s19/placement_loop.py	--target 7b --clients 8 --seed 5202 --client kind --check open --minutes 70 --target-process own
+3	3	scripts/s19/placement_loop.py	--target 7b --clients 16 --seed 5202 --client kind --check open --minutes 70 --target-process own
+4	4	scripts/s19/placement_loop.py	--target 7b --clients 32 --seed 5202 --client kind --check open --minutes 70 --target-process own
+5	5	scripts/s19/placement_loop.py	--target 7b --clients 64 --seed 5202 --client kind --check open --minutes 70 --target-process own
+6	6	scripts/s19/placement_loop.py	--target 14b --clients 8 --seed 5202 --client kind --check open --minutes 70 --target-process own
+7	7	scripts/s19/placement_loop.py	--target 14b --clients 16 --seed 5202 --client kind --check open --minutes 70 --target-process own

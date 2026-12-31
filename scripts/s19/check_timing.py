@@ -1,6 +1,6 @@
 """Correct tokens and times of a check of drafted tokens, for one target.
 
-  check_timing.py --target 7b|14b|32b --check today|open --contexts 300[,2000] --out-dir DIR [--dry-run]
+  check_timing.py --target 7b|14b|32b --check today|open --contexts 300[,2000] --out-dir DIR [--target-process same|own] [--dry-run]
 
 --check open: the answer stays open in the engine between two checks (open_answer.py).
 --check today: a new request for each check, as in the earlier runs, and the same with the scores of all requests in one
@@ -84,12 +84,54 @@ SEED = 5200
 MAY_BE_MISSING = {("open", 128), ("equal", 128), ("step", 128)}
 
 
+# ---- processes ----
+
+OWN_PROCESS = {"distributed_executor_backend": "mp"}  # vLLM then starts a worker process for one GPU too (config.py:1949)
+ASKED = {"same": "none", "own": "target"}             # --target-process -> the model that was asked to have a process of its own
+
+
+def process_of(llm: Any) -> tuple[int | None, int | None]:
+    """Process number and threads of the first worker of an engine with open answers. None: there is no such engine."""
+    return llm.collective_rpc("open_answers_process")[0] if llm is not None else (None, None)
+
+
+def processes_of(asked: str, target_llm: Any, draft_llm: Any = None) -> dict[str, Any]:
+    """The record of a run for meta.json, written after both engines are loaded. asked: none, target or draft."""
+    import torch
+
+    (target_pid, target_threads), (draft_pid, draft_threads) = process_of(target_llm), process_of(draft_llm)
+    return {"asked": asked, "main_pid": os.getpid(), "target_pid": target_pid, "draft_pid": draft_pid,
+            "main_threads": torch.get_num_threads(), "target_threads": target_threads, "draft_threads": draft_threads}
+
+
+def process_problems(processes: dict[str, Any], dies: int = 1) -> list[str]:
+    """Whether each model runs where it was asked to run. A target on several GPUs has workers without being asked."""
+    main, problems = processes["main_pid"], []
+    for model, name in (("target", "target"), ("draft", "draft model")):
+        pid = processes[f"{model}_pid"]
+        if processes["asked"] == model:
+            if pid is None or pid == main:
+                problems.append(f"the {name} was asked for in a process of its own, but it runs in process {pid} and the main "
+                                f"program in process {main}")
+        elif pid not in (None, main) and (model == "draft" or dies == 1):
+            problems.append(f"the {name} was asked for in the main program, process {main}, but it runs in process {pid}")
+    return problems
+
+
+def sort_process_problems(problems: list[str], dry_run: bool) -> tuple[list[str], list[str]]:
+    """Problems and notes. A dry run cannot start a worker, so there it is only a note."""
+    return ([], [f"a dry run starts no worker: {problem}" for problem in problems]) if dry_run else (problems, [])
+
+
 # ---- the models on the cluster ----
 
 class OpenBench(st.Bench):
     """The target with the open check. The other parts of st.Bench are used as they are."""
 
-    def __init__(self, name: str, contexts: list[int]) -> None:
+    own_process = "none"  # the model that was asked to have a process of its own
+
+    def __init__(self, name: str, contexts: list[int], target_process: str = "same", eager: bool = False) -> None:
+        self.own_process = ASKED[target_process]
         self.target = sc.TARGETS[name]
         self.model, self.folder = self.found(self.target.models)
         self.dies = self.target.dies
@@ -106,9 +148,10 @@ class OpenBench(st.Bench):
             max_model_len=st.MAX_MODEL_LEN,
             max_logprobs=5,
             dtype=str(models.get("target_dtype", "auto")),
-            enforce_eager=bool(models.get("target_enforce_eager", False)),
+            enforce_eager=eager or bool(models.get("target_enforce_eager", False)),
             generation_config="vllm",
             enable_prefix_caching=True,
+            **(OWN_PROCESS if target_process == "own" else {}),
         ))
         recorded = json.loads(json.dumps(self.arguments))  # the engine writes into speculative_config
         self.llm = LLM(**self.arguments, hf_token=_hf_token())
@@ -118,6 +161,9 @@ class OpenBench(st.Bench):
         self.answers = open_answer.OpenAnswers(self.llm)
         self.input_check = open_answer.InputCheck
         self._worker = None
+
+    def processes(self) -> dict[str, Any]:
+        return processes_of(self.own_process, self.llm)
 
     @staticmethod
     def found(models: tuple[str, ...]) -> tuple[str, Path]:
@@ -142,6 +188,10 @@ class TodayBench(st.Bench):
     def __init__(self, name: str, contexts: list[int]) -> None:
         super().__init__(name)
         self.prepare()
+
+    def processes(self) -> dict[str, Any]:
+        """The verifier of the earlier runs has no function that names its process."""
+        return processes_of("none", None)
 
     def prepare(self) -> None:
         import batched_scores
@@ -681,6 +731,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--check", required=True, choices=("today", "open"))
     ap.add_argument("--contexts", required=True, type=parse_contexts)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--target-process", choices=("same", "own"), default="same",
+                    help="own: the target runs in one worker process; only for --check open")
     ap.add_argument("--dry-run", action="store_true", help="with stand-ins for the GPU, the models and the clock")
     return ap
 
@@ -723,13 +775,19 @@ def execute(args: argparse.Namespace, name: str, load: Callable[[], Any], stand_
         print(f"{name}: did not load")
         return od.EXIT_PROBLEM
 
-    meta = meta_of(bench, args.dry_run, more(bench))
+    processes = bench.processes()
+    meta = {**meta_of(bench, args.dry_run, more(bench)), "processes": processes}
     (folder / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
     watch = od.CollectionLog()
     sockets = od.Streams(max(*STEP_SIZES, *(size for sizes in EQUAL_STEP_SIZES.values() for size in sizes)))
     timings = timings_class(bench, folder, sockets, timer, watch, args.dry_run)
     # a dry run may stand in a changed worktree; the scripts that submit and pack look at it themselves
     (timings.notes if args.dry_run else timings.state).extend(od.tree_problems(meta["commit"], meta["tree_clean"]))
+    wrong_process = process_problems(processes, bench.dies)
+    if getattr(args, "one_thread", False) and processes["main_threads"] != 1:
+        wrong_process.append(f"one thread was asked for, but the main program has {processes['main_threads']}")
+    for place, found in zip((timings.state, timings.notes), sort_process_problems(wrong_process, args.dry_run)):
+        place.extend(found)
     notes: list[str] = []
     watch.install()
     try:
@@ -749,13 +807,22 @@ def execute(args: argparse.Namespace, name: str, load: Callable[[], Any], stand_
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.target_process == "own" and args.check != "open":
+        parser.error("--target-process own needs --check open")
+
+    def load() -> Any:
+        if args.check == "open":
+            return OpenBench(args.target, args.contexts, args.target_process)
+        return TodayBench(args.target, args.contexts)
 
     def timings(bench: Any, *rest: Any) -> CheckTimings:
         return CheckTimings(bench, args.check, *rest)
     return execute(args, f"check_{args.target}_{args.check}",
-                   lambda: (OpenBench if args.check == "open" else TodayBench)(args.target, args.contexts), "load_check",
+                   load, "load_check",
                    lambda bench: {"target": args.target, "check": args.check, "contexts": args.contexts,
+                                  "target_process": args.target_process,
                                   "gpu_memory_utilization": bench.arguments["gpu_memory_utilization"]},
                    timings, lambda timings: timings.run_all(args.contexts, PROMPTS[args.target]))
 
