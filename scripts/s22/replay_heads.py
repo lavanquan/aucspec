@@ -56,8 +56,10 @@ class ModelChains:
     def _read(self, tokens: Any, places: Any, seen: Any) -> Any:
         import torch
 
-        there = self.cache.get_seq_length()
-        out = self.model(input_ids=tokens[None], position_ids=places[None], attention_mask=seen[None, None], past_key_values=self.cache,
+        there, dtype = self.cache.get_seq_length(), self.model.dtype
+        # numbers and not true or false, which transformers refuses on a GPU: 0 is seen
+        mask = torch.zeros(seen.shape, dtype=dtype, device=seen.device).masked_fill(~seen, torch.finfo(dtype).min)
+        out = self.model(input_ids=tokens[None], position_ids=places[None], attention_mask=mask[None, None], past_key_values=self.cache,
                          cache_position=torch.arange(there, there + len(tokens), device=self.device), use_cache=True)
         return out.logits[0]
 

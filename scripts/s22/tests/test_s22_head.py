@@ -255,6 +255,29 @@ def test_the_ordinary_model_drafts_as_if_alone():
     rejects(check_ordinary, Late)
 
 
+def test_the_ordinary_model_drafts_on_a_gpu_too(monkeypatch):
+    """transformers has a step for masks that it takes only on a GPU. Here it is taken on the processor."""
+    import textwrap
+
+    from transformers.models.qwen2 import modeling_qwen2 as qwen2_model
+
+    source = textwrap.dedent(inspect.getsource(qwen2_model.Qwen2Model._update_causal_mask))
+    assert source.count('["cuda", "xpu"]') == 1
+    parts = dict(vars(qwen2_model))
+    exec(source.replace('["cuda", "xpu"]', '["cuda", "xpu", "cpu"]'), parts)
+    monkeypatch.setattr(qwen2_model.Qwen2Model, "_update_causal_mask", parts["_update_causal_mask"])
+    check_ordinary(replay_heads.ModelChains)
+
+    class TrueOrFalse(replay_heads.ModelChains):             # the mask as it was
+        def _read(self, tokens, places, seen):
+            there = self.cache.get_seq_length()
+            return self.model(input_ids=tokens[None], position_ids=places[None], attention_mask=seen[None, None],
+                              past_key_values=self.cache, use_cache=True,
+                              cache_position=torch.arange(there, there + len(tokens))).logits[0]
+    with pytest.raises(ValueError, match="BoolTensor"):
+        check_ordinary(TrueOrFalse)
+
+
 def test_the_prompts_must_be_those_of_the_recorded_run():
     answers = [s22.Answer(0, 3, (7, 8)), s22.Answer(1, 2, (9,))]
     assert replay_heads.texts_of(answers, [[1, 2, 3], [4, 5]]) == [[1, 2, 3, 7, 8], [4, 5, 9]]

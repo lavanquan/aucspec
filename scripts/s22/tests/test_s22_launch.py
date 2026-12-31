@@ -762,7 +762,7 @@ def test_preflight_as_a_whole(monkeypatch, capsys):
     monkeypatch.setattr(preflight, "s19_preflight", lambda: kit)
     monkeypatch.setattr(preflight, "output_problems", lambda stages, tag: [f"{stages} {tag}"])
     monkeypatch.setenv("S22_HEADS", "/nowhere")
-    monkeypatch.setattr(preflight, "VERSIONS", {"torch": "2.7.1", "transformers": "0"})
+    monkeypatch.setattr(preflight, "VERSIONS", {"torch": ("2.7.1",), "transformers": ("0",)})
     assert preflight.main([]) == 1
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith("!! transformers is ") and lines[1] == "!! 32B asked" and lines[-1] == "PREFLIGHT FAILED"
@@ -770,9 +770,22 @@ def test_preflight_as_a_whole(monkeypatch, capsys):
     assert lines[-2] == "!! ['s22_first', 's22_times'] None"
     monkeypatch.setattr(preflight, "output_problems", lambda stages, tag: [])
     monkeypatch.setattr(preflight, "head_problems", lambda: [])
-    monkeypatch.setattr(preflight, "VERSIONS", {"torch": "2.7.1", "transformers": "4.51.3"})
+    monkeypatch.setattr(preflight, "VERSIONS", {"torch": ("2.7.1",), "transformers": ("4.51.3",)})
     monkeypatch.setattr(before, "weights_problems", lambda needs_32b: [])
     assert preflight.main(["--run", "times_7b_job1"]) == 0 and capsys.readouterr().out.splitlines()[-1] == "PREFLIGHT OK"
+
+
+@pytest.mark.parametrize("torch, transformers, wrong", [
+    ("2.7.1a0+gite2d141d", "4.51.3", []),  # the versions that the cluster reports
+    ("2.7.1", "4.51.3", []),
+    ("2.7.1+cu126", "4.51.3", []),
+    ("2.7.0a0+gite2d141d", "4.51.3", ["torch is 2.7.0a0+gite2d141d, 2.7.1 or 2.7.1a0 expected"]),
+    ("2.7.10", "4.51.3", ["torch is 2.7.10, 2.7.1 or 2.7.1a0 expected"]),
+    ("2.7.1a0+gite2d141d", "4.52.0", ["transformers is 4.52.0, 4.51.3 expected"]),
+])
+def test_versions(monkeypatch, torch, transformers, wrong):
+    monkeypatch.setattr(preflight.importlib.metadata, "version", {"torch": torch, "transformers": transformers}.__getitem__)
+    assert preflight.version_problems() == wrong
 
 
 def test_recorded_answers(tmp_path):

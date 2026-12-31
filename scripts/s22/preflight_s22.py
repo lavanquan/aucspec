@@ -26,7 +26,7 @@ import s22_common as s22  # noqa: E402
 from preflight_s21 import s19_preflight  # noqa: E402
 
 s19, s21 = s22.s19, s22.s21
-VERSIONS = {"torch": "2.7.1", "transformers": "4.51.3"}
+VERSIONS = {"torch": ("2.7.1", "2.7.1a0"), "transformers": ("4.51.3",)}  # the torch module of the cluster is a build of 2.7.1 and calls itself 2.7.1a0+git...
 
 
 def head_problems() -> list[str]:
@@ -52,8 +52,8 @@ def version_problems() -> list[str]:
             found = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             found = "absent"
-        if found.split("+")[0] != wanted:
-            problems.append(f"{name} is {found}, {wanted} expected")
+        if found.split("+")[0] not in wanted:
+            problems.append(f"{name} is {found}, {' or '.join(wanted)} expected")
     return problems
 
 
