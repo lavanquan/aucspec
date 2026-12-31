@@ -47,8 +47,8 @@ class Stage:
 STAGES = {
     "s21_first": Stage(("first.txt",), 4, "1:15:00", 4320),
     "s21_steps": Stage(tuple(f"steps_{job}.txt" for job in (1, 2, 3)), 8, "0:40:00", 2160),
-    "s21_loop": Stage(tuple(f"loop_{job}.txt" for job in range(1, 6)), 8, "1:15:00", 4320, gated=True),
-    "s21_ordinary": Stage(("ordinary.txt",), 5, "0:50:00", 2820, gated=True),
+    "s21_loop": Stage(tuple(f"loop_{job}.txt" for job in range(1, 6)), 8, "1:25:00", 4320, gated=True),
+    "s21_ordinary": Stage(("ordinary.txt",), 5, "1:00:00", 2820, gated=True),
 }
 
 STEP_LINES = (

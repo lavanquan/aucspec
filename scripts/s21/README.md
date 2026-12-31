@@ -34,13 +34,24 @@ bash scripts/s21/submit_s21.sh         # 10 jobs
 |---|---|---|---|
 | `s21_first` | 1 job, 4 GPUs | 75 min | at once |
 | `s21_steps` | 3 jobs, 8 GPUs each | 40 min | at once |
-| `s21_loop` | 5 jobs, 8 GPUs each | 75 min | after `s21_first` |
-| `s21_ordinary` | 1 job, 5 GPUs | 50 min | after `s21_first` |
+| `s21_loop` | 5 jobs, 8 GPUs each | 85 min | after `s21_first` |
+| `s21_ordinary` | 1 job, 5 GPUs | 60 min | after `s21_first` |
 
-- It runs the preflight again. If a check fails, if the worktree is changed or if there is output already, nothing is submitted.
-- If `sbatch` refuses one of the jobs, the script cancels those that it submitted in this call. Then the same command can be given again.
-- The jobs of the last two stages first look at the runs of `s21_first`. If one of them is not good, each of these jobs ends within two
-  minutes with lines that begin with `GATE CLOSED:`. Nothing has to be done about it.
+- It runs the preflight again. If a check fails, if the worktree is changed, if a job of a stage is in the queue or if there is output
+  already, nothing is submitted.
+- If `sbatch` refuses one of the jobs, the script cancels those that it submitted in this call and says why. What to do then:
+  1. Wait until `squeue --me` shows none of the cancelled jobs.
+  2. If the script printed lines that begin with `mv results/s21/`, give these commands as they stand. They set the output of the
+     cancelled jobs aside and delete nothing. If there is no such line, there is nothing to set aside.
+  3. Remove the reason, for example a limit on the number of submitted jobs, and give the same submit command again.
+
+  The submit command prints the `mv` lines again if they were forgotten. If it says `please keep`, please do not move or submit
+  anything and send the output.
+- The jobs of the last two stages first look at the runs of `s21_first`. If one of them is not good, each of these jobs ends early with
+  lines that begin with `GATE CLOSED:`. Nothing has to be done about it.
+- If this look gives no answer, for example because the file system is slow, the job tries again, three times in all, for at most ten
+  minutes. If the last line of a job begins with `GATE WITHOUT ANSWER:`, nothing ran in this job, and `s21_first` may still be good.
+  Please send this output at once and do not submit the job again by yourself.
 - `bash scripts/s21/submit_s21.sh --dry-run` prints the `sbatch` commands and submits nothing.
 
 ## 3. Pack and send, when `squeue --me` shows none of the jobs any more, whatever their output says
@@ -61,7 +72,8 @@ was made too early, delete the folder `results/s21/packages` and pack again.
 ## Files
 
 `results/s21/<stage>/jobs/<stage>_<job>_<jobid>.out` is the output of a job: one line `<tag> exit=<code>` for each run. Each run has
-`results/s21/<stage>/runs/<tag>/`, `<tag>.log` and `<tag>.meta`.
+`results/s21/<stage>/runs/<tag>/`, `<tag>.log` and `<tag>.meta`. The line `node=` of the meta file names the node; two jobs of a stage may
+run on the same one.
 
 | Code | Meaning |
 |---|---|

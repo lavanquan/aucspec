@@ -41,6 +41,11 @@ ENVIRONMENT = r"""#!/bin/bash
 R=$AUCSPEC_REPO/results
 case "$1" in
   *preflight_s21.py) echo "$*" >> "$R/preflight.txt"; echo "PREFLIGHT ${PREFLIGHT:-OK}"; [ "${PREFLIGHT:-OK}" = OK ]; exit ;;
+  *gate_s21.py) echo "$*" >> "$R/gate.txt"; left=$(cat "$R/SILENT" 2>/dev/null || echo 0)
+    # a gate without an answer; its words may hold the source of the script
+    [ "$left" -gt 0 ] && { echo $((left - 1)) > "$R/SILENT"; printf 'Traceback\n    print(f"GATE CLOSED: {reason}")\n' >&2; exit 124; } ;;
+esac
+case "$1" in
   scripts/s21/*.py) echo "triton stand-in"; exec python3 "$@" ;;
 esac
 out=${@: -1}
@@ -66,6 +71,13 @@ R=$AUCSPEC_REPO/results
 n=$(($(cat "$R/number" 2>/dev/null || echo 700) + 1)); echo $n > "$R/number"
 [ "$n" = "${REFUSE:-none}" ] && { echo "sbatch: error: refused" >&2; exit 1; }
 echo "$*" >> "$R/sbatch.txt"; echo "$n;cluster"
+for word in "$@"; do  # the jobs of START begin at once and write their output
+  case " $START |$word" in *" $n "*"|--output="*) word=${word#--output=}; echo "started" > "${word/\\%j/$n}" ;; esac
+done
+"""
+SQUEUE = """#!/bin/bash
+[ "$*" = "--me --noheader --format=%j" ] && [ "$QUEUE" != broken ] || exit 1
+[ -z "$QUEUE" ] || printf '%s\\n' $QUEUE
 """
 SCANCEL = """#!/bin/bash
 echo "$*" >> "$AUCSPEC_REPO/results/scancel.txt"
@@ -87,7 +99,7 @@ class Repo:
         shutil.copy(REPO / "scripts/s18/s18_common.py", folder / "scripts/s18")
         shutil.copy(REPO / "scripts/s8/s8_common.py", folder / "scripts/s8")
         (folder / "scripts/s8/python_env_s8.sh").write_text(ENVIRONMENT)
-        for name, text in (("timeout", TIMEOUT), ("sbatch", SBATCH), ("scancel", SCANCEL),
+        for name, text in (("timeout", TIMEOUT), ("sbatch", SBATCH), ("scancel", SCANCEL), ("squeue", SQUEUE),
                            ("python3", f'#!/bin/bash\nexec {sys.executable} -B "$@"\n')):
             (folder / "bin" / name).write_text(text)
             (folder / "bin" / name).chmod(0o755)
@@ -260,6 +272,7 @@ def test_all_stages_from_the_list_to_the_package(tmp_path):
             want = [line.devices, threads, "1", "0", f"{line.script} {line.arguments} --out-dir results/s21/{stage}/runs/{line.tag}"]
             assert calls.count(want) == 1, want
             assert s21.state_of(repo.runs(stage) / line.tag) == (s21.GOOD, "exit=0, check.txt: OK")
+    assert all("\nnode=" in path.read_text() for path in (repo.folder / "results/s21").glob("*/runs/*.meta"))
     assert all(("GATE OPEN" in text) == name.startswith(GATED) for name, text in outputs.items())
     assert sum(call[1] == "1" for call in calls) == 3
     code, lines = package(repo)
@@ -280,12 +293,15 @@ def check_limits(folder: Path, *edits) -> None:
     limits = {}
     for number, job in enumerate(jobs, 701):
         (repo.folder / "results/limits.txt").unlink(missing_ok=True)
+        (repo.folder / "results/SILENT").write_text("2")  # the longest way to an open gate: only the last try has an answer
         repo.start(job, number)
         name = next(word for word in job if word.startswith("--job-name=")).removeprefix("--job-name=")
         given = [sum(map(int, row.split())) for row in repo.text("limits.txt").splitlines()]
         list_ = (repo.folder / job[-1]).read_text().splitlines()
         assert len({row.split("\t")[0] for row in list_}) == len(list_), "two lines in one slot run one after the other"
-        gate = given.pop(0) if name.startswith(GATED) else 0
+        tries, given = (given[:3], given[3:]) if name.startswith(GATED) else ([], given)
+        gate = sum(tries)
+        assert not tries or min(tries) >= 180, tries
         assert len(given) == len(list_) and len(set(given)) == 1, given
         total = seconds(next(word for word in job if word.startswith("--time=")).removeprefix("--time="))
         assert gate + given[0] <= total - 40, f"{name}: {gate} + {given[0]} seconds in a job of {total}"
@@ -302,7 +318,8 @@ def check_limits(folder: Path, *edits) -> None:
 def test_a_line_ends_before_its_job(tmp_path):
     check_limits(tmp_path / "a")
     rejects(check_limits, tmp_path / "b", ("s19/run_slots.sh", "s21_steps) echo 2160", "s21_steps) echo 2820"))
-    rejects(check_limits, tmp_path / "c", ("s21/submit_s21.sh", "GPUS=5; TIME=0:50:00", "GPUS=5; TIME=0:45:00"))
+    rejects(check_limits, tmp_path / "c", ("s21/submit_s21.sh", "GPUS=5; TIME=1:00:00", "GPUS=5; TIME=0:50:00"))
+    rejects(check_limits, tmp_path / "d", ("s21/submit_s21.sh", "GPUS=8; TIME=1:25:00", "GPUS=8; TIME=1:15:00"))
 
 
 def test_a_line_that_ignores_its_limit_is_killed_and_has_an_exit_code(tmp_path):
@@ -418,12 +435,56 @@ def test_a_gate_without_a_condition_is_seen(tmp_path, name, edit):
 
 
 @pytest.mark.parametrize("program", ["exit 0", "echo GATE OPEN; exit 1", "echo 'module: command not found' >&2; exit 127"])
-def test_a_gate_that_gives_no_answer_is_closed(tmp_path, program):
+def test_a_gate_that_never_gives_an_answer_starts_nothing(tmp_path, program):
     repo = Repo(tmp_path / "r")
     repo.first()
     (repo.folder / "scripts/s8/python_env_s8.sh").write_text(f"#!/bin/bash\n{program}\n")
     done = repo.bash("scripts/s21/run_gated.sh", "results/s21/s21_loop", "scripts/s21/lists/loop_1.txt")
-    assert done.returncode == 1 and "GATE CLOSED: the gate did not give an answer" in done.stdout and not repo.runs("s21_loop").exists()
+    without_answer(repo, done)
+
+
+def without_answer(repo: Repo, done) -> None:
+    """Each try is named, and the end cannot be taken for a closed gate."""
+    lines = done.stdout.splitlines()
+    assert done.returncode == 1 and not repo.runs("s21_loop").exists(), done.stdout
+    assert [line.split(" (")[0] for line in lines if line.startswith("GATE: ")] == [
+        "GATE: no answer in try 1 of 3", "GATE: try 2 of 3", "GATE: no answer in try 2 of 3", "GATE: try 3 of 3", "GATE: no answer in try 3 of 3"]
+    assert lines[-1].startswith("GATE WITHOUT ANSWER: ") and not any(line.startswith("GATE CLOSED") for line in lines)
+
+
+def check_tries(folder: Path, *edits) -> None:
+    """Again only if there was no answer, and at most three times. A closed gate is an answer."""
+    def job(silent: int):
+        (repo.folder / "results/SILENT").write_text(str(silent))
+        (repo.folder / "results/gate.txt").unlink(missing_ok=True)
+        shutil.rmtree(repo.folder / "results/s21/s21_loop", ignore_errors=True)
+        done = repo.bash("scripts/s21/run_gated.sh", "results/s21/s21_loop", "scripts/s21/lists/loop_1.txt")
+        return done, len(repo.text("gate.txt").splitlines())
+    repo = Repo(folder, *edits)
+    repo.first()
+    for silent in (0, 1, 2):
+        done, calls = job(silent)
+        assert (done.returncode, calls) == (0, silent + 1) and "\nGATE OPEN\n" in done.stdout, (silent, calls, done.stdout)
+        assert done.stdout.count(" exit=0") == 8 and done.stdout.count("GATE: no answer in try ") == silent
+        assert all(f"GATE: no answer in try {n} of 3 (exit code 124)" in done.stdout for n in range(1, silent + 1))
+    done, calls = job(9)
+    assert calls == 3, calls
+    without_answer(repo, done)
+    (repo.runs() / "check_7b_open/check.txt").write_text("PROBLEM\n")
+    for silent in (0, 1):
+        done, calls = job(silent)
+        assert (done.returncode, calls) == (1, silent + 1) and not repo.runs("s21_loop").exists(), (silent, calls)
+        assert done.stdout.splitlines()[-1] == "GATE CLOSED: check_7b_open: check.txt begins with 'PROBLEM'"
+        assert "GATE WITHOUT ANSWER" not in done.stdout
+
+
+def test_the_gate_is_asked_again_only_if_it_gave_no_answer(tmp_path):
+    check_tries(tmp_path / "a")
+    tries = "for TRY in 1 2 3; do"
+    rejects(check_tries, tmp_path / "b", ("s21/run_gated.sh", tries, "for TRY in 1; do"))
+    rejects(check_tries, tmp_path / "c", ("s21/run_gated.sh", tries, "for TRY in 1 2 3 4; do"))
+    rejects(check_tries, tmp_path / "d", ("s21/run_gated.sh", "*$'\\n'\"GATE CLOSED: \"*) exit 1 ;;", "none) exit 1 ;;"))
+    rejects(check_tries, tmp_path / "e", ("s21/run_gated.sh", "*$'\\n'\"GATE CLOSED: \"*) exit 1 ;;", "*\"GATE CLOSED: \"*) exit 1 ;;"))
 
 
 # ---- submission ----
@@ -481,6 +542,59 @@ def test_submit_takes_back_its_jobs_if_one_is_refused(tmp_path):
     assert done.returncode == 1 and "sbatch refused job 2 of s21_loop" in done.stderr
     assert repo.text("scancel.txt") == "701 702 703 704 705\n" and not any((repo.folder / "results/s21").glob("s21_*"))
     assert repo.bash("scripts/s21/submit_s21.sh").returncode == 0
+
+
+def commands(done) -> list[str]:
+    """The lines to copy into the shell."""
+    assert done.returncode == 1 and "rm " not in done.stderr, done.stderr
+    return [line for line in done.stderr.splitlines() if line.startswith("mv ")]
+
+
+def check_refused(folder: Path, *edits) -> None:
+    """Two jobs began before sbatch refused a later one. The way back is a command that deletes nothing."""
+    repo = Repo(folder, *edits)
+    asked = [f"mv results/s21/{stage} results/s21/cancelled_701_{stage}" for stage in ("s21_first", "s21_steps")]
+    done = repo.bash("scripts/s21/submit_s21.sh", REFUSE="706", START="701 703")
+    assert commands(done) == asked and repo.text("scancel.txt") == "701 702 703 704 705\n"
+    done = repo.bash("scripts/s21/submit_s21.sh")
+    assert commands(done) == asked and "there is output already" in done.stderr
+    for queue in ("s21_first_1 other", "other s21_steps_3", "broken"):
+        done = repo.bash("scripts/s21/submit_s21.sh", QUEUE=queue)
+        assert commands(done) == [] and "queue" in done.stderr, queue
+    for command in asked:
+        assert repo.bash("-c", command).returncode == 0
+    # the folders are away, but a job is not
+    assert "queue" in repo.bash("scripts/s21/submit_s21.sh", QUEUE="s21_steps_2").stderr and len(repo.submitted()) == 5
+    done = repo.bash("scripts/s21/submit_s21.sh", QUEUE="other")
+    assert done.returncode == 0 and len(repo.submitted()) == 15, done.stderr
+    kept = repo.folder / "results/s21"
+    assert (kept / "cancelled_701_s21_first/jobs/s21_first_1_701.out").read_text() == "started\n"
+    assert (kept / "cancelled_701_s21_steps/jobs/s21_steps_2_703.out").read_text() == "started\n"
+
+
+def test_the_way_back_after_a_refused_job(tmp_path):
+    check_refused(tmp_path / "a")
+    rejects(check_refused, tmp_path / "b", ("s21/submit_s21.sh", 'grep -qx "${stage}_[0-9]*"', "false"))
+    rejects(check_refused, tmp_path / "c", ("s21/submit_s21.sh", '> "$BASE/$stage/CANCELLED"', "> /dev/null"))
+
+
+def check_results_stay(folder: Path, *edits) -> None:
+    """No command is offered for a stage that was submitted as it should be, or that holds a run that ended well."""
+    repo = Repo(folder, *edits)
+    repo.bash("scripts/s21/submit_s21.sh", REFUSE="706", START="701")
+    repo.first()  # this job could not be cancelled
+    before = sorted(path.name for path in repo.runs().iterdir())
+    done = repo.bash("scripts/s21/submit_s21.sh")
+    assert commands(done) == [] and "keep results/s21/s21_first" in done.stderr
+    assert sorted(path.name for path in repo.runs().iterdir()) == before and len(repo.submitted()) == 5
+
+
+def test_no_command_for_a_stage_with_results(tmp_path):
+    check_results_stay(tmp_path / "a")
+    rejects(check_results_stay, tmp_path / "b", ("s21/submit_s21.sh", "grep -qsx exit=0", "false"))
+    repo, _ = go(tmp_path / "c", "check_7b_open 3\nloop_7b_n8_s5200_kind_open 3\ncheck_14b_open 3\nloop_14b_n64_s5200_kind_open 3\n")
+    done = repo.bash("scripts/s21/submit_s21.sh")  # a stage of which every run failed is not submitted again either
+    assert commands(done) == [] and "keep results/s21/s21_first" in done.stderr and len(repo.submitted()) == 10
 
 
 def check_other_worktree(folder: Path, *edits) -> None:
@@ -600,6 +714,21 @@ def test_package_names_what_is_not_good_and_packs_the_rest(tmp_path):
     rejects(check_states, tmp_path / "c", ("s21/s21_common.py", "    if code is None:\n", "    if False:\n"))
 
 
+def check_exit_code(folder: Path, *edits) -> None:
+    """A run with OK in its check.txt that ended with an error is not good."""
+    repo = Repo(folder, *edits)
+    repo.first()
+    write(repo.runs() / "check_7b_open", ".meta", lambda text: text.replace("exit=0", "exit=1"))
+    code, lines = package(repo)
+    assert code == 0 and lines[-2:] == ["runs: 3 good, 1 failed, 0 did not end, 69 missing", "PACKAGE OK"], lines[-2:]
+    assert "!! s21_first check_7b_open: failed" in lines and "s21_first check_7b_open: exit=1, check.txt: OK" in lines
+
+
+def test_a_run_that_ended_with_an_error_is_not_good(tmp_path):
+    check_exit_code(tmp_path / "a")
+    rejects(check_exit_code, tmp_path / "b", ("s21/s21_common.py", 'GOOD if code == "0" and first', "GOOD if first"))
+
+
 def check_broken_archive(folder: Path, reading: str = "difference(partial, folder)") -> None:
     """An archive that is cut while it is written is not passed on."""
     repo = Repo(folder, ("s21/package_s21.py", "        if problem := difference(partial, folder):\n",
@@ -631,7 +760,9 @@ def test_words_and_signs():
     for path in files:
         assert path.suffix in (".sh", ".py", ".md", ".txt"), path
         assert not re.search("[\u2013\u2014]", path.read_text(encoding="utf-8")), path
+        assert not re.search(r"(?i)\b(three|3)\s+(\w+\s+)?nodes", path.read_text(encoding="utf-8")), path
     text = (KIT / "README.md").read_text(encoding="utf-8")
     for name in re.findall(r"scripts/s\d+/[\w./]+\.(?:sh|py|txt)", text):
         assert (REPO / name).exists(), name
-    assert all(f"`{stage}`" in text for stage in s21.STAGES)
+    for stage, spec in s21.STAGES.items():
+        assert re.search(rf"^\| `{stage}` \|.*\| {seconds(spec.time) // 60} min \|", text, re.M), stage

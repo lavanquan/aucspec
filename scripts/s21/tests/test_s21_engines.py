@@ -187,6 +187,24 @@ def prepare(monkeypatch) -> None:
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 
+def check_last_block(module, monkeypatch) -> None:
+    """The minutes of a line of the list decide when no further block begins."""
+    arguments = s21.stage_lines("s21_steps")[0].arguments.split()
+    now = s19.time.monotonic()
+    with monkeypatch.context() as patch:
+        patch.setattr(s19, "MORE_UNTIL_S", s19.MORE_UNTIL_S)  # main sets it
+        patch.setattr(ch, "execute", lambda *_: 0)
+        assert module.main([*arguments, "--out-dir", "unused"]) == 0
+        for minutes, short in ((26, False), (28, True)):
+            patch.setattr(s19, "STARTED", now - 60 * minutes)
+            assert s19.time_is_short() is short, minutes
+
+
+def test_the_minutes_of_the_last_block_count(monkeypatch):
+    check_last_block(dt, monkeypatch)
+    rejects(check_last_block, altered(dt, ("    s19.MORE_UNTIL_S = 60 * args.more_until\n", "")), monkeypatch)
+
+
 def test_line_and_name_stand_in_meta_beside_the_processes(tmp_path, monkeypatch):
     first, meta, kinds = small_draft_run(tmp_path / "run", monkeypatch, "--target", "14b", "--own-process", "target", "--name", "line4_job2")
     assert first[0] == "DRY RUN OK"

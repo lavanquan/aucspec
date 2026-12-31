@@ -7,8 +7,9 @@
 # Without STAGE all 10 jobs are submitted. The jobs of the last two stages wait until s21_first has ended, however it ended, and
 # begin with gate_s21.py, which stops them if a run of s21_first is not good.
 # With STAGE only the jobs of this stage. For the last two stages the gate must be open then.
-# Runs preflight_s21.py first. Nothing is submitted if it fails, if the worktree is changed or if there is output already. If
-# sbatch refuses a job, the jobs that this call submitted are cancelled.
+# Runs preflight_s21.py first. Nothing is submitted if it fails, if the worktree is changed, if a job of the stage is in the queue
+# or if there is output already. If sbatch refuses a job, the jobs that this call submitted are cancelled. If one of them had
+# written something, the script prints the command that sets its folder aside. It deletes no output itself.
 # --dry-run prints the sbatch commands and submits nothing.
 # Output: results/s21/<STAGE>/ (runs/, jobs/<stage>_<job>_<jobid>.out).
 usage(){ echo "usage: submit_s21.sh [--dry-run] [s21_first|s21_steps|s21_loop|s21_ordinary]" >&2; exit 2; }
@@ -27,15 +28,31 @@ cd "$AUCSPEC_REPO" || exit 2
 [ "$(pwd -P)" = "$HERE" ] || { echo "!! AUCSPEC_REPO is $AUCSPEC_REPO but this script is in $HERE; run: export AUCSPEC_REPO=$HERE" >&2; exit 2; }
 
 BASE=results/s21
+set_aside(){ # stage: how to go on after a call that was taken back. Its folder has the file CANCELLED with the numbers of the jobs
+  if [ -f "$BASE/$1/CANCELLED" ] && ! cat "$BASE/$1"/runs/*.meta 2>/dev/null | grep -qsx exit=0; then
+    echo "!! its jobs were cancelled. When squeue --me shows none of them any more, give this command, then submit again:" >&2
+    echo "mv $BASE/$1 $BASE/cancelled_$(cut -d' ' -f1 "$BASE/$1/CANCELLED")_$1" >&2
+  else
+    echo "!! please keep $BASE/$1 and do not submit this stage again; it may hold results" >&2
+  fi
+}
 if [ -z "$DRY" ]; then
   CHANGED=$(git status --porcelain --untracked-files=all -- . ":(exclude)results") \
     || { echo "!! git status failed in $AUCSPEC_REPO, so the state of the code is not known; nothing submitted" >&2; exit 1; }
   if [ -n "$CHANGED" ]; then
     printf '%s\n' "!! the worktree is changed; commit or remove this first, nothing submitted:" "$CHANGED" >&2; exit 1
   fi
+  QUEUE=$(squeue --me --noheader --format=%j) || { echo "!! squeue failed, so the queue is not known; nothing submitted" >&2; exit 1; }
   for stage in $STAGES; do
-    [ -e "$BASE/$stage" ] && { echo "!! there is output already in $BASE/$stage; nothing submitted" >&2; exit 1; }
+    printf '%s\n' "$QUEUE" | grep -qx "${stage}_[0-9]*" \
+      && { echo "!! jobs of $stage are in the queue; nothing submitted" >&2; exit 1; }
   done
+  THERE=""
+  for stage in $STAGES; do
+    [ -e "$BASE/$stage" ] || continue
+    THERE=1; echo "!! there is output already in $BASE/$stage" >&2; set_aside "$stage"
+  done
+  [ -z "$THERE" ] || { echo "!! nothing submitted" >&2; exit 1; }
   bash scripts/s8/python_env_s8.sh scripts/s21/preflight_s21.py ${1:+--stage "$1"} \
     || { echo "!! preflight failed; nothing submitted" >&2; exit 1; }
   case "$1" in s21_loop|s21_ordinary)
@@ -49,8 +66,13 @@ stop(){ # the reason; takes back what this call submitted
   if [ -n "$DONE" ]; then
     scancel $DONE && echo "!! cancelled again:$DONE" >&2 || echo "!! please cancel these jobs by hand:$DONE" >&2
   fi
-  # only folders without a file go, so that the same command works again
-  for stage in $STAGES; do rmdir "$BASE/$stage/jobs" "$BASE/$stage" 2>/dev/null; done
+  # only folders without a file go. If none stays, the same command works again
+  for stage in $STAGES; do
+    rmdir "$BASE/$stage/jobs" "$BASE/$stage" 2>/dev/null
+    [ -d "$BASE/$stage" ] || continue
+    echo "${DONE# }" > "$BASE/$stage/CANCELLED"
+    echo "!! a job had written into $BASE/$stage already" >&2; set_aside "$stage"
+  done
   echo "!! nothing is submitted" >&2
   exit 1
 }
@@ -61,8 +83,8 @@ for stage in $STAGES; do
   case "$stage" in
     s21_first)    GPUS=4; TIME=1:15:00; LISTS="first" ;;
     s21_steps)    GPUS=8; TIME=0:40:00; LISTS="steps_1 steps_2 steps_3" ;;
-    s21_loop)     GPUS=8; TIME=1:15:00; LISTS="loop_1 loop_2 loop_3 loop_4 loop_5"; SCRIPT=scripts/s21/run_gated.sh ;;
-    s21_ordinary) GPUS=5; TIME=0:50:00; LISTS="ordinary"; SCRIPT=scripts/s21/run_gated.sh ;;
+    s21_loop)     GPUS=8; TIME=1:25:00; LISTS="loop_1 loop_2 loop_3 loop_4 loop_5"; SCRIPT=scripts/s21/run_gated.sh ;;
+    s21_ordinary) GPUS=5; TIME=1:00:00; LISTS="ordinary"; SCRIPT=scripts/s21/run_gated.sh ;;
   esac
   [ "$SCRIPT" = scripts/s21/run_gated.sh ] && [ -n "$FIRST_ID" ] && WAIT="--dependency=afterany:$FIRST_ID"
   O=$BASE/$stage
