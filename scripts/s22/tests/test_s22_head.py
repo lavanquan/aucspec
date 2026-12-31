@@ -117,6 +117,66 @@ def test_rounds_of_a_batch_are_the_chains_of_the_replay(head):
     rejects(check_rounds, head, Short(head, 5, 80))
 
 
+def check_work(head, cache) -> None:
+    """What a round computes: keys of the new places, everything else once for each answer, and the cache is read where it lies."""
+    calls: dict[str, list[int]] = {}
+    looked = []
+
+    class Counted(hm.Head):
+        def __init__(self):
+            self.__dict__.update(head.__dict__)
+
+        def key_value(self, x, places):
+            calls.setdefault("keys", []).append(x.shape[:-1].numel())
+            return super().key_value(x, places)
+
+        def query(self, x, places):
+            calls.setdefault("queries", []).append(x.shape[:-1].numel())
+            return super().query(x, places)
+
+        def finish(self, feature, attended, version="right"):
+            calls.setdefault("outputs", []).append(feature.shape[:-1].numel())
+            return super().finish(feature, attended, version)
+    attention = torch.nn.functional.scaled_dot_product_attention
+
+    def noted(q, k, v, **more):
+        looked.append((k.untyped_storage().data_ptr(), v.untyped_storage().data_ptr(), k.shape[1]))
+        return attention(q, k, v, **more)
+    cache.head = Counted()
+    cache.read = [0, 9, 4, 5, 0]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.nn.functional, "scaled_dot_product_attention", noted)
+        cache.first_pass([1, 2, 3], numbers(5, 17, 192), [words(1, 13), words(2, 1), words(3, 3)])
+        cache.further_steps(3)
+    assert calls == {"keys": [17, 3, 3], "queries": [3, 3, 3], "outputs": [3, 3, 3]}, calls
+    where = cache.k.untyped_storage().data_ptr(), cache.v.untyped_storage().data_ptr(), SHAPE.kv_heads
+    assert looked == [where] * 3, "keys or values were copied"
+    assert cache.read == [0, 22, 5, 8, 0]
+
+
+def test_a_round_has_no_padding_and_no_copies(head):
+    check_work(head, hm.HeadCache(head, 5, 64))
+
+    class Copies(hm.HeadCache):
+        def _look(self, *args):
+            self.keys = self.keys.clone()
+            return super()._look(*args)
+
+    class Everything(hm.HeadCache):
+        def _look(self, feature, x, places, longest):
+            self.head.query(torch.cat((x, x)), torch.cat((places, places)))
+            return super()._look(feature, x, places, longest)
+    for wrong in (Copies, Everything):
+        rejects(check_work, head, wrong(head, 5, 64))
+
+
+def test_only_rows_next_to_each_other(head):
+    cache = hm.HeadCache(head, 4, 16)
+    for rows in ([0, 2], [1, 0], [1, 1]):
+        with pytest.raises(ValueError, match="next to each other"):
+            cache.first_pass(rows, numbers(1, 2, 192), [[1], [2]])
+
+
 def test_a_cache_without_room_or_with_other_counts_stops(head):
     cache = hm.HeadCache(head, 1, 8)
     with pytest.raises(ValueError, match="room"):
@@ -362,6 +422,47 @@ def test_vllm_refuses_a_compiled_part_that_keeps_the_states_itself(model, monkey
     compiled_by_vllm(model, monkeypatch)
     with pytest.raises(RuntimeError, match="not allowed"), torch.inference_mode():
         model.model(torch.arange(5), torch.arange(5), None, None)
+
+
+def check_collector(worker) -> None:
+    """Python collects no garbage inside a round, and does so again afterwards, also behind an error."""
+    import gc
+
+    seen = []
+
+    class Cache:
+        read = [0]
+
+        def first_pass(self, rows, states, tokens):
+            seen.append(gc.isenabled())
+            if tokens == [[8]]:
+                raise ValueError("stopped")
+
+        def further_steps(self, count):
+            seen.append(gc.isenabled())
+            return [[1] * count]
+    made = worker.__new__(worker)
+    made.heads_first, made.heads, made.heads_batch = True, {"a": (None, Cache())}, [("x", 2)]
+    kept = type("M", (), {"kept_states": [torch.zeros(2, 4)] * 3})()
+    made.model_runner = type("R", (), {"model": kept})()
+    before = gc.isenabled()
+    try:
+        for enabled in (True, False):
+            gc.enable() if enabled else gc.disable()
+            assert made.heads_round("a", 2, [("x", 0, 5, [7])])["drafted"] == [[1, 1]]
+            assert gc.isenabled() is enabled
+            with pytest.raises(ValueError, match="stopped"):
+                made.heads_round("a", 2, [("x", 0, 5, [8])])
+            assert gc.isenabled() is enabled
+        assert seen == [False] * 6, seen
+    finally:
+        gc.enable() if before else gc.disable()
+
+
+def test_no_garbage_collection_inside_a_round(monkeypatch):
+    check_collector(capture.HeadWorker)
+    monkeypatch.setattr(capture, "gc", type("Gc", (), {"isenabled": lambda: False, "disable": lambda: None, "enable": lambda: None}))
+    rejects(check_collector, capture.HeadWorker)
 
 
 def test_the_worker_class():

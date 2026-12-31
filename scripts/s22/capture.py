@@ -10,6 +10,7 @@ on two GPUs the first one runs the heads, and the second one answers None.
 
 from __future__ import annotations
 
+import gc
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -122,12 +123,22 @@ class HeadWorker(open_answer.OpenWorker):
         with their first draft, and the further steps up to the drafts as Python lists."""
         if not self.heads_first:
             return None
-        head, cache = self.heads[name]
+        _, cache = self.heads[name]
         states, places = self.model_runner.model.kept_states, self._places()
         for request, row, read, tokens in (*answers, *([question] if question else [])):
             if places[request][1] < len(tokens):
                 raise RuntimeError(f"{len(tokens)} places are asked of an answer with {places[request][1]} in the forward pass")
             cache.read[row] = read
+        collecting = gc.isenabled()
+        gc.disable()                                           # no garbage collection of Python inside a time
+        try:
+            return self._timed_round(cache, drafts, states, places, answers, question)
+        finally:
+            if collecting:
+                gc.enable()
+
+    def _timed_round(self, cache: HeadCache, drafts: int, states: Sequence[torch.Tensor], places: Mapping[str, tuple[int, int]],
+                     answers: Sequence[tuple], question: tuple | None) -> dict[str, Any]:
         with torch.inference_mode():
             t0 = self._finish()
             chosen = self._chosen(states, places, answers)

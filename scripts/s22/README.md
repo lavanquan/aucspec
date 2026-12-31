@@ -50,8 +50,9 @@ bash scripts/s22/package_s22.sh        # last line PACKAGE OK
 ```
 
 It prints one line for each run, then the runs that failed, did not end or are missing, then the files to send:
-`results/s22/packages/<stage>.tar.gz` and `<stage>.tar.gz.sha256`. The last line is `PACKAGE OK` if everything that is there was packed and
-can be read again, also if runs failed. Please do not read, quote or post any number from these runs.
+`results/s22/packages/<stage>.tar.gz` and `<stage>.tar.gz.sha256`. The package of `s22_first` holds saved states of about 200 MB. The last
+line is `PACKAGE OK` if everything that is there was packed and can be read again, also if runs failed. Please do not read, quote or post
+any number from these runs.
 
 ## Files
 

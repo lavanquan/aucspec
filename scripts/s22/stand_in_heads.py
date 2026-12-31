@@ -123,7 +123,8 @@ class TimingSource:
         import torch
 
         generator = torch.Generator().manual_seed(6)
-        return [torch.randint(10, 2048, (n,), generator=generator).tolist() for n in (117, 96)]
+        first = torch.randint(10, 2048, (46,), generator=generator).tolist()        # as the chat template: the same in all prompts
+        return [first + torch.randint(10, 2048, (n - 46,), generator=generator).tolist() for n in (117, 135)]
 
     def states(self, prompts: list[list[int]], keep: list[int]) -> list[Any]:
         import torch

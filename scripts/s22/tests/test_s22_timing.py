@@ -108,6 +108,77 @@ def test_the_right_states_and_tokens_reach_the_head(tmp_path, monkeypatch, round
     rejects(check_what_the_head_reads, rounds)
 
 
+def check_order(rounds) -> None:
+    """Of the two heads, each one comes first in half of the calls, for every combination."""
+    first: dict[tuple, list[str]] = {}
+    for one, other in zip(rounds[::2], rounds[1::2]):
+        assert one[0] != other[0] and one[1:4] == other[1:4]
+        first.setdefault((one[1:4]), []).append(one[0])
+    assert len(first) >= 2 * len(SIZES) * len(DRAFTS)
+    for key, names in first.items():
+        assert abs(names.count("7b_a") - names.count("7b_b")) <= len(names) / 10, (key, names.count("7b_a"), len(names))
+
+
+def test_the_two_heads_take_turns(tmp_path, monkeypatch, rounds):
+    run(tmp_path, monkeypatch)
+    check_order(rounds)
+    turns = "for head in heads if call % 2 else heads[::-1]:\n                    found, call_ms = self._head_round(head, texts, names, place, "
+    for number, (end, kept) in enumerate((("new, drafts, asked)", "new, drafts, asked)"), ("[count] * size, 1, [])", "[count] * size, 1, [])"))):
+        rounds.clear()
+        run(tmp_path, monkeypatch, altered(time_heads, (turns + end, turns.replace(" if call % 2 else heads[::-1]", "") + kept)), f"same_{number}")
+        rejects(check_order, rounds)
+
+
+# ---- the states of a pilot ----
+
+def pilot(tmp_path, monkeypatch, module=time_heads, name="pilot"):
+    """The comparison of the states in a pilot with few sizes, without the engine that only times the plain check."""
+    untouched_vllm()
+    folder = tmp_path / name
+    folder.mkdir()
+    for place in (module, pilot_rows):
+        monkeypatch.setattr(place, "PILOT_SIZES", (3,))
+        monkeypatch.setattr(place, "PILOT_DRAFTS", (4,))
+
+    def parts(args, folder):
+        (folder / "plain.csv.gz").write_bytes(b"")
+        assert module.write_reference(args) == 0
+        return []
+    monkeypatch.setattr(module, "run_parts", parts)
+    monkeypatch.setitem(sys.modules, "time_heads", module)
+    code = module.main(["--target", "7b", "--pilot", "--out-dir", str(folder), "--dry-run"])
+    path = folder / "states.csv"
+    return code, list(csv.DictReader(path.open())) if path.exists() else [], (folder / "check.txt").read_text().splitlines()
+
+
+def check_states(code, rows, lines) -> None:
+    """Every captured state is that of its layer in the other computation, and not that of a neighbour."""
+    assert code == 0 and lines[0] == "DRY RUN OK", lines
+    assert pilot_rows.states_problems(rows) == [] and {int(row["captured_layer"]) for row in rows} == set(LAYERS)
+    for row in rows:
+        assert (float(row["cosine"]) > 0.999) == (row["captured_layer"] == row["compared_layer"]), row
+
+
+def test_the_states_of_two_prompts_that_begin_alike(tmp_path, monkeypatch):
+    one, other = stand_in_heads.TimingSource("7b").prompts()
+    assert one[:46] == other[:46] and one[46] != other[46]
+    check_states(*pilot(tmp_path, monkeypatch))
+    reset = """            if self.bench.answers.scheduler.reset_prefix_cache() is not True:
+                raise RuntimeError("the prefix cache was not emptied, since an answer is still open")
+"""
+    code, _, lines = pilot(tmp_path, monkeypatch, altered(time_heads, (reset, "")), "without")
+    assert code == 3 and any("places of a prompt of 135 tokens were read in one step" in line for line in lines), lines
+    layer = altered(time_heads, ('captured[f"captured_{i}"]', 'captured[f"captured_{(i + 1) % 3}"]'))
+    rejects(check_states, *pilot(tmp_path, monkeypatch, layer, "other_layer"))
+
+
+def test_a_prefix_cache_that_cannot_be_emptied_is_a_problem(tmp_path, monkeypatch):
+    """An answer that is still open holds blocks, and the engine then refuses."""
+    left_open = altered(time_heads, ('            self.bench.answers.close("state")\n', ""))
+    code, _, lines = pilot(tmp_path, monkeypatch, left_open)
+    assert code == 3 and any("the prefix cache was not emptied" in line for line in lines), lines
+
+
 def near(text: str, wanted: float) -> bool:
     return abs(float(text) - wanted) < 1e-6 * max(1, wanted)
 

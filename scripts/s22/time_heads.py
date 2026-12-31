@@ -257,6 +257,11 @@ class HeadTimings(ch.CheckTimings):
         for number in range(STATE_PROMPTS):
             reference = load_file(self.folder / f"reference_{number}.safetensors")
             prompt = reference.pop("tokens").tolist()
+            # All prompts begin with the same tokens. The engine would take these from its prefix cache and not compute their states.
+            # The scheduler is asked itself: LLM.reset_prefix_cache() of vLLM 0.9.1 drops the answer (v1/engine/core.py:305). It refuses
+            # while an answer holds a block (v1/core/block_pool.py:293-307).
+            if self.bench.answers.scheduler.reset_prefix_cache() is not True:
+                raise RuntimeError("the prefix cache was not emptied, since an answer is still open")
             self.bench.answers.ask("state", prompt, ch.ROOM, ignore_eos=True)
             self.bench.answers.step({})
             path = self.folder / f"captured_{number}.safetensors"

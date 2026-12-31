@@ -162,16 +162,20 @@ class Head:
     def feature(self, states: torch.Tensor) -> torch.Tensor:
         return F.linear(states.to(self.dtype), self.w["fc"])
 
-    def queries(self, feature: torch.Tensor, tokens: torch.Tensor, places: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """q, k, v as ... x heads x width, turned to their places"""
-        shape, w = self.shape, self.w
-        x = torch.cat((rms_norm(F.embedding(tokens, self.embedding), w["input_layernorm"], shape.eps),
-                       rms_norm(feature, w["hidden_norm"], shape.eps)), dim=-1)
-        cos, sin = self.cos[places].unsqueeze(-2), self.sin[places].unsqueeze(-2)
-        q = F.linear(x, w["q_proj"]).unflatten(-1, (shape.heads, shape.width))
-        k = F.linear(x, w["k_proj"]).unflatten(-1, (shape.kv_heads, shape.width))
-        v = F.linear(x, w["v_proj"]).unflatten(-1, (shape.kv_heads, shape.width))
-        return turned(q, cos, sin), turned(k, cos, sin), v
+    def inputs(self, feature: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        """What q, k and v are made of: ... x 2 widths"""
+        w, eps = self.w, self.shape.eps
+        return torch.cat((rms_norm(F.embedding(tokens, self.embedding), w["input_layernorm"], eps), rms_norm(feature, w["hidden_norm"], eps)), dim=-1)
+
+    def query(self, x: torch.Tensor, places: torch.Tensor) -> torch.Tensor:
+        """... x heads x width, turned to its places"""
+        q = F.linear(x, self.w["q_proj"]).unflatten(-1, (self.shape.heads, self.shape.width))
+        return turned(q, self.cos[places].unsqueeze(-2), self.sin[places].unsqueeze(-2))
+
+    def key_value(self, x: torch.Tensor, places: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """... x kv heads x width, the keys turned to their places"""
+        k, v = (F.linear(x, self.w[name]).unflatten(-1, (self.shape.kv_heads, self.shape.width)) for name in ("k_proj", "v_proj"))
+        return turned(k, self.cos[places].unsqueeze(-2), self.sin[places].unsqueeze(-2)), v
 
     def finish(self, feature: torch.Tensor, attended: torch.Tensor, version: str = "right") -> torch.Tensor:
         """The output of the layer. attended: ... x heads x width"""
@@ -241,7 +245,8 @@ class HeadChains:
         count = max(starts) - 1
         places = torch.arange(count, device=head.device)
         feature = head.feature(self.states[:count].to(head.device))
-        q, self.k, self.v = head.queries(feature, text[late:late + count], places)
+        x = head.inputs(feature, text[late:late + count])
+        q, (self.k, self.v) = head.query(x, places), head.key_value(x, places)
         attended = self._look(q, self.k[None], self.v[None], (places[None, :] <= places[:, None])[None], shared=True)
         output = head.finish(feature, attended, self.version)[self.last]
         self.own_k, self.own_v = [], []
@@ -258,7 +263,8 @@ class HeadChains:
         self.at = self.at + 1
         read, self.before = (self.before if self.version == "token_not_shifted" else drafted), drafted
         feature = head.fed_back(self.output, self.version)
-        q, k, v = head.queries(feature, read, self.at)
+        x = head.inputs(feature, read)
+        q, (k, v) = head.query(x, self.at), head.key_value(x, self.at)
         self.own_k.append(k)
         self.own_v.append(v)
         attended = self._look_twice(q, torch.stack(self.own_k, 1), torch.stack(self.own_v, 1))
@@ -296,8 +302,10 @@ def replay(head: Head, states: torch.Tensor, tokens: Sequence[int], starts: Sequ
 class HeadCache:
     """Keys and values of `rows` answers with room for `size` places each, and how many places of each answer are read.
 
-    A place that is written but not read (padding, or drafts of an earlier round) stands behind the read ones. It is never seen, since a
-    query sees only places up to its own, and it is written again before the answer comes so far."""
+    Only what a server needs is computed: keys and values of the new places, and the output at the last place of each answer. There is no
+    padding, and the attention reads the keys and values where they lie, without a copy of them.
+    A place that is written but not read (a draft of an earlier round) stands behind the read ones. It is never seen, since a query sees
+    only places up to its own, and it is written again before the answer comes so far."""
 
     def __init__(self, head: Head, rows: int, size: int) -> None:
         if size > head.places:
@@ -306,39 +314,44 @@ class HeadCache:
         room = (rows, head.shape.kv_heads, size, head.shape.width)
         self.k = torch.zeros(room, dtype=head.dtype, device=head.device)
         self.v = torch.zeros(room, dtype=head.dtype, device=head.device)
+        self.numbers = torch.arange(size, device=head.device)
         self.read = [0] * rows
 
-    def _layer(self, feature: torch.Tensor, tokens: torch.Tensor, rows: torch.Tensor, places: torch.Tensor, longest: int) -> torch.Tensor:
-        """feature: rows x new x width. Writes keys and values, returns the output of the layer."""
-        head = self.head
-        q, k, v = head.queries(feature, tokens, places)
-        self.k[rows[:, None], :, places] = k
-        self.v[rows[:, None], :, places] = v
-        seen = torch.arange(longest, device=head.device) <= places[:, None, :, None]
-        groups = head.shape.heads // head.shape.kv_heads
-        keys, values = (x[rows, :, :longest].repeat_interleave(groups, dim=1) for x in (self.k, self.v))
-        attended = F.scaled_dot_product_attention(q.transpose(1, 2), keys, values, attn_mask=seen).transpose(1, 2)
-        return head.finish(feature, attended)
+    def _look(self, feature: torch.Tensor, x: torch.Tensor, places: torch.Tensor, longest: int) -> torch.Tensor:
+        """The output of the layer at one place of each answer. All arguments have one row for each answer.
+        The attention heads that share a key are queries of the same keys, so the keys are not repeated for them."""
+        shape = self.head.shape
+        q = self.head.query(x, places).unflatten(1, (shape.kv_heads, shape.heads // shape.kv_heads))
+        seen = (self.numbers[:longest] <= places[:, None])[:, None, None]
+        attended = F.scaled_dot_product_attention(q, self.keys[:, :, :longest], self.values[:, :, :longest], attn_mask=seen)
+        return self.head.finish(feature, attended.flatten(1, 2))
 
     def first_pass(self, rows: Sequence[int], states: torch.Tensor, tokens: Sequence[Sequence[int]]) -> None:
-        """Reads the new places of these answers and drafts their first token.
+        """Reads the new places of these answers and drafts their first token. The rows stand next to each other.
         tokens: for each answer the token behind each of its new places. states: new places of all answers one after the other x 3 widths"""
-        head, counts = self.head, [len(row) for row in tokens]
-        most, longest = max(counts), max(self.read[row] + max(counts) for row in rows)
-        if min(counts) < 1 or sum(counts) != len(states):
+        head, counts, begin = self.head, [len(row) for row in tokens], rows[0]
+        if list(rows) != list(range(begin, begin + len(rows))):
+            raise ValueError("the rows do not stand next to each other")
+        if len(counts) != len(rows) or min(counts) < 1 or sum(counts) != len(states):
             raise ValueError("the states and the tokens do not fit together")
+        longest = max(self.read[row] + count for row, count in zip(rows, counts))
         if longest > self.size:
             raise ValueError(f"{longest} places are needed, there is room for {self.size}")
-        padded = torch.tensor([[*row, *[0] * (most - len(row))] for row in tokens], device=head.device)
-        first = torch.tensor([self.read[row] for row in rows], device=head.device)
-        length = torch.tensor(counts, device=head.device)
-        there = torch.arange(most, device=head.device)
-        feature = torch.zeros((len(rows), most, head.shape.hidden), dtype=head.dtype, device=head.device)
-        feature[there < length[:, None]] = head.feature(states)
-        self.rows = torch.tensor(list(rows), device=head.device)
-        output = self._layer(feature, padded, self.rows, first[:, None] + there, longest)
-        self.output = output[torch.arange(len(rows), device=head.device), length - 1]
-        self.next, self.longest = first + length, longest
+        # for each new place: its token, its row in the cache, its place in the answer; for each answer: where its last new place stands
+        flat, of, places, ends = [], [], [], []
+        for row, new in zip(rows, tokens):
+            flat += new
+            of += [row] * len(new)
+            places += range(self.read[row], self.read[row] + len(new))
+            ends.append(len(flat) - 1)
+        flat, of, places = torch.tensor([flat, of, places], device=head.device)
+        ends = torch.tensor(ends, device=head.device)
+        self.keys, self.values = self.k[begin:begin + len(rows)], self.v[begin:begin + len(rows)]
+        feature = head.feature(states)
+        x = head.inputs(feature, flat)
+        self.k[of, :, places], self.v[of, :, places] = head.key_value(x, places)
+        self.at, self.longest = places[ends], longest
+        self.output = self._look(feature[ends], x[ends], self.at, longest)
         self.drafted = [head.token(head.logits(self.output))]
         for row, count in zip(rows, counts):
             self.read[row] += count
@@ -348,8 +361,11 @@ class HeadCache:
         head = self.head
         if self.longest + count - 1 > self.size:
             raise ValueError(f"{self.longest + count - 1} places are needed, there is room for {self.size}")
+        row = self.numbers[:len(self.output)]
         for step in range(1, count):
-            output = self._layer(self.output[:, None], self.drafted[-1][:, None], self.rows, self.next[:, None], self.longest + step)
-            self.output, self.next = output[:, 0], self.next + 1
+            self.at = self.at + 1
+            x = head.inputs(self.output, self.drafted[-1])
+            self.keys[row, :, self.at], self.values[row, :, self.at] = head.key_value(x, self.at)
+            self.output = self._look(self.output, x, self.at, self.longest + step)
             self.drafted.append(head.token(head.logits(self.output)))
         return torch.stack(self.drafted, dim=1).tolist()
