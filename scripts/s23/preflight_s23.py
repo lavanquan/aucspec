@@ -16,7 +16,7 @@ import s23_common as s23  # noqa: E402
 def preflight() -> int:
     problems = []
     for head in s23.HEAD_FOR_TARGET.values():
-        folder = s22.head_folder(head)
+        folder = s22.heads_dir() / head
         if p := s22.head_problem(head, folder):
             problems.append(f"head {head}: {p}")
     for name in ("first.txt", *(f"loop_{i}.txt" for i in range(1, 6))):

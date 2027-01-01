@@ -47,3 +47,25 @@ def test_gate_must_fail_when_pilot_missing(tmp_path):
     )
     assert res.returncode != 0
     assert "GATE CLOSED" in res.stderr
+
+
+def test_preflight_uses_heads_dir_and_env_checks(monkeypatch, tmp_path):
+    sys.path.insert(0, str(KIT_DIR.parent / "s22"))
+    import preflight_s23  # noqa: E402
+    import s22_common as s22  # noqa: E402
+
+    # Verify s22.heads_dir exists and preflight() runs end-to-end without AttributeError
+    monkeypatch.setattr(s22, "heads_dir", lambda: tmp_path)
+    monkeypatch.setattr(s22, "head_problem", lambda name, folder: None if folder == tmp_path / name else "wrong path")
+    assert preflight_s23.preflight() == 0
+
+    # Verify run_slots.sh exports vLLM V1 single-process env vars and ROCR_VISIBLE_DEVICES
+    slots_txt = (KIT_DIR / "run_slots.sh").read_text(encoding="utf-8")
+    assert "VLLM_USE_V1=1" in slots_txt
+    assert "VLLM_ENABLE_V1_MULTIPROCESSING=0" in slots_txt
+    assert "ROCR_VISIBLE_DEVICES" in slots_txt
+
+    # Verify head_loop.py adds legacy/src to sys.path and imports edge_specsim.target_client before vllm
+    loop_txt = (KIT_DIR / "head_loop.py").read_text(encoding="utf-8")
+    assert '"legacy" / "src"' in loop_txt
+    assert loop_txt.index("from edge_specsim.target_client import _hf_token") < loop_txt.index("from vllm import LLM")

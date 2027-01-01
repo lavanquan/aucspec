@@ -5,7 +5,9 @@ set -uo pipefail
 DRY=""
 [ "${1:-}" = "--dry-run" ] && { DRY=1; shift; }
 STAGE="$1"; LIST="$2"
-cd "${AUCSPEC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}" || exit 2
+export AUCSPEC_REPO="${SLURM_SUBMIT_DIR:-${AUCSPEC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}}"
+cd "$AUCSPEC_REPO" || exit 2
+export VLLM_USE_V1=1 VLLM_ENABLE_V1_MULTIPROCESSING=0
 BASE="results/s23/${DRY:+dry/}$STAGE"
 mkdir -p "$BASE/runs"
 LINE_S=$([ "$STAGE" = "s23_first" ] && echo 2400 || echo 4800)
@@ -27,7 +29,7 @@ while IFS=$'\t' read -r SLOT DEV SCRIPT ARGS; do
     if [ -n "$DRY" ]; then
       python3 "$SCRIPT" $ARGS --out-dir "$RUN_DIR" --dry-run > "$LOG" 2>&1
     else
-      HIP_VISIBLE_DEVICES="$DEV" CUDA_VISIBLE_DEVICES="$DEV" timeout "$LINE_S" \
+      ROCR_VISIBLE_DEVICES="$DEV" HIP_VISIBLE_DEVICES="$DEV" CUDA_VISIBLE_DEVICES="$DEV" timeout "$LINE_S" \
         bash scripts/s8/python_env_s8.sh "$SCRIPT" $ARGS --out-dir "$RUN_DIR" > "$LOG" 2>&1
     fi
     RC=$?

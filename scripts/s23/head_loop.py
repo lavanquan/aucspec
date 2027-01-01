@@ -25,7 +25,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 KIT_DIR = Path(__file__).resolve().parent
-sys.path[:0] = [str(KIT_DIR), *(str(KIT_DIR.parent / name) for name in ("s22", "s21", "s19", "s18"))]
+REPO_ROOT = KIT_DIR.parents[1]
+sys.path[:0] = [
+    str(KIT_DIR),
+    str(REPO_ROOT / "legacy" / "src"),
+    *(str(KIT_DIR.parent / name) for name in ("s22", "s21", "s19", "s18")),
+]
 import s19_common as s19  # noqa: E402
 import s22_common as s22  # noqa: E402
 import s23_common as s23  # noqa: E402
@@ -93,11 +98,12 @@ class _LiveHeadTarget:
     """Wraps OpenTargetAdapter + capture.HeadWorker collective_rpc for EAGLE-3 closed-loop runs."""
 
     def __init__(self, target_name: str, head_name: str, max_clients: int) -> None:
+        from edge_specsim.target_client import _hf_token
         import open_answer
 
         self.target_name = target_name
         self.head_name = head_name
-        self.head_dir = s22.head_folder(head_name)
+        self.head_dir = s22.heads_dir() / head_name
         if problem := s22.head_problem(head_name, self.head_dir):
             raise RuntimeError(f"head {head_name}: {problem}")
 
@@ -129,7 +135,7 @@ class _LiveHeadTarget:
             )
             from vllm import LLM
 
-            self.llm = LLM(**engine_args)
+            self.llm = LLM(**engine_args, hf_token=_hf_token())
         finally:
             open_answer.engine_arguments = usual
 
@@ -334,7 +340,7 @@ def head_server_loop(
             for tok in tokens:
                 log.token_round.append(round_idx)
                 log.token_client.append(ans.client)
-                log.token_answer.append(ans.req_id)
+                log.token_answer.append(ans.number)
                 log.token_id.append(tok)
             if finished or ans.tokens >= limit:
                 ans.reason = reason or "limit"
@@ -482,6 +488,8 @@ def main() -> int:
         noop_send = lambda c, r, toks, txt: None
 
         for arm in arm_names:
+            if target.unfinished() != 0:
+                raise RuntimeError(f"target has {target.unfinished()} open answers before arm {arm}")
             prompts = make_prompts()
             if arm == "none":
                 log, extra = head_server_loop(
@@ -503,14 +511,19 @@ def main() -> int:
                         def close(self, keys): pass
                         def draft_round(self, items, drafts, timer):
                             return {k: [100 + m for m in range(drafts)] for k, _ in items}, 0.1, 0.2, 0.2, drafts
+                    mock_draft = _MockClientDraft()
                     log = pl.drafted_loop(
-                        target, _MockClientDraft(), "clients", g, profile, prompts, limit,
+                        target, mock_draft, "clients", g, profile, prompts, limit,
                         noop_send, loop_timer, watch, end_ms=end_ms,
                     )
+                    if log.open_ids:
+                        target.close(log.open_ids)
+                        mock_draft.close(log.open_ids)
                     extra = {"rounds": len(log.rounds), "placement": "clients"}
                 else:
                     # Load 1.5B client drafter once on demand (reused across clients8 & clients12)
                     if not hasattr(target, "_client_draft_adapter"):
+                        from edge_specsim.target_client import _hf_token
                         import open_answer
                         from vllm import LLM
                         dfound = s19.sc.find_weights((s19.sc.DRAFT_MODEL,), os.environ.get("HF_HUB_CACHE"))
@@ -521,15 +534,20 @@ def main() -> int:
                             gpu_memory_utilization=0.15, max_num_seqs=max(64, args.clients + 8),
                             max_model_len=s19.LOOP_LIMIT + 1024, enable_prefix_caching=False,
                         ), compare=False)
-                        target._client_draft_llm = LLM(**d_args)
+                        target._client_draft_llm = LLM(**d_args, hf_token=_hf_token())
                         target._client_draft_adapter = pl.OpenDraftAdapter(open_answer.OpenAnswers(target._client_draft_llm))
                     log = pl.drafted_loop(
                         target, target._client_draft_adapter, "clients", g, profile, prompts, limit,
                         noop_send, time.perf_counter, watch, end_ms=end_ms,
                     )
+                    if log.open_ids:
+                        target.close(log.open_ids)
+                        target._client_draft_adapter.close(log.open_ids)
                     extra = {"rounds": len(log.rounds), "placement": "clients"}
             else:
                 raise ValueError(f"unknown arm {arm}")
+            if target.unfinished() != 0:
+                raise RuntimeError(f"target has {target.unfinished()} open answers left after arm {arm}")
 
             summary = write_arm_tokens(args.out_dir, arm, log, args.clients, end_ms, args.dry_run)
             summary.update(extra)
