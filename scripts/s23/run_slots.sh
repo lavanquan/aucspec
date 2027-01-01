@@ -29,7 +29,7 @@ while IFS=$'\t' read -r SLOT DEV SCRIPT ARGS; do
     if [ -n "$DRY" ]; then
       python3 "$SCRIPT" $ARGS --out-dir "$RUN_DIR" --dry-run > "$LOG" 2>&1
     else
-      ROCR_VISIBLE_DEVICES="$DEV" HIP_VISIBLE_DEVICES="$DEV" CUDA_VISIBLE_DEVICES="$DEV" timeout "$LINE_S" \
+      env -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES="$DEV" timeout "$LINE_S" \
         bash scripts/s8/python_env_s8.sh "$SCRIPT" $ARGS --out-dir "$RUN_DIR" > "$LOG" 2>&1
     fi
     RC=$?

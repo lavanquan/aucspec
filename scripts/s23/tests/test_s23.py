@@ -59,13 +59,17 @@ def test_preflight_uses_heads_dir_and_env_checks(monkeypatch, tmp_path):
     monkeypatch.setattr(s22, "head_problem", lambda name, folder: None if folder == tmp_path / name else "wrong path")
     assert preflight_s23.preflight() == 0
 
-    # Verify run_slots.sh exports vLLM V1 single-process env vars and ROCR_VISIBLE_DEVICES
+    # Verify run_slots.sh exports vLLM V1 single-process env vars and sets ONLY ROCR_VISIBLE_DEVICES
     slots_txt = (KIT_DIR / "run_slots.sh").read_text(encoding="utf-8")
     assert "VLLM_USE_V1=1" in slots_txt
     assert "VLLM_ENABLE_V1_MULTIPROCESSING=0" in slots_txt
-    assert "ROCR_VISIBLE_DEVICES" in slots_txt
+    assert 'ROCR_VISIBLE_DEVICES="$DEV"' in slots_txt
+    assert 'HIP_VISIBLE_DEVICES="$DEV"' not in slots_txt
+    assert 'CUDA_VISIBLE_DEVICES="$DEV"' not in slots_txt
 
-    # Verify head_loop.py adds legacy/src to sys.path and imports edge_specsim.target_client before vllm
+    # Verify head_loop.py adds legacy/src, imports target_client before vllm, reuses HeadWorker on draft engine, and sizes HeadCache to 2048
     loop_txt = (KIT_DIR / "head_loop.py").read_text(encoding="utf-8")
     assert '"legacy" / "src"' in loop_txt
     assert loop_txt.index("from edge_specsim.target_client import _hf_token") < loop_txt.index("from vllm import LLM")
+    assert 'd_args["worker_extension_cls"] = "capture.HeadWorker"' in loop_txt
+    assert "cache_size = 2048" in loop_txt

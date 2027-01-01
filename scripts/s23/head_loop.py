@@ -128,7 +128,7 @@ class _LiveHeadTarget:
                     gpu_memory_utilization=0.65,
                     max_num_seqs=max(64, max_clients + 8),
                     max_num_batched_tokens=16384,
-                    max_model_len=s19.LOOP_LIMIT + 1024,
+                    max_model_len=2048,
                     enforce_eager=False,
                     enable_prefix_caching=False,
                 )
@@ -144,7 +144,7 @@ class _LiveHeadTarget:
         self.answers = open_answer.OpenAnswers(self.llm)
         self.adapter = pl.OpenTargetAdapter(self.answers, self.engine, self.tokenizer)
         rows = max(64, max_clients) + 8
-        cache_size = s19.LOOP_LIMIT + 512
+        cache_size = 2048
         reports = self.llm.collective_rpc(
             "heads_load",
             args=({head_name: str(self.head_dir)}, str(self.target_dir), rows, cache_size),
@@ -274,7 +274,7 @@ def head_server_loop(
         for req_id, (tokens, text, finished, reason, cached) in step_results.items():
             ans = by_req[req_id]
             send(ans.client, req_id, tokens, text)
-            if not finished and req_id in row_of:
+            if not finished and (ans.tokens + len(tokens) < limit) and req_id in row_of:
                 if req_id in new_q_ids:
                     # Head ingests prompt[1:] + [first_token] from position 0
                     head_toks = list(ans.prompt_ids[1:]) + list(tokens)
@@ -532,8 +532,12 @@ def main() -> int:
                         d_args = open_answer.engine_arguments(dict(
                             model=str(dfound[1]), dtype="bfloat16", tensor_parallel_size=1,
                             gpu_memory_utilization=0.15, max_num_seqs=max(64, args.clients + 8),
-                            max_model_len=s19.LOOP_LIMIT + 1024, enable_prefix_caching=False,
+                            max_model_len=2048, enable_prefix_caching=False,
+                            generation_config="vllm",
                         ), compare=False)
+                        # Reuse capture.HeadWorker (a subclass of OpenWorker already registered on Worker)
+                        # so vLLM 0.9.1 init_worker does not reject OpenWorker's duplicate method names.
+                        d_args["worker_extension_cls"] = "capture.HeadWorker"
                         target._client_draft_llm = LLM(**d_args, hf_token=_hf_token())
                         target._client_draft_adapter = pl.OpenDraftAdapter(open_answer.OpenAnswers(target._client_draft_llm))
                     log = pl.drafted_loop(
