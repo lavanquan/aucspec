@@ -178,3 +178,34 @@ def test_fast_head_cache_and_prefix_reconstruction_bit_exact():
     c1.first_pass([0], st_b_reconstructed, [prompt_b[1:] + [first_b]])
     c2.first_pass([0], st_b_true, [prompt_b[1:] + [first_b]])
     assert c1.further_steps(5) == c2.further_steps(5)
+
+    # 3. Verify high-cardinality 48-token prefix store (300 prompts sharing 46-token header) never overflows
+    assert fast_head.MAX_PREFIX_TOKENS == 64
+    assert fast_head.MAX_PREFIX_BLOCKS >= 16384
+    base46 = [5 + (i % 40) for i in range(46)]
+    big_blocks: dict[tuple[int, ...], torch.Tensor] = {}
+    for idx in range(300):
+        # 150 distinct 48-token prefixes, each seen twice (2nd time with cached=48!)
+        pair = idx % 150
+        p_ids = base46 + [200 + pair, 500 + pair] + [900 + idx, 901 + idx, 902 + idx, 903 + idx]
+        if idx < 150:
+            if idx == 0:
+                # Completely uncached (cached=0)
+                h = [torch.randn(52, shape.hidden) for _ in range(3)]
+                fast_head.assemble_states_with_prefix_cache(
+                    h, {"q": (0, 52)}, [("q", 0, 0, p_ids[1:] + [1], p_ids)], big_blocks
+                )
+            else:
+                # First 32 tokens cached (cached=32), novel block at offset 32 (tokens 32..47)
+                h = [torch.randn(20, shape.hidden) for _ in range(3)]
+                fast_head.assemble_states_with_prefix_cache(
+                    h, {"q": (0, 20)}, [("q", 0, 0, p_ids[1:] + [1], p_ids)], big_blocks
+                )
+        else:
+            # Second time seeing same 48-token prefix -> cached=48!
+            h = [torch.randn(4, shape.hidden) for _ in range(3)]
+            assembled, hits = fast_head.assemble_states_with_prefix_cache(
+                h, {"q": (0, 4)}, [("q", 0, 0, p_ids[1:] + [1], p_ids)], big_blocks
+            )
+            assert hits == 1 and assembled.shape == (52, 3 * shape.hidden)
+    assert len(big_blocks) == 2 + 150  # 2 shared blocks (0..15, 16..31) + 150 offset-32 blocks

@@ -24,8 +24,9 @@ for sub in ("s22", "s19"):
 from head_model import Head, HeadCache, is_right, read_head  # noqa: E402
 
 PREFIX_BLOCK_SIZE = 16
-MAX_PREFIX_TOKENS = 512
-MAX_PREFIX_BLOCKS = 1024
+MAX_PREFIX_TOKENS = 64
+MAX_PREFIX_BLOCKS = 16384
+GPU_PREFIX_BLOCKS = 64  # Keep the hottest blocks (offsets 0 & 16) on GPU; spill rarer offset-32/48 blocks to CPU RAM.
 
 
 class FastHeadCache(HeadCache):
@@ -85,6 +86,7 @@ def assemble_states_with_prefix_cache(
     parts: list[torch.Tensor | None] = [None] * n_items
     prefix_hits = 0
 
+    device = states[0].device
     # Pass 1: process decode items and uncached new questions (cached == 0) FIRST so any shared
     # prefix blocks computed in this batch are available to cached items in the same batch.
     deferred: list[int] = []
@@ -104,7 +106,8 @@ def assemble_states_with_prefix_cache(
                 for b in range(0, limit_b - PREFIX_BLOCK_SIZE + 1, PREFIX_BLOCK_SIZE):
                     key = tuple(prompt_ids[:b + PREFIX_BLOCK_SIZE])
                     if key not in prefix_blocks and len(prefix_blocks) < MAX_PREFIX_BLOCKS:
-                        prefix_blocks[key] = full[b:b + PREFIX_BLOCK_SIZE].clone()
+                        blk = full[b:b + PREFIX_BLOCK_SIZE].detach()
+                        prefix_blocks[key] = blk.clone() if len(prefix_blocks) < GPU_PREFIX_BLOCKS else blk.cpu()
             elif cached > 0:
                 deferred.append(idx)
             else:
@@ -126,7 +129,8 @@ def assemble_states_with_prefix_cache(
                 raise RuntimeError(
                     f"new question {request}: missing cached prefix block at offset {b} (cached={cached}, stored={len(prefix_blocks)})"
                 )
-            chunks.append(prefix_blocks[key])
+            blk = prefix_blocks[key]
+            chunks.append(blk if blk.device == device else blk.to(device))
         fresh = torch.cat([one[start:start + count] for one in states], dim=-1)
         chunks.append(fresh)
         full = torch.cat(chunks, dim=0)
@@ -139,7 +143,8 @@ def assemble_states_with_prefix_cache(
         for b in range(cached, limit_b - PREFIX_BLOCK_SIZE + 1, PREFIX_BLOCK_SIZE):
             key = tuple(prompt_ids[:b + PREFIX_BLOCK_SIZE])
             if key not in prefix_blocks and len(prefix_blocks) < MAX_PREFIX_BLOCKS:
-                prefix_blocks[key] = full[b:b + PREFIX_BLOCK_SIZE].clone()
+                blk = full[b:b + PREFIX_BLOCK_SIZE].detach()
+                prefix_blocks[key] = blk.clone() if len(prefix_blocks) < GPU_PREFIX_BLOCKS else blk.cpu()
 
     return torch.cat([p for p in parts if p is not None], dim=0), prefix_hits
 
