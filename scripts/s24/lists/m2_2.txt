@@ -1,0 +1,4 @@
+0	0,1	scripts/s24/head_loop.py	--target 32b --clients 128 --seed 5202 --arms m2
+1	2,3	scripts/s24/head_loop.py	--target 32b --clients 128 --seed 5203 --arms m2
+2	4,5	scripts/s24/head_loop.py	--target 32b --clients 128 --seed 5204 --arms m2
+3	6,7	scripts/s24/head_loop.py	--target 32b --clients 128 --seed 5205 --arms m2
