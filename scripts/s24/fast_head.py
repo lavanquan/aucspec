@@ -9,6 +9,7 @@ Extends scripts/s22/capture.py and scripts/s22/head_model.py without modifying s
 from __future__ import annotations
 
 import gc
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -24,8 +25,8 @@ for sub in ("s22", "s19"):
 from head_model import Head, HeadCache, is_right, read_head  # noqa: E402
 
 PREFIX_BLOCK_SIZE = 16
-MAX_PREFIX_TOKENS = 64
-MAX_PREFIX_BLOCKS = 16384
+MAX_PREFIX_TOKENS = int(os.environ.get("FAST_HEAD_MAX_PREFIX_TOKENS", "64"))
+MAX_PREFIX_BLOCKS = int(os.environ.get("FAST_HEAD_MAX_PREFIX_BLOCKS", "16384"))
 GPU_PREFIX_BLOCKS = 64  # Keep the hottest blocks (offsets 0 & 16) on GPU; spill rarer offset-32/48 blocks to CPU RAM.
 
 

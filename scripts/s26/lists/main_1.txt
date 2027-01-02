@@ -1,0 +1,8 @@
+0	0	scripts/s26/ultrachat_loop.py	--target 7b --clients 8 --seed 5201 --arms low
+1	1	scripts/s26/ultrachat_loop.py	--target 7b --clients 8 --seed 5202 --arms low
+2	2	scripts/s26/ultrachat_loop.py	--target 7b --clients 8 --seed 5203 --arms low
+3	3	scripts/s26/ultrachat_loop.py	--target 7b --clients 8 --seed 5204 --arms low
+4	4	scripts/s26/ultrachat_loop.py	--target 7b --clients 8 --seed 5205 --arms low
+5	5	scripts/s26/ultrachat_loop.py	--target 7b --clients 32 --seed 5201 --arms low
+6	6	scripts/s26/ultrachat_loop.py	--target 7b --clients 32 --seed 5202 --arms low
+7	7	scripts/s26/ultrachat_loop.py	--target 7b --clients 32 --seed 5203 --arms low
