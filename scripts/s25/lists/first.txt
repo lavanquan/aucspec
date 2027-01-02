@@ -1,0 +1,1 @@
+0	0	scripts/s25/cell_d_loop.py	--target 7b --clients 64 --seed 5200 --client kind --check today --arms all --minutes 34
